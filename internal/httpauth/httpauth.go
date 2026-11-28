@@ -26,14 +26,25 @@ func VerifyBearer(r *http.Request, key string) bool {
 	if key == "" {
 		return true
 	}
-	authz := r.Header.Get("Authorization")
-	if !strings.HasPrefix(authz, bearerPrefix) {
+	tok, ok := BearerToken(r)
+	if !ok {
 		// 缺头/方案不对：仍走一次摘要比较，保持耗时形状一致。
 		subtle.ConstantTimeCompare(digest(""), digest(key))
 		return false
 	}
-	tok := authz[len(bearerPrefix):]
 	return subtle.ConstantTimeCompare(digest(tok), digest(key)) == 1
+}
+
+// BearerToken 提取 Authorization 头里的 Bearer token 原文。
+// ok=false 表示缺头或方案不是 Bearer（含前缀匹配失败）。校验语义仍由
+// VerifyBearer 提供；本函数供「凭证不是对称密钥」的调用方使用（如面板口令
+// 的 PBKDF2 校验——拿到原文再过 KDF，不能先摘要）。
+func BearerToken(r *http.Request) (string, bool) {
+	authz := r.Header.Get("Authorization")
+	if !strings.HasPrefix(authz, bearerPrefix) {
+		return "", false
+	}
+	return authz[len(bearerPrefix):], true
 }
 
 // digest 返回 s 的 SHA-256（定长 32 字节，供常量时间比较）。

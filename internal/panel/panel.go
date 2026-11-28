@@ -11,10 +11,12 @@
 package panel
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"log"
 	"math"
+	"net"
 	"net/http"
 	"os"
 	"sort"
@@ -39,6 +41,10 @@ import (
 	"github.com/justin0406/workbuddy2api-hub/internal/usage"
 )
 
+// panelVerifiedCacheMax 已验证 token 缓存上限：面板口令的使用者是个位数，
+// 超限视为「换了人/换了口令」，整体清空重验（下次首验重付一次 KDF）。
+const panelVerifiedCacheMax = 8
+
 // Config 面板依赖（main 装配注入）。
 type Config struct {
 	Pool      *pool.Pool
@@ -52,6 +58,10 @@ type Config struct {
 	RedisMode        string // "upstash" / "noop"，仅观测透出
 	Version          string // 面板版本号（展示用）
 	Updater          *updater.Manager
+	// PasswordHash 面板口令的 PBKDF2 信封（cmd -set-panel-password 写入）。
+	// 空 = 维持旧行为（面板与 API 共用 api_key）。口令只在启动时读一次，
+	// 改口令 = 改配置后重启（口令不是热配置：热改容易顺手把自己锁在门外）。
+	PasswordHash string
 
 	// PollIntervalSec 前端自动刷新间隔（秒）。0 = 用前端缺省值。
 	// 面板每轮刷新会重建若干表格并打一批接口；账号多、或只是开着面板当监控用
@@ -111,6 +121,13 @@ type Panel struct {
 	mux            *http.ServeMux
 	started        time.Time
 	logs           *Ring
+	// login 面板登录失败限速（只在 passwordHash 模式生效，见 loginlimit.go）。
+	login *loginLimiter
+	// passwordHash 面板口令 PBKDF2 信封（启动时从 Config 拷贝，运行期只读）。
+	passwordHash string
+	// verified 已通过 PBKDF2 首验的 Bearer 摘要缓存（见 verifyPanelPassword）。
+	verifiedMu sync.Mutex
+	verified   map[[32]byte]struct{}
 
 	// 账号目录热重载（issue #199，见 reload.go）。
 	//   - reloadMu 同时保护下面几个字段与「一次重载的全程」：两次重载不并发，
@@ -254,11 +271,14 @@ func New(cfg Config) *Panel {
 		cfg.RedisMode = "noop"
 	}
 	p := &Panel{
-		cfg:     cfg,
-		mux:     http.NewServeMux(),
-		started: time.Now(),
-		logs:    NewRing(500),
-		logins:  map[string]loginSession{},
+		cfg:          cfg,
+		mux:          http.NewServeMux(),
+		started:      time.Now(),
+		logs:         NewRing(500),
+		logins:       map[string]loginSession{},
+		login:        newLoginLimiter(),
+		passwordHash: cfg.PasswordHash,
+		verified:     map[[32]byte]struct{}{},
 		// 热重载（issue #199）：默认 2 次连续缺席才删；间隔由 main 按 config 注入。
 		reloadDeleteConfirm: 2,
 		reloadMissing:       map[string]int{},
@@ -375,14 +395,82 @@ var publicPanelPaths = map[string]struct{}{
 //
 // 鉴权在这里默认拒绝，而不是逐条包在路由上：逐条包的话，新增一条路由忘了包
 // 就是静默公开；这里的失效方向是「忘了登记白名单 → 401」，看得见。
+//
+// 凭证两级（本仓新增）：
+//   - config 配了 panel.password_hash（PBKDF2 信封）→ 面板认**口令**，失败按
+//     IP 计数限速（loginLimiter）——面板口令是人脑凭据，爆破面远大于高熵 key；
+//   - 未配置 → 维持旧行为：认 api_key 的 Bearer（前端零改动，向后兼容）。
 func (p *Panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	setSecurityHeaders(w)
-	if _, ok := publicPanelPaths[r.URL.Path]; !ok && !httpauth.VerifyBearer(r, p.apiKey()) {
-		// 密钥经 livecfg 快照读取：面板里改了 api_key，下一个请求即用新值。
-		writeErr(w, http.StatusUnauthorized, "invalid_api_key")
-		return
+	if _, ok := publicPanelPaths[r.URL.Path]; !ok {
+		// 限速只在口令模式下生效：api_key 是机器生成的高熵凭据，逐条爆破不可行；
+		// 且基座面板/客户端在 401 后会原样重试，按 key 计失败会把正常重试也拦住。
+		if auth.PanelPasswordConfigured(p.passwordHash) {
+			ip := remoteIP(r)
+			if ok, wait := p.login.allow(ip); !ok {
+				// 封禁中的请求不再做任何凭证比较：不给爆破方计时/反馈。
+				w.Header().Set("Retry-After", strconv.Itoa(int(wait/time.Second)+1))
+				writeErr(w, http.StatusTooManyRequests, "login_throttled")
+				return
+			}
+			if !p.verifyPanelPassword(bearerOf(r)) {
+				p.login.recordFailure(ip)
+				writeErr(w, http.StatusUnauthorized, "invalid_api_key")
+				return
+			}
+			p.login.recordSuccess(ip)
+		} else if !httpauth.VerifyBearer(r, p.apiKey()) {
+			// 密钥经 livecfg 快照读取：面板里改了 api_key，下一个请求即用新值。
+			writeErr(w, http.StatusUnauthorized, "invalid_api_key")
+			return
+		}
 	}
 	p.mux.ServeHTTP(w, r)
+}
+
+// verifyPanelPassword 口令校验 + 已验证 token 的内存缓存。
+//
+// 为什么缓存：PBKDF2 的意义是让「逐条猜测」变得昂贵，而不是让**每一次**请求都
+// 付一次 KDF——面板 5s 轮询 × 210k 轮次会把低功耗设备打满。首验通过后把该
+// Bearer 的 SHA-256 摘要记进内存（进程重启即清），后续请求走常量时间摘要比对。
+// 爆破者面对的仍是逐猜测的 PBKDF2；能读到进程内存的攻击者已经赢了，不因缓存多输。
+func (p *Panel) verifyPanelPassword(token string) bool {
+	sum := sha256.Sum256([]byte(token))
+	p.verifiedMu.Lock()
+	_, ok := p.verified[sum]
+	p.verifiedMu.Unlock()
+	if ok {
+		return true
+	}
+	if !auth.VerifyPanelPassword(token, p.passwordHash) {
+		return false
+	}
+	p.verifiedMu.Lock()
+	if _, full := p.verified[sum]; !full {
+		if len(p.verified) >= panelVerifiedCacheMax {
+			p.verified = map[[32]byte]struct{}{} // 换面板口令/换人登录的兜底：超限整体重验
+		}
+		p.verified[sum] = struct{}{}
+	}
+	p.verifiedMu.Unlock()
+	return true
+}
+
+// bearerOf 提取 Bearer 原文（口令模式的 KDF 校验需要原文，不能先摘要）。
+func bearerOf(r *http.Request) string {
+	tok, _ := httpauth.BearerToken(r)
+	return tok
+}
+
+// remoteIP 取直连对端的主机部分。刻意不解析 X-Forwarded-For：该头客户端可伪造，
+// 按它限速等于形同虚设；反代部署下应让反代做限速，或经可信代理白名单透出真实 IP
+// （本仓先不做——配置错把伪造头当真的代价，大于拿不到真实 IP 的代价）。
+func remoteIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
 }
 
 // apiKey 当前生效密钥（Live 优先，回落静态字段）。

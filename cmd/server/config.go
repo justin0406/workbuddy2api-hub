@@ -36,8 +36,13 @@ type Config struct {
 		PackageDetailLimit int `json:"package_detail_limit"`
 		// PollIntervalSec 面板自动刷新间隔（秒）。0 = 用前端缺省（5s）；
 		// 负值 = 关闭自动刷新（只在手动操作时更新）。账号多、或只是开着面板
-		// 当监控用时，调大间隔能显著降低浏览器与服务端负担。
+		// 当监控用时，调大间隔能显著降低浏览器与服务端的负担。
 		PollIntervalSec int `json:"poll_interval_sec"`
+		// PasswordHash 面板口令的 PBKDF2 信封（pbkdf2_sha256$rounds$salt$hash）。
+		// **不存明文**；只经 `-set-panel-password` 交互写入。空 = 面板沿用 api_key
+		// 鉴权（旧行为）。配置了口令后面板不再接受 api_key（两把钥匙分开：客户端
+		// 泄露 key 不等于面板失守，反之亦然）。改口令后需重启生效。
+		PasswordHash string `json:"password_hash"`
 	} `json:"panel"`
 
 	Update struct {

@@ -95,7 +95,16 @@ func main() {
 		return
 	}
 	cfgPath := flag.String("config", "config.json", "配置文件路径（默认当前目录 config.json；不存在时自动生成推荐配置）")
+	setPanelPw := flag.Bool("set-panel-password", false,
+		"交互式设置面板口令（stdin 读入两次，只写 PBKDF2 哈希进 config.json 后退出；配置后面板用口令登录，api_key 不再能开面板）")
 	flag.Parse()
+	if *setPanelPw {
+		if err := runSetPanelPassword(*cfgPath); err != nil {
+			log.Printf("[panel] set panel password: %v", err)
+			os.Exit(1)
+		}
+		return
+	}
 	// 实际生效的配置路径。必须在 flag.Parse() **之后**取值：flag.String 返回的指针
 	// 在 Parse 时才写入命令行值，此前取到的是默认值拷贝，-config 自定义路径时横幅
 	// 会报一份根本没读的文件。下面退回「默认+env」时清空，同理（issue #155）。
@@ -491,6 +500,7 @@ func main() {
 		AutoTasksEnabled: sch.GrowthEnabled,
 		AuthDir:          cfg.AuthDir,
 		APIKey:           cfg.APIKey,
+		PasswordHash:     cfg.Panel.PasswordHash,
 		RedisMode:        redisMode,
 		StickyCount:      sessCount,
 		RescueToday:      server.RescueToday,

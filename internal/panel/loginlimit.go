@@ -1,0 +1,116 @@
+package panel
+
+// 登录失败限速（本仓新增）：面板口令是**人脑记的凭据**，爆破面远大于高熵 API key。
+// 基座原来只有「密钥不对 → 401」，没有失败计数——公网部署下 401 可以无限刷。
+//
+// 作用域：只在口令（password_hash）模式下计数。api_key 模式维持基座行为
+// （不限速）：那是一台机器随机生成的凭据，逐条尝试在算力上不可行；而既有
+// 面板/客户端会在 401 后原样重试，限速反而把正常用户挡在门外。
+//
+// 语义：按远端 IP 滑动窗口计数。窗口内失败满 maxFails 次 → 封禁 block；
+// 连续进入封禁时长翻倍（封顶 maxBlock），升级态跨窗口保留（安静一会儿不会
+// 把封禁时长「练回」基础值），只有登录成功或长期不活动（gcAfter）才清零。
+// 状态在进程内、重启清零——封禁的意思是「现在先别试」，与 restrict.go 的
+// 11140 连坐保护同一哲学：不需要跨重启的持久化。
+//
+// 为什么不做全局计数：家宽/NAT 出口下多个真实用户共享一个 IP，全局计数会让
+// 一个人忘口令把全家锁在门外；按 IP + 封禁时长翻倍已经足够拦住自动化爆破。
+
+import (
+	"sync"
+	"time"
+)
+
+const (
+	loginMaxFails  = 5                // 窗口内第 5 次失败触发封禁
+	loginWindow    = 10 * time.Minute // 失败计数的滑动窗口
+	loginBaseBlock = 15 * time.Minute // 首次封禁时长
+	loginMaxBlock  = time.Hour        // 连续封禁的时长上限
+	loginGCAfter   = 24 * time.Hour   // 多久没有任何交互就整条丢弃
+)
+
+type loginLimiter struct {
+	mu      sync.Mutex
+	entries map[string]*loginFail
+	now     func() time.Time // 测试注入
+}
+
+type loginFail struct {
+	lastSeen     time.Time     // 最近一次交互（allow / 失败），GC 依据
+	windowStart  time.Time     // 当前失败窗口起点
+	fails        int           // 窗口内失败次数
+	blockedUntil time.Time     // 封禁截止（零值 = 未封禁）
+	blockDur     time.Duration // 下次封禁的时长（连续封禁翻倍，封顶 maxBlock）
+}
+
+func newLoginLimiter() *loginLimiter {
+	return &loginLimiter{
+		entries: map[string]*loginFail{},
+		now:     time.Now,
+	}
+}
+
+// allow 返回是否放行；被拦时返回还剩多久解封（调用方据此写 Retry-After）。
+func (l *loginLimiter) allow(ip string) (bool, time.Duration) {
+	now := l.now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	e, ok := l.entries[ip]
+	if !ok {
+		return true, 0
+	}
+	// 封禁中的请求直接拒绝，其余状态一律不动（不给爆破方任何推进机会）。
+	if now.Before(e.blockedUntil) {
+		return false, e.blockedUntil.Sub(now)
+	}
+	// 长期没动静：整条丢弃（升级态一并清零——攻击者收手一天，防御也回位）。
+	if now.Sub(e.lastSeen) > loginGCAfter {
+		delete(l.entries, ip)
+		return true, 0
+	}
+	// 失败窗口过期：清零计数，但保留 blockDur 升级态。
+	if now.Sub(e.windowStart) > loginWindow {
+		e.fails = 0
+		e.windowStart = now
+	}
+	return true, 0
+}
+
+func (l *loginLimiter) recordFailure(ip string) {
+	now := l.now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	e := l.entries[ip]
+	if e == nil {
+		e = &loginFail{windowStart: now, blockDur: loginBaseBlock}
+		l.entries[ip] = e
+	}
+	e.lastSeen = now
+	if e.fails == 0 || now.Sub(e.windowStart) > loginWindow {
+		e.windowStart = now
+		e.fails = 0
+	}
+	e.fails++
+	if e.fails >= loginMaxFails {
+		e.blockedUntil = now.Add(e.blockDur)
+		if e.blockDur < loginMaxBlock {
+			e.blockDur *= 2 // 连续封禁翻倍；已在封顶时不再翻
+		}
+		e.fails = 0
+	}
+}
+
+// recordSuccess 清掉该 IP 的全部失败状态。已干净时是 no-op（轮询路径常态）。
+func (l *loginLimiter) recordSuccess(ip string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, ok := l.entries[ip]; ok {
+		delete(l.entries, ip)
+	}
+}
+
+func (l *loginLimiter) size() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.entries)
+}
