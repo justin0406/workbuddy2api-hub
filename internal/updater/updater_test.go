@@ -197,7 +197,7 @@ func TestExtractBinaryRequiresExactRegularFile(t *testing.T) {
 }
 
 func TestAssetDigestMustBeSHA256(t *testing.T) {
-	asset := releaseAsset{Name: "wb2api-panel-2026.10.23.1859-windows-amd64.zip", Size: 20, Digest: "sha512:" + fmt.Sprintf("%0128x", 1)}
+	asset := releaseAsset{Name: "wb2api-hub-2026.10.23.1859-windows-amd64.zip", Size: 20, Digest: "sha512:" + fmt.Sprintf("%0128x", 1)}
 	if hasSHA256Digest(asset.Digest) {
 		t.Fatal("sha512 digest unexpectedly accepted")
 	}

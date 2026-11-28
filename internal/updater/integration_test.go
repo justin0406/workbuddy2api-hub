@@ -60,7 +60,7 @@ func TestInstallFixtureProcess(t *testing.T) {
 			body, err = json.Marshal([]release{{
 				TagName: "v2026.10.23.1859",
 				Assets: []releaseAsset{{
-					Name:               fmt.Sprintf("wb2api-panel-2026.10.23.1859-%s-%s.zip", runtime.GOOS, runtime.GOARCH),
+					Name:               fmt.Sprintf("wb2api-hub-2026.10.23.1859-%s-%s.zip", runtime.GOOS, runtime.GOARCH),
 					BrowserDownloadURL: "https://github.com/example/project/releases/download/test/file.zip",
 					Size:               int64(len(archive)),
 					Digest:             "sha256:" + hex.EncodeToString(sum[:]),

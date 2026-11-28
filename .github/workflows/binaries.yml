@@ -55,7 +55,7 @@ jobs:
             cp "$3" "$dir/"
             cp config.example.json README.md "$dir/"
             python3 -c 'import os,sys,zipfile; n,d=sys.argv[1:]; z=zipfile.ZipFile(n,"w",zipfile.ZIP_DEFLATED); [z.write(os.path.join(d,f), f) for f in os.listdir(d)]; z.close()' \
-              "dist/wb2api-panel-${VERSION}-$1-$2.zip" "$dir"
+              "dist/wb2api-hub-${VERSION}-$1-$2.zip" "$dir"
           }
           for os in windows linux darwin; do
             bin=wb2api
@@ -67,35 +67,53 @@ jobs:
             done
           done
 
+      # OpenWrt ipk（linux 两架构；unified ipk，opkg 直接安装，procd 托管）。
+      - name: pack ipk
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w -X main.appVersion=${VERSION}" -o /tmp/wb2api-linux-amd64 ./cmd/server
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w -X main.appVersion=${VERSION}" -o /tmp/wb2api-linux-arm64 ./cmd/server
+          python3 scripts/pack_ipk.py --binary /tmp/wb2api-linux-amd64 --arch x86_64 --version "${VERSION}"
+          python3 scripts/pack_ipk.py --binary /tmp/wb2api-linux-arm64 --arch aarch64 --version "${VERSION}"
+
+      # 发布校验和（niyouqianma 血脉的 release-checksums 纪律）：哈希随包一起发，
+      # 下载方可以就地核对，不必跳回 GitHub 网页。
+      - name: checksums
+        run: |
+          set -euo pipefail
+          cd dist && shasum -a 256 *.zip > sha256sums.txt && cd ..
+          cp wb2api-hub_*.ipk dist/ 2>/dev/null || true
+          (cd dist && shasum -a 256 *.ipk >> sha256sums.txt) 2>/dev/null || true
+
       # ponytail: 四个 upload，每个系统架构一个 artifact。matrix 等构建时间不够再用。
       - uses: actions/upload-artifact@v4
         with:
-          name: wb2api-panel-${{ env.VERSION }}-windows-amd64
+          name: wb2api-hub-${{ env.VERSION }}-windows-amd64
           path: dist/windows-amd64
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
-          name: wb2api-panel-${{ env.VERSION }}-windows-arm64
+          name: wb2api-hub-${{ env.VERSION }}-windows-arm64
           path: dist/windows-arm64
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
-          name: wb2api-panel-${{ env.VERSION }}-linux-amd64
+          name: wb2api-hub-${{ env.VERSION }}-linux-amd64
           path: dist/linux-amd64
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
-          name: wb2api-panel-${{ env.VERSION }}-linux-arm64
+          name: wb2api-hub-${{ env.VERSION }}-linux-arm64
           path: dist/linux-arm64
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
-          name: wb2api-panel-${{ env.VERSION }}-darwin-amd64
+          name: wb2api-hub-${{ env.VERSION }}-darwin-amd64
           path: dist/darwin-amd64
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
-          name: wb2api-panel-${{ env.VERSION }}-darwin-arm64
+          name: wb2api-hub-${{ env.VERSION }}-darwin-arm64
           path: dist/darwin-arm64
           if-no-files-found: error
 
@@ -106,4 +124,4 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "v${VERSION}" dist/*.zip --title "v${VERSION}" --generate-notes
+        run: gh release create "v${VERSION}" dist/*.zip dist/*.ipk dist/sha256sums.txt --title "v${VERSION}" --generate-notes

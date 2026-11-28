@@ -442,7 +442,7 @@ func (m *Manager) Install(ctx context.Context) (err error) {
 	if !ok {
 		return errors.New("Release 版本格式不受支持")
 	}
-	assetName := fmt.Sprintf("wb2api-panel-%s-%s-%s.zip", version.text, runtime.GOOS, runtime.GOARCH)
+	assetName := fmt.Sprintf("wb2api-hub-%s-%s-%s.zip", version.text, runtime.GOOS, runtime.GOARCH)
 	var asset *releaseAsset
 	for i := range r.Assets {
 		if r.Assets[i].Name == assetName {
