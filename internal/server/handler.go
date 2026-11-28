@@ -2932,7 +2932,13 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 			// 只在 model != "" 时登记：没有模型名（账号级 429）时窗口键无从构造，而
 			// 账号级冷却的语义本来就与配额窗口无关。
 			if modelRateLimited && model != "" {
-				h.cfg.Pool.ScheduleModelWindow(uid, model, resetAt, !upstream.IsModelBusy(body), time.Now())
+				quota := !upstream.IsModelBusy(body)
+				h.cfg.Pool.ScheduleModelWindow(uid, model, resetAt, quota, time.Now())
+				// 6004（quota=true）撞线喂给预测层（internal/predict）：撞线历史反推
+				// 预算、按剩余占比降权。14003（模型繁忙）没有窗口语义，不进预算账。
+				if quota {
+					h.cfg.Pool.NoteQuotaCap(uid, model, resetAt, time.Now())
+				}
 			}
 			if modelRateLimited {
 				h.cfg.Pool.CooldownSoftForModel(uid, h.softCooldown(), resetAt, model, modelReason)

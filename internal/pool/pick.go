@@ -172,15 +172,19 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 	// 只降权不排除——本功能是「打散热点」，不是限流；保底/优先级/占比的硬语义不受影响。
 	// shortcut: 翻滚窗口（从窗口内首次记账起算），不是滑动窗口——跨窗口边界的最初
 	// 一段会短暂少算用量；要精确滑窗得存每秒桶，收益不值得这份复杂度。
+	// model 无条件带上：窗口用量调度（balanceWindow）与剩余配额预测（predict）
+	// 是两个独立功能，后者不该被前者的开关连带关闭。sum/n 只在 balanceWindow>0 时算。
 	var uctx usageCtx
-	if p.balanceWindow > 0 {
-		uctx = usageCtx{model: reqModel, n: len(ws)}
+	uctx.model = reqModel
+	if p.balanceWindow > 0 && reqModel != "" {
+		uctx.n = len(ws)
 		for _, w := range ws {
 			uctx.sum += w.e.windowTokens(reqModel, p.balanceWindow, now)
 		}
 	}
 	for i := range ws {
-		ws[i].w = p.routingWeightOf(ws[i].e, maxCredits, now) / p.usageDiv(ws[i].e, uctx, now)
+		ws[i].w = p.routingWeightOf(ws[i].e, maxCredits, now) / p.usageDiv(ws[i].e, uctx, now) /
+			p.predictDivFactor(ws[i].e, reqModel)
 	}
 	// 等权重洗牌：仅当存在权重相等且候选数超过 top5 时，才对 ws 做 Fisher-Yates
 	// 洗牌（且**不消耗 p.randInt64N 注入源**，避免改变 pickWeighted 的确定性语义，
@@ -474,7 +478,8 @@ func (p *Pool) pickWeighted(cands []*entry, uctx usageCtx) *entry {
 	weights := make([]int64, len(cands))
 	var total int64
 	for i, e := range cands {
-		w := p.routingWeightOf(e, maxCredits, now) / p.usageDiv(e, uctx, now)
+		w := p.routingWeightOf(e, maxCredits, now) / p.usageDiv(e, uctx, now) /
+			p.predictDivFactor(e, uctx.model)
 		weights[i] = int64(w * scale)
 		total += weights[i]
 	}

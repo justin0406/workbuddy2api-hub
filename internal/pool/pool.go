@@ -50,6 +50,12 @@ type Pool struct {
 	// 让新一轮窗口从重置那一刻起算。**持久化**——进程内冷却表是易失的，窗口记录
 	// 跟着丢就等于每次重启都错过重置时刻，正是本机制要治的那段空转。
 	windows map[string]*ModelWindow
+	// OnQuotaCap / PredictDivisor 剩余配额预测层（internal/predict）的注入点，
+	// main 装配；nil = 未启用（NoteQuotaCap no-op，选号除数恒 1）。
+	//   - OnQuotaCap：6004 撞线时登记事件（realm 由池内条目补齐）；
+	//   - PredictDivisor：(uid, 裸模型) → 1..4 的选号除数，只降权不排除。
+	OnQuotaCap     func(uid, model, realm string, at, reset time.Time)
+	PredictDivisor func(uid, model string) int
 	// degradeThreshold / degradeCooldown / degradeCooldownMax 连败降权参数
 	// （SetDegrade 注入；默认值见 defaultDegrade*，issue #114）。
 	degradeThreshold   int

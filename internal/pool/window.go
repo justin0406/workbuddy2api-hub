@@ -315,3 +315,36 @@ func (p *Pool) windowsStateLocked(now time.Time) map[string]stateModelWindow {
 	}
 	return out
 }
+
+// NoteQuotaCap 把一次 6004 撞线喂给预测层（internal/predict，经 main 注入）。
+// realm 从池内条目补齐——handler 只有 uid；条目不存在（账号刚被删）就不记：
+// 没有账号的撞线没有选号意义。与 ScheduleModelWindow 的区别：那张表是**排程**
+// 语义（到点探针），本入口是**统计**语义（预算样本），各自独立、都 best-effort。
+func (p *Pool) NoteQuotaCap(uid, model string, resetAt, at time.Time) {
+	if p.OnQuotaCap == nil || uid == "" || model == "" || resetAt.IsZero() {
+		return
+	}
+	p.mu.RLock()
+	e, ok := p.byUID[uid]
+	realm := ""
+	if ok && e.a != nil {
+		realm = e.a.Realm()
+	}
+	p.mu.RUnlock()
+	if !ok {
+		return
+	}
+	p.OnQuotaCap(uid, model, realm, at, resetAt)
+}
+
+// predictDivFactor 选号的预测除数（1 = 不降权）。reqModel 为空（非模型感知
+// 选号）恒 1：预测按 (账号, 模型) 键，跨模型的通用选号没有对应的预算口径。
+func (p *Pool) predictDivFactor(e *entry, reqModel string) float64 {
+	if p.PredictDivisor == nil || reqModel == "" || e.a == nil {
+		return 1
+	}
+	if d := p.PredictDivisor(e.a.UID, reqModel); d > 1 {
+		return float64(d)
+	}
+	return 1
+}

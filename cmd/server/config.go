@@ -357,6 +357,12 @@ type Config struct {
 		// 「功能存在、只是没开」，不用去猜路径拼错）。
 		EmbeddingsEnabled bool `json:"embeddings_enabled"`
 
+		// RemainingPriority 剩余配额预测降权（internal/predict）的总开关，缺省 false。
+		// 开启后：撞线（6004）历史反推每个 (账号, 模型) 的 24h 预算，剩余占比
+		// ≤5%/15%/30% 的组合在选号时权重除 4/3/2/1（只降权不排除）。
+		// 关闭时选号行为与未装预测层逐字节一致。
+		RemainingPriority bool `json:"remaining_priority_enabled"`
+
 		// TTSEnabled / ASREnabled 官方语音端点（/v1/audio/speech、/v1/audio/transcriptions）
 		// 的总开关，缺省 false。
 		//

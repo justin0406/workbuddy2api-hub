@@ -29,6 +29,7 @@ import (
 	"github.com/justin0406/workbuddy2api-hub/internal/livecfg"
 	"github.com/justin0406/workbuddy2api-hub/internal/panel"
 	"github.com/justin0406/workbuddy2api-hub/internal/pool"
+	"github.com/justin0406/workbuddy2api-hub/internal/predict"
 	"github.com/justin0406/workbuddy2api-hub/internal/proxypool"
 	"github.com/justin0406/workbuddy2api-hub/internal/redisstore"
 	"github.com/justin0406/workbuddy2api-hub/internal/reqlog"
@@ -416,6 +417,7 @@ func main() {
 		SoftCooldown:          cfg.SoftRateDur,
 		SanitizeFingerprints:  cfg.Features.SanitizeBlacklistFingerprints,
 		EmbeddingsEnabled:     cfg.Features.EmbeddingsEnabled,
+		RemainingPriority:     cfg.Features.RemainingPriority,
 		TTSEnabled:            cfg.Features.TTSEnabled,
 		ASREnabled:            cfg.Features.ASREnabled,
 		NarrationOff:          !cfg.Features.NarrationEnabled,
@@ -447,6 +449,35 @@ func main() {
 	rec.Start()
 	defer rec.Stop()
 	log.Printf("[usage] 逐请求用量记录已启用: %s (%s)", usagePath, rec.Describe())
+
+	// 剩余配额预测降权（internal/predict，features.remaining_priority_enabled，默认关）：
+	// 6004 撞线历史反推 (账号, 模型) 的 24h 预算，选号按剩余占比降权（只降权不排除）。
+	// 事件簿与 state.json 同目录（predict-events.json），重启后预算历史不丢。
+	predictor := predict.NewTracker(stateSibling(cfg.StateFile, "predict-events.json"),
+		// 用量求和：usage.Recorder 的窗口聚合按 (realm, uid, model) 出行，这里
+		// 过滤到 predict 要的那一对。realm 为空（unknown 窗口）时不按域过滤。
+		func(uid, model, realm string, from, to time.Time) int64 {
+			rows := rec.ModelWindow(usage.Window{From: from, To: to})
+			var sum int64
+			for _, row := range rows {
+				if row.UID != uid || row.Model != model {
+					continue
+				}
+				if realm != "" && row.Realm != "" && row.Realm != realm {
+					continue
+				}
+				sum += row.Tokens
+			}
+			return sum
+		},
+		func() bool { return live.Load().RemainingPriority })
+	if err := predictor.LoadEvents(); err != nil {
+		log.Printf("[predict] 事件簿恢复失败（按空簿继续）: %v", err)
+	}
+	p.OnQuotaCap = func(uid, model, realm string, at, reset time.Time) {
+		predictor.NoteCap(predict.Event{UID: uid, Model: model, Realm: realm, At: at, Reset: reset})
+	}
+	p.PredictDivisor = predictor.Div
 
 	// 模型限流映射 tracker：面板与网关共用**同一个实例**——面板改完策略，网关下一次判定
 	// 就按新策略走；两边各建一个会出现「面板说已超额、请求照样放行」。
@@ -1001,6 +1032,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		SoftCooldown:          newCfg.SoftRateDur,
 		SanitizeFingerprints:  newCfg.Features.SanitizeBlacklistFingerprints,
 		EmbeddingsEnabled:     newCfg.Features.EmbeddingsEnabled,
+		RemainingPriority:     newCfg.Features.RemainingPriority,
 		TTSEnabled:            newCfg.Features.TTSEnabled,
 		ASREnabled:            newCfg.Features.ASREnabled,
 		NarrationOff:          !newCfg.Features.NarrationEnabled,
