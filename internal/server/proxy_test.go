@@ -18,7 +18,12 @@ func TestProxyFailureDoesNotPenalizeAccount(t *testing.T) {
 	for _, refresh := range []bool{false, true} {
 		t.Run(map[bool]string{false: "chat", true: "refresh"}[refresh], func(t *testing.T) {
 			up := upstream.New()
-			manager, err := proxypool.New("", up.HTTP.Transport.(*http.Transport), nil)
+			// 外层是 FailoverRT（hosts.go 连接层失败标记），proxypool 要的是内层 transport。
+			innerRT, ok := up.HTTP.Transport.(*upstream.FailoverRT)
+			if !ok {
+				t.Fatalf("upstream transport type=%T", up.HTTP.Transport)
+			}
+			manager, err := proxypool.New("", innerRT.Next().(*http.Transport), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -63,7 +68,12 @@ func TestProxyFailureDoesNotReplayAccountRequests(t *testing.T) {
 	defer proxy.Close()
 	up := upstream.New()
 	up.ChatBaseCN, up.BillingBaseCN = "http://upstream.invalid", "http://upstream.invalid"
-	manager, err := proxypool.New("", up.HTTP.Transport.(*http.Transport), nil)
+	// 外层是 FailoverRT（hosts.go 连接层失败标记），proxypool 要的是内层 transport。
+	innerRT, ok := up.HTTP.Transport.(*upstream.FailoverRT)
+	if !ok {
+		t.Fatalf("upstream transport type=%T", up.HTTP.Transport)
+	}
+	manager, err := proxypool.New("", innerRT.Next().(*http.Transport), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
