@@ -36,6 +36,9 @@ docs/
 *.md
 !README.md
 !AGENTS.md
+# go:embed 运行时资产不是文档——*.md 全禁规则会把它吞掉，
+# CI 上编译直接 setup failed（2026-11-28 首推实锤），必须显式放行
+!internal/prompt/defaultprompt.md
 # AGENTS 之外唯一要进库的 md：装进 CI Hermes 的技能（AutoBot 写 PR 正文时读它）
 !.github/autobot-skills/**/*.md
 
