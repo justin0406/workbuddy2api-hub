@@ -730,9 +730,14 @@ func TestNewChatClientNoTotalTimeoutAndSharedTransport(t *testing.T) {
 	if c.ChatHTTP.Transport != c.HTTP.Transport {
 		t.Errorf("ChatHTTP and HTTP must share the same *http.Transport")
 	}
-	htr, ok := c.ChatHTTP.Transport.(*http.Transport)
+	// 外层是 FailoverRT（hosts.go 连接层失败标记），剥掉它再断言底层 Transport。
+	rt, ok := c.ChatHTTP.Transport.(*FailoverRT)
 	if !ok {
 		t.Fatalf("Transport type=%T", c.ChatHTTP.Transport)
+	}
+	htr, ok := rt.Next().(*http.Transport)
+	if !ok {
+		t.Fatalf("inner transport type=%T", rt.Next())
 	}
 	if htr.ResponseHeaderTimeout != 60*time.Second { // 连接层加固：响应头上限从 120s 收到 60s（慢冷启动留 3.75× 余量）
 		t.Errorf("ResponseHeaderTimeout=%v want 60s", htr.ResponseHeaderTimeout)

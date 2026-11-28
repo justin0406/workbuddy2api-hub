@@ -3,6 +3,7 @@
 // 补 Connection 头时最危险的副作用不是「多一个头」，而是：
 //   - keep-alive 若被误写成 req.Close，Transport 会每次新建连接（性能回退 + 握手放大）
 //   - close 若不生效，/v3/config 会占着一条本该释放的连接
+//
 // 两者都不会让任何断言失败，只会让线上慢下来，所以必须用真实 TLS 连接钉死。
 package upstream
 
@@ -96,7 +97,7 @@ func TestConnectionHeaderKeepsConnReuse(t *testing.T) {
 	tr := newTransport()
 	// newTransport 走生产 TLS 指纹（node 档），自签证书需要跳过校验；
 	// 这里用 go 档避开 SNI 与自签的纠缠，测的是连接复用不是指纹。
-	tr.DialTLSContext = newTLSDialer(newDialer(), &tls.Config{InsecureSkipVerify: true}, TLSFingerprintGo)
+	tr.DialTLSContext = newTLSDialer(newDialer().DialContext, &tls.Config{InsecureSkipVerify: true}, TLSFingerprintGo)
 	tr.DisableKeepAlives = false
 	tr.MaxIdleConnsPerHost = 4
 	defer tr.CloseIdleConnections()

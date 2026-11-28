@@ -82,7 +82,12 @@ func TestAccountRequestsAndLongStreamUseBoundProxy(t *testing.T) {
 	}))
 	defer proxy.Close()
 	c := New()
-	manager, err := proxypool.New("", c.HTTP.Transport.(*http.Transport), nil)
+	// 外层是 FailoverRT（hosts.go），proxypool 要的是底层 *http.Transport。
+	inner, ok := c.HTTP.Transport.(*FailoverRT)
+	if !ok {
+		t.Fatalf("Transport type=%T", c.HTTP.Transport)
+	}
+	manager, err := proxypool.New("", inner.Next().(*http.Transport), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

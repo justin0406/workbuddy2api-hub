@@ -113,8 +113,8 @@ func officialHelloSpec() *utls.ClientHelloSpec {
 				utls.CurveP256, // 23
 				utls.CurveP384, // 24
 			}}, // 10
-			&utls.SupportedPointsExtension{SupportedPoints: []byte{0}}, // 11
-			&utls.SessionTicketExtension{},                             // 35
+			&utls.SupportedPointsExtension{SupportedPoints: []byte{0}},                        // 11
+			&utls.SessionTicketExtension{},                                                    // 35
 			&utls.SignatureAlgorithmsExtension{SupportedSignatureAlgorithms: officialSigAlgs}, // 13
 			&utls.KeyShareExtension{KeyShares: []utls.KeyShare{
 				{Group: utls.X25519},

@@ -94,19 +94,19 @@ func TestContextWindowIgnoresZeroLengths(t *testing.T) {
 // （把请求打到上游 400 非法参数）。
 func TestGlobalEffortFallbackMatches59Catalog(t *testing.T) {
 	want := map[string][]string{
-		"fast-model":             {"medium"},
-		"balanced-model":         {"medium"},
-		"primary-model":          {"high"},
-		"glm-5.3-flash":          {"low", "high", "max"},
-		"kimi-k3.1-pro":          {"low", "high", "max"},
+		"fast-model":              {"medium"},
+		"balanced-model":          {"medium"},
+		"primary-model":           {"high"},
+		"glm-5.3-flash":           {"low", "high", "max"},
+		"kimi-k3.1-pro":           {"low", "high", "max"},
 		"kimi-k3.1-pro-highspeed": {"low", "high", "max"},
-		"minimax-m3.1-flash":     {"low", "medium", "high", "xhigh", "max"},
-		"gpt-6-sol":              {"low", "medium", "high", "xhigh"},
-		"gpt-6.1-sol":            {"low", "medium", "high", "xhigh"},
-		"gemini-3.8-flash":       {"low", "medium", "high"},
-		"grok-4.7":               {"low", "medium", "high", "xhigh"},
-		"hy4-preview":            {"high"},
-		"deepseek-v4.1-flash-sg": {"low", "high", "max"},
+		"minimax-m3.1-flash":      {"low", "medium", "high", "xhigh", "max"},
+		"gpt-6-sol":               {"low", "medium", "high", "xhigh"},
+		"gpt-6.1-sol":             {"low", "medium", "high", "xhigh"},
+		"gemini-3.8-flash":        {"low", "medium", "high"},
+		"grok-4.7":                {"low", "medium", "high", "xhigh"},
+		"hy4-preview":             {"high"},
+		"deepseek-v4.1-flash-sg":  {"low", "high", "max"},
 	}
 	for id, efforts := range want {
 		cap := staticEffortCap("global", id)
@@ -131,7 +131,7 @@ func TestGlobalModelNamesMatches59Catalog(t *testing.T) {
 		"glm-5.3": true, "glm-5.3-flash": true, "hy4-preview": true, "hy3": true,
 		"kimi-k3": true, "kimi-k3.1-pro": true, "kimi-k3.1-pro-highspeed": true,
 		"minimax-m3.1-flash": true,
-		"gpt-5.6-sol": true, "gpt-5.6-terra": true, "gpt-5.6-luna": true,
+		"gpt-5.6-sol":        true, "gpt-5.6-terra": true, "gpt-5.6-luna": true,
 		"gpt-6-astra": true, "gpt-6-sol": true, "gpt-6-luna": true, "gpt-6.1-sol": true,
 		"gemini-3.8-flash": true, "grok-4.7": true,
 		"hy-image-3.5": true, "kling-video-v3": true,

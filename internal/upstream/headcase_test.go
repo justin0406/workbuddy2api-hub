@@ -51,21 +51,21 @@ func TestNormalizeHeaderSpelling(t *testing.T) {
 	got := normalizeHeaderSpelling(req)
 
 	want := map[string]string{
-		"X-Conversation-ID":     "c1",
-		"X-B3-ParentSpanId":     "p1",
-		"X-B3-SpanId":           "s1",
-		"X-B3-TraceId":          "t1",
-		"acp-connection-id":     "a1",
-		"baggage":               "b=1",
-		"b3":                    "x-1",
-		"traceparent":           "00-x",
-		"x-stainless-arch":      "x64",
-		"X-Request-ID":          "r1",
-		"X-IDE-Version":         "5.9.3",
-		"X-Trace-ID":            "t1",
-		"User-Agent":            "WorkBuddy/5.11.3 WorkBuddy/5.11.3 CLI/2.176.0",
-		"Accept-Encoding":       "gzip, compress, deflate, br",
-		"X-Enterprise-Id":       "ent-1",
+		"X-Conversation-ID": "c1",
+		"X-B3-ParentSpanId": "p1",
+		"X-B3-SpanId":       "s1",
+		"X-B3-TraceId":      "t1",
+		"acp-connection-id": "a1",
+		"baggage":           "b=1",
+		"b3":                "x-1",
+		"traceparent":       "00-x",
+		"x-stainless-arch":  "x64",
+		"X-Request-ID":      "r1",
+		"X-IDE-Version":     "5.9.3",
+		"X-Trace-ID":        "t1",
+		"User-Agent":        "WorkBuddy/5.11.3 WorkBuddy/5.11.3 CLI/2.176.0",
+		"Accept-Encoding":   "gzip, compress, deflate, br",
+		"X-Enterprise-Id":   "ent-1",
 	}
 	for k, v := range want {
 		if h, ok := got.Header[k]; !ok {

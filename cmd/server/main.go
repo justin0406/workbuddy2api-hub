@@ -247,13 +247,20 @@ func main() {
 	up.HTTP.Timeout = time.Duration(cfg.Upstream.TimeoutSeconds) * time.Second
 	// 聊天 SSE 首字节前（响应头）上限：cfg 已 normalize（缺省回落 timeout_seconds）。
 	up.HeaderTimeout = time.Duration(cfg.Upstream.HeaderTimeoutSeconds) * time.Second
-	if tr, ok := up.ChatHTTP.Transport.(*http.Transport); ok {
-		tr.ResponseHeaderTimeout = up.HeaderTimeout
+	// 外层是 FailoverRT（hosts.go 失败标记），拨号参数在内层 *http.Transport。
+	if rt, ok := up.ChatHTTP.Transport.(*upstream.FailoverRT); ok {
+		if tr, ok := rt.Next().(*http.Transport); ok {
+			tr.ResponseHeaderTimeout = up.HeaderTimeout
+		}
 	}
 	// 聊天 SSE 流中空闲上限（S3 空闲监控读取）。
 	up.IdleTimeout = time.Duration(cfg.Upstream.IdleTimeoutSeconds) * time.Second
+	upRT, ok := up.HTTP.Transport.(*upstream.FailoverRT)
+	if !ok {
+		log.Fatalf("upstream transport type unexpected: %T", up.HTTP.Transport)
+	}
 	proxies, err := proxypool.New(stateSibling(cfg.StateFile, "proxy-pool.json"),
-		up.HTTP.Transport.(*http.Transport), upstream.NewDNSDialer(cfg.DNSServers))
+		upRT.Next().(*http.Transport), upstream.NewDNSDialer(cfg.DNSServers))
 	if err != nil {
 		log.Fatalf("proxy pool: %v", err)
 	}
@@ -303,6 +310,9 @@ func main() {
 	up.GlobalEnabled = cfg.Global.Enabled
 	up.ChatBaseGlobal = cfg.Global.ChatBase
 	up.BillingBaseGlobal = cfg.Global.BillingBase
+	up.ChatBaseGlobalBackups = cfg.Global.ChatBaseBackups
+	up.BillingBaseGlobalBackups = cfg.Global.BillingBaseBackups
+	up.HTTPDNSURL = cfg.Upstream.HTTPDNSURL
 	applyCNChatBase(up, cfg)
 	auth.SetGlobalEnabled(cfg.Global.Enabled)
 	// model.json 本地缓存接线（context_length/max_output_tokens 四级查找链第 3 级）：
@@ -1132,6 +1142,14 @@ func applyCNChatBase(up *upstream.Client, cfg *Config) {
 	}
 	if cfg.CN.BillingBase != "" {
 		up.BillingBaseCN = cfg.CN.BillingBase
+	}
+	// 主备入口（hosts.go）：显式配置覆盖缺省（copilot.tencent.com）；配置为空表时
+	// 保留内置缺省——「没配」的意思是「用官方备选域」，不是「不要备选」。
+	if cfg.CN.ChatBaseBackups != nil {
+		up.ChatBaseCNBackups = cfg.CN.ChatBaseBackups
+	}
+	if cfg.CN.BillingBaseBackups != nil {
+		up.BillingBaseCNBackups = cfg.CN.BillingBaseBackups
 	}
 }
 

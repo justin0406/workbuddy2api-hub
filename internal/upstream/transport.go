@@ -125,9 +125,13 @@ func NewDNSDialer(servers []string) *net.Dialer {
 //
 // cfg 为 nil 时用最小默认配置；测试注入 InsecureSkipVerify 用自签 httptest
 // 服务器验证整条链路（生产恒 nil）。
-func newTLSDialer(d *net.Dialer, cfg *tls.Config, fp string) func(context.Context, string, string) (net.Conn, error) {
+//
+// dial 参数是**原始 TCP 拨号函数**（通常 = dialer.DialContext 方法值，或包了 DNS
+// 兜底的版本）：net.Dialer.DialContext 是方法不是字段，没法原地替换；接函数才能
+// 让 TLS 拨号与直连共用同一份 DNS 回退逻辑（hosts.go）。
+func newTLSDialer(dial func(ctx context.Context, network, addr string) (net.Conn, error), cfg *tls.Config, fp string) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		raw, err := d.DialContext(ctx, network, addr)
+		raw, err := dial(ctx, network, addr)
 		if err != nil {
 			return nil, err
 		}
@@ -219,9 +223,18 @@ func (c *Client) rebuildTLSDialer() {
 		if cl == nil {
 			continue
 		}
-		if t, ok := cl.Transport.(*http.Transport); ok && t.DialTLSContext != nil {
-			t.DialContext = d.DialContext
-			t.DialTLSContext = newTLSDialer(d, nil, c.TLSFingerprint)
+		// Transport 外层是 FailoverRT（hosts.go 失败标记），拨号闭包在内层 *http.Transport。
+		var t *http.Transport
+		switch rt := cl.Transport.(type) {
+		case *http.Transport:
+			t = rt
+		case *FailoverRT:
+			t, _ = rt.Next().(*http.Transport)
+		}
+		if t != nil && t.DialTLSContext != nil {
+			// 拨号统一过 DNS 兜底（hosts.go）：SetDNSDialer 换了解析器也不能把回退弄丢。
+			t.DialContext = c.dnsFallbackDial(d.DialContext)
+			t.DialTLSContext = newTLSDialer(c.dnsFallbackDial(d.DialContext), nil, c.TLSFingerprint)
 		}
 	}
 }
@@ -254,7 +267,7 @@ func newTransport() *http.Transport {
 		DialContext: dialer.DialContext,
 		// DialTLSContext 接管整条 TLS 拨号：返回已握手的 conn（包了 headOrderConn），
 		// 让上层写入的明文请求头能被重排成官方顺序。见 newTLSDialer 注释。
-		DialTLSContext: newTLSDialer(dialer, nil, TLSFingerprintNode),
+		DialTLSContext: newTLSDialer(dialer.DialContext, nil, TLSFingerprintNode),
 		// 空 TLSNextProto（非 nil）真正禁 h2：见函数注释。必须 make 而非 nil——
 		// nil 表示「让标准库注入默认 h2 映射」（kongjianguan 实测：设
 		// ForceAttemptHTTP2=false 后日志仍报 h2 timeout，正是这个陷阱）。

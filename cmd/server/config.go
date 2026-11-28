@@ -265,6 +265,10 @@ type Config struct {
 		// 「统一」把 base 写死成一个域，老账号的 token 只在签发域可用。
 		ChatBase    string `json:"chat_base"`
 		BillingBase string `json:"billing_base"`
+		// ChatBaseBackups / BillingBaseBackups 国际版主备入口；缺省空（国际域没有
+		// 官方备选入口，主备语义见 cn.chat_base_backups 注释）。
+		ChatBaseBackups    []string `json:"chat_base_backups"`
+		BillingBaseBackups []string `json:"billing_base_backups"`
 	} `json:"global"`
 
 	CN struct {
@@ -280,6 +284,13 @@ type Config struct {
 		// 旧口径是 www.codebuddy.cn（CodeBuddy CLI 时代，按 CLI 指纹点亮任务用），
 		// 需要退回时填 "https://www.codebuddy.cn"。
 		BillingBase string `json:"billing_base"`
+		// ChatBaseBackups / BillingBaseBackups 主备入口（借鉴 yreidev/workbuddy2api-panel
+		// 的主备切换 + 官方客户端自带的 NetworkFailover 语义）：主入口拨号失败（TCP
+		// 连不上 / DNS 失败 / TLS 握手被复位）时标记 5 分钟，期间选号改走列表里第一个
+		// 健康的备源；TTL 过期自动回探主入口。缺省 CN = ["https://copilot.tencent.com"]
+		//（官方 NetworkFailover 的备选域），global 缺省空。
+		ChatBaseBackups    []string `json:"chat_base_backups"`
+		BillingBaseBackups []string `json:"billing_base_backups"`
 	} `json:"cn"`
 
 	Upstream struct {
@@ -314,6 +325,11 @@ type Config struct {
 		DeviceTokenFile string `json:"device_token_file"`
 		// PassthroughIP 是否透传客户端 IP 给上游（默认 false，反代安全边界）。
 		PassthroughIP bool `json:"passthrough_ip"`
+		// HTTPDNSURL 本地 DNS 解析失败时的 HTTPDNS 兜底查询地址，{host} 为占位符；
+		// 默认空 = 关闭（DNS 正常时零额外请求）。仅覆盖**拨号层**的 DNS 失败回退：
+		// 解析不到上游域名时查它拿 A 记录直拨 IP（TLS SNI 仍是原域名，指纹层零改动）。
+		// 国内被污染环境可用阿里 DoH: https://223.5.5.5/resolve?name={host}&type=A
+		HTTPDNSURL string `json:"httpdns_url"`
 		// DumpDir 非空时把 chat 请求的出站报文 + 上游原始响应落盘（诊断用，见
 		// internal/upstream/dump.go）。默认空 = 不落盘：正文含用户提示词。
 		DumpDir string `json:"dump_dir"`

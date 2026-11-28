@@ -259,7 +259,7 @@ func dialFor(t *testing.T, fp string) func(addr string) (net.Conn, error) {
 	// 里取 host，SNI 会变成 IP，uTLS 按 RFC 不发 SNI 扩展 → ClientHello 少一项，
 	// JA3/JA4 必然对不上（这个坑第一次跑测试时就被抓到了）。
 	cfg := &tls.Config{InsecureSkipVerify: true, ServerName: "www.workbuddy.cn"}
-	tlsDial := newTLSDialer(d, cfg, fp)
+	tlsDial := newTLSDialer(d.DialContext, cfg, fp)
 	return func(addr string) (net.Conn, error) {
 		// 握手必然失败（对端不回），忽略错误——ClientHello 已经发出。
 		conn, _ := tlsDial(t.Context(), "tcp", addr)
@@ -325,11 +325,11 @@ func TestGoFingerprintDiffersFromOfficial(t *testing.T) {
 // TestTLSFingerprintValidation 配置取值校验。
 func TestTLSFingerprintValidation(t *testing.T) {
 	cases := map[string]string{
-		"":       TLSFingerprintNode,
-		"node":   TLSFingerprintNode,
-		"NODE":   TLSFingerprintNode,
-		" go ":   TLSFingerprintGo,
-		"go":     TLSFingerprintGo,
+		"":     TLSFingerprintNode,
+		"node": TLSFingerprintNode,
+		"NODE": TLSFingerprintNode,
+		" go ": TLSFingerprintGo,
+		"go":   TLSFingerprintGo,
 	}
 	for in, want := range cases {
 		got, err := validateTLSFingerprint(in)

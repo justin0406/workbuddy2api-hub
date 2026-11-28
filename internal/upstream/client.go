@@ -1059,11 +1059,26 @@ type Client struct {
 	// WebBaseCN 官网（workbuddy.cn）域：部分「任务领奖」类接口只在此域提供
 	// （Web 成长中心用；CLI 域 copilot.tencent.com 的同名路径返回 400）。
 	WebBaseCN string
+	// *_Backups 主备入口（hosts.go）：主 base 连接层失败被标记后改走第一个健康备源。
+	// CN 缺省 = 官方 NetworkFailover 的备选域 copilot.tencent.com（New() 里填）。
+	ChatBaseCNBackups    []string
+	BillingBaseCNBackups []string
+	WebBaseCNBackups     []string
 
 	// ChatBaseGlobal / BillingBaseGlobal 国际版（global realm）上游 base。
 	// 空 = 缺省默认 https://www.workbuddy.ai（D5）。
 	ChatBaseGlobal    string
 	BillingBaseGlobal string
+	// 国际版主备入口（缺省空：国际域没有官方备选域）。
+	ChatBaseGlobalBackups    []string
+	BillingBaseGlobalBackups []string
+
+	// HTTPDNSURL DNS 失败时的兜底查询地址模板（{host} 占位）；空 = 关闭（hosts.go）。
+	HTTPDNSURL string
+	// hostMarks / httpdns 是 hosts.go 的运行态（不持久化：连接层状态重启归零是正确的）。
+	hostMarks sync.Map // host(lower) → time.Time（标记到期时刻）
+	httpdnsMu sync.Mutex
+	httpdns   map[string]httpdnsEntry
 
 	// GlobalEnabled 是否启用 global realm 路由（config global.enabled，缺省 true）。
 	// false 时即便用户 auth 写了 realm=global 也**不**路由到 global base——
@@ -1096,19 +1111,18 @@ type CreditObserver func(uid string, credits int64)
 func New() *Client {
 	d := newDialer()
 	tr := newTransport()
-	tr.DialContext = d.DialContext
-	tr.DialTLSContext = newTLSDialer(d, nil, TLSFingerprintNode)
 	c := &Client{
-		HTTP:           &http.Client{Timeout: 120 * time.Second, Transport: tr},
-		ChatHTTP:       &http.Client{Timeout: 0, Transport: tr}, // 无总时长；首字节由 ResponseHeaderTimeout 管
-		TLSFingerprint: TLSFingerprintNode,
-		dialer:         d,
 		// ChatBaseCN 取官方桌面端的 endpoint（product.json），不是备选入口
 		// copilot.tencent.com —— 后者是官方 NetworkFailover 里的备选，主入口才是
 		// www.workbuddy.cn。生产实测（同一账号）：/v3/config、billing 汇总、chat
 		// 三条路径两个域返回一致，workbuddy.cn 对海外出口也不复位握手（见
 		// cmd/server/config.go 的 cn.chat_base 注释）。
 		ChatBaseCN: "https://www.workbuddy.cn",
+		// 主备入口缺省：CN 用官方 NetworkFailover 的备选域（hosts.go）。
+		// global 不设缺省（国际域没有官方备选）。
+		ChatBaseCNBackups:    []string{"https://copilot.tencent.com"},
+		BillingBaseCNBackups: []string{"https://copilot.tencent.com"},
+		HTTPDNSURL:           "",
 		// BillingBaseCN 改为 **www.workbuddy.cn**（2026-10-28，5.9.3 真机）。
 		//
 		// 客户端把 CN 侧**全部** billing / growth / activity 打到 workbuddy.cn，没有一条
@@ -1127,6 +1141,20 @@ func New() *Client {
 		// CN 账号恒判 cn，global base 只在 realm=global 的账号上被使用）。
 		GlobalEnabled: true,
 	}
+	c.httpdns = map[string]httpdnsEntry{}
+	// DNS 兜底包在 dialer 上（先包再装进 transport，TLS 拨号自然继承——
+	// newTLSDialer 经 d.DialContext 拿原始连接，SNI 仍由 url.Host 决定）。
+	rawDial := d.DialContext
+	wrappedDial := c.dnsFallbackDial(rawDial)
+	tr.DialContext = wrappedDial
+	tr.DialTLSContext = newTLSDialer(wrappedDial, nil, TLSFingerprintNode)
+	// 连接层失败标记（hosts.go）：包在 transport 外面，HTTP 与 ChatHTTP 共用同一
+	// 包装实例——chat 与短 RPC 的失败观测共享一份 host 健康账。
+	rt := &FailoverRT{next: tr, mark: c.markHostDown}
+	c.HTTP = &http.Client{Timeout: 120 * time.Second, Transport: rt}
+	c.ChatHTTP = &http.Client{Timeout: 0, Transport: rt} // 无总时长；首字节由 ResponseHeaderTimeout 管
+	c.TLSFingerprint = TLSFingerprintNode
+	c.dialer = d
 	c.SanitizeFingerprints.Store(true)
 	c.SanitizeBrandScope.Store("all")
 	return c
@@ -1174,25 +1202,26 @@ const defaultGlobalBase = loginsite.BaseOfficial
 // 按 domain 而不是按 realm 决定主机：国际域有两套主机名并存（老账号
 // workbuddy.ai、官方 CLI 新登录 codebuddy.ai），只按 realm 会把一半账号打到
 // 非其签发域。domain 为空（手写扁平 auth）才回落默认。
+// 主备切换（hosts.go）：解析出的主 base 被标记连接失败时改走配置的备源。
 func (c *Client) globalChatBase(a *auth.Auth) string {
+	primary := defaultGlobalBase
 	if c.ChatBaseGlobal != "" {
-		return c.ChatBaseGlobal
+		primary = c.ChatBaseGlobal
+	} else if b := loginsite.BaseForDomain(a.DomainValue()); b != "" {
+		primary = b
 	}
-	if b := loginsite.BaseForDomain(a.DomainValue()); b != "" {
-		return b
-	}
-	return defaultGlobalBase
+	return pickBase(primary, c.ChatBaseGlobalBackups, c.hostMarkedDown)
 }
 
 // globalBillingBase 生效的 global billing base（优先级同 globalChatBase）。
 func (c *Client) globalBillingBase(a *auth.Auth) string {
+	primary := defaultGlobalBase
 	if c.BillingBaseGlobal != "" {
-		return c.BillingBaseGlobal
+		primary = c.BillingBaseGlobal
+	} else if b := loginsite.BaseForDomain(a.DomainValue()); b != "" {
+		primary = b
 	}
-	if b := loginsite.BaseForDomain(a.DomainValue()); b != "" {
-		return b
-	}
-	return defaultGlobalBase
+	return pickBase(primary, c.BillingBaseGlobalBackups, c.hostMarkedDown)
 }
 
 // globalOn 报告账号是否路由到 global 上游：GlobalEnabled 开且账号 Realm()==global。
@@ -1245,7 +1274,7 @@ func (c *Client) chatBase(a *auth.Auth) string {
 	if c.globalOn(a) {
 		return c.globalChatBase(a)
 	}
-	return c.ChatBaseCN
+	return pickBase(c.ChatBaseCN, c.ChatBaseCNBackups, c.hostMarkedDown)
 }
 
 // brandScopeGlobal 报告身份类规则是否对所有消息角色生效（默认 true）。

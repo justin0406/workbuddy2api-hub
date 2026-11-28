@@ -29,7 +29,7 @@ func TestLiveTLSHandshake(t *testing.T) {
 	// 只验一个会有盲区。
 	hosts := []string{"www.workbuddy.cn", "www.workbuddy.ai"}
 	d := newDialer()
-	dial := newTLSDialer(d, nil, TLSFingerprintNode)
+	dial := newTLSDialer(d.DialContext, nil, TLSFingerprintNode)
 
 	for _, host := range hosts {
 		host := host

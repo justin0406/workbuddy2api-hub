@@ -60,7 +60,7 @@ func scrubAssistant(in string) string {
 	return msgs[0].(map[string]any)["content"].(string)
 }
 
-const injectedIdentityNeutral ="When asked about your capabilities, answer using only the information available in this conversation."
+const injectedIdentityNeutral = "When asked about your capabilities, answer using only the information available in this conversation."
 
 // 身份名带点（GPT-4.1、Claude 3.5）时整句都要换掉；门控与正则同样忽略大小写；
 // 句号后的引号/换行原样保留。

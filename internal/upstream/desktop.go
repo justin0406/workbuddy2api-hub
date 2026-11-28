@@ -64,9 +64,9 @@ const (
 	//
 	// 此前不分档、恒用 global 的三元组，等于给每个国内号都盖了国际版的包指纹
 	// （版本号与安装清单自相矛盾），是最容易被设备侧写识破的一处。
-	desktopVersionCN         = "5.11.3"
-	desktopCommitCN          = "ecace0f7028166695994300182295329b8b95449"
-	desktopReleaseDateCN     = int64(1794502169764)
+	desktopVersionCN     = "5.11.3"
+	desktopCommitCN      = "ecace0f7028166695994300182295329b8b95449"
+	desktopReleaseDateCN = int64(1794502169764)
 	// global 三元组按 5.9.4 国际分发包重采（2026-10-30 拆包）：
 	//   cli/product.json commit = fa0a0901906addaa1a4259f6df347388a5563ded
 	//   cli/product.json date   = 2026-10-29T15:46:44.029Z → 1793288804029
