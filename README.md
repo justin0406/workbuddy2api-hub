@@ -2,53 +2,34 @@
   <img src="https://raw.githubusercontent.com/DGZSbot/ai-icon/refs/heads/main/WorkBuddy.png" alt="WorkBuddy2API" width="120">
 </p>
 
-<h1 align="center">WorkBuddy2API Panel</h1>
+<h1 align="center">workbuddy2api-hub</h1>
 
 <p align="center">
-  <b>把腾讯 CodeBuddy 账号变成 OpenAI 兼容 API 的多账号网关 · 附 Web 管理面板</b><br>
-  Web 面板 · OAuth 浏览器登录 · 账号池轮转 · 熔断与冷却 · 会话粘性 · **联网检索** · 定时签到 / 活跃 / 旅行 / 保活 · <b>成长任务一键完成（17/18）</b> · 流式 / 非流式
+  <b>把腾讯 CodeBuddy / WorkBuddy 账号变成 OpenAI / Anthropic 兼容 API 的多账号网关 · 附 Web 管理面板</b><br>
+  双协议 · OAuth 登录 · 账号池轮转 · 熔断冷却 · 会话粘性 · <b>剩余配额预测降权</b> · <b>主备入口自动切换</b> · 联网检索 · 定时签到 / 保活 · 成长任务一键完成 · 流式 / 非流式 · 面板口令分离
 </p>
 
 <p align="center">
   <img alt="Go" src="https://img.shields.io/badge/Go-1.26.10-00ADD8?logo=go&logoColor=white&style=flat-square">
   <img alt="API" src="https://img.shields.io/badge/API-OpenAI%20%7C%20Anthropic-412991?style=flat-square">
-  <img alt="Deploy" src="https://img.shields.io/badge/Deploy-Single_Binary%20%7C%20Docker-2496ED?style=flat-square">
+  <img alt="Deploy" src="https://img.shields.io/badge/Deploy-Single_Binary%20%7C%20Docker%20%7C%20OpenWrt-2496ED?style=flat-square">
   <img alt="License" src="https://img.shields.io/badge/License-MIT-green?style=flat-square">
 </p>
 
 ---
 
-> **本项目是 [Sliverkiss/workbuddy2api](https://github.com/Sliverkiss/workbuddy2api) 的增强分支**（fork）。
-> 在上游基础上重构了可视化运维层；对上游的同步止于其停更前的最后一次更新（`ea8b1e5`），此后由本分支独立演进。
-> 差异概览见 [与上游的差异](#-与上游的差异)；上游设计的精巧之处（账号池调度、错误分类、提示词体系）原样保留，详见下文与上游 README。
+> **血缘**：本仓是 `Sliverkiss/workbuddy2api`（已删库）→ `linguo2625469/workbuddy2api-panel`（2026-10-21 停更）→ `misakano7545/workbuddy2api-panel`（活跃延续）→ **本仓** 的第四棒；同时融合了 [niyouqianma/workbuddy2api-hub](https://github.com/niyouqianma/workbuddy2api-hub)（Python 血脉）的三个独门能力：**剩余配额窗口预测降权**、**出站头逐路径审计纪律**、**发布校验和 / OpenWrt ipk 发布矩阵**。完整的双仓对决与移植取舍见 LICENSE 血缘链与 [docs/audit/](docs/audit/)。
 >
-> 感谢 [linguo2625469/workbuddy2api-panel](https://github.com/linguo2625469/workbuddy2api-panel/)，以及原仓库删库后的延续 [HanawaBanana/workbuddy2api](https://github.com/HanawaBanana/workbuddy2api)。
+> 感谢 Sliverkiss / linguo2625469 / misakano7545 / niyouqianma 四位维护者——没有这条互相借鉴的链路，就没有本仓。
+>
+> [English](README.en.md)
 
 > [!IMPORTANT]
-> **本仓的源头 [Sliverkiss/workbuddy2api](https://github.com/Sliverkiss/workbuddy2api) 早已删库停更**：原仓库连同代码、issue 与提交历史整体消失，不再可访问。本仓属于那次删库之后延续下来的分支，链路为 `Sliverkiss/workbuddy2api` → `linguo2625469/workbuddy2api-panel` → 本仓，**中间每一环都没有官方支持与后续保障**。
+> **风险自评（如实）**：本仓是**非官方**网关；源头仓库已删库、直接上游已停更，**每一环都没有官方支持与后续保障**。上游（腾讯）自 2026-10-23 起持续收紧对非官方客户端的识别与拦截——**通道可能随时不可用，账号风控/封禁由使用者自行承担**。本仓维护者精力有限，更新随缘、响应不定，不构成任何 SLA。
 >
-> **本仓的直接上游 [linguo2625469/workbuddy2api-panel](https://github.com/linguo2625469/workbuddy2api-panel) 已于 2026-10-21 宣布停止维护**：不再更新代码、不跟进上游变化、不再处理新的 issue / PR。原话给出的原因是上游开始禁用反代、作者精力有限，以及批量小号 / 售卖额度的滥用。
+> **维护方式披露**：issue/PR 处置、代码审查与修复实现由 AI 编码 agent 辅助完成，合并与发布决策由维护者本人作出。
 >
-> 本仓不是它的官方延续，是自用增强分支，**仍在按自己的节奏维护**——已合入的修复不回退，问题与 PR 在本仓处理。
->
-> **维护方式披露**：本仓的 issue / PR 处置、代码审查、测试与修复实现由 **Ekko Studio + Hermes Agent**（AI 编码 agent）辅助完成，合并与发布决策由维护者本人作出。这与上游停更前一贯的披露方式相同，请知悉后再使用或参与贡献。
->
-> **关于作者与维护节奏**：本仓作者现实身份是一名在读大学生、摄影爱好者，也是玉林市公共汽车公司的公交迷。因家庭经济困难，周末需兼职于玉林市某公司从事相关工作，业余还有自己的兴趣与生活。**这不代表作者有全部精力投入维护**——本项目是兴趣驱动，更新随缘、响应不定，可能出现较长时间没有提交；也请不要把它当作有 SLA 的商业项目或有求必应的服务。作者没有跑路，只是精力有限，看到的问题会在有余力时处理。
->
-> 尽管时间有限，作者仍保有一部分精力用于维护本项目——在自己的电脑上对相关请求做抓包分析（自有设备、本人账号），据此定位并修复接口变化。**感谢上游仓库及相关维护者，在作者最艰难的时期仍给予支持、陪着这个项目继续开发；也感谢腾讯 WorkBuddy 提供的相关服务。**
->
-> **AutoBot CI（开发中）**：本仓正在开发 `.github/workflows/autobot.yml` + 根目录 `AutoBot.yml`——每天定时 clone 一批同类实现（含本仓上游与其他参考仓库），由 agent 读代码写差异报告，再按报告写 Go 实现并开 PR。**该流水线目前处于开发阶段**：分片策略、报告质量与自动 PR 的筛选规则都还在调整，可能误报、漏报、开出需要人工打回的 PR，请勿把它的产出当作既成能力依赖；稳定性与信任度以后续说明为准。
->
-> 风险自评：**上游随时可能彻底收紧导致通道不可用**；因使用非官方客户端导致的账号风控 / 封禁，由使用者自行承担。
-
-> [!WARNING]
-> **郑重提醒**——这段话针对两类人：**现实中与作者同校的使用者**，以及**拿本项目搭建对外中转站、做批量小号 / 售卖额度等恶意滥用的人**。
->
-> 作者无法追踪、也不会去追踪任何人的行为，不对任何人行使监控。但必须把话说清楚：上述用法**严重违背上游项目作者与维护者的初衷**，也是消耗本仓作者维护动力的最大来源——本项目免费、开源、由一名学生用课余时间维护，不是给任何人拿去转卖的资源。
->
-> 如果哪一天这个项目**确确实实让作者心力憔悴、不再有动力维护，本仓会像上游那样停止维护**，且不另行通知。上游的今天，可能就是本仓的明天，请自重。
->
-> 同样的底线也适用于**同校使用者**：若有人出于一己私利，或以作者无法理解、也不知情的行为，把本项目的情况反映到**学校信息中心**、作者所在的**二级学院**，乃至**学院院长与校方其他上级领导**，藉此换取奖学金等个人好处，**本仓也会同时停止维护**。这不是赌气——接受核查、说明与后续处理所占用的时间与心力，已经超出本仓能承受的维护成本。
+> **反滥用底线**：本项目免费、开源、仅限**本人授权账号、个人自用**。拿它搭对外中转站、做批量小号、售卖额度——任何一种都会加速整条血脉走向停更（上游禁用反代的首要诱因就是这类滥用）。请自重。
 
 ## 项目简介
 
@@ -59,15 +40,6 @@ WorkBuddy2API 是一个自托管的 **OpenAI 兼容反向代理网关**，将腾
 - 对客户端暴露 `chat_completions`、`codex_responses` 与 `anthropic_messages`。模型名原样交给上游，不把 `claude-*` 改写成别的模型。
 
 > ⚠️ 合规须知：本项目是**非官方**网关，使用 CodeBuddy 账号作为上游，**仅限本人授权账号、本机 / 私有环境测试**。详细边界见[安全与合规](#安全与合规)。
-
-## 合作伙伴
-
-<a href="https://www.ipwo.net/?ref=githubworkbuddy2apipanel"><img width="5120" height="601" alt="30f235b8d74c22bdf31db956230949a6" src="https://github.com/user-attachments/assets/e74e1c0a-d60f-46df-ae2f-84cbfb796db2" /></a>
-
-IPWO 住宅代理：为全球 API 连接提供灵活的网络支持。
-覆盖 195+ 个国家和地区的 9000 万+ 住宅 IP 资源，支持 HTTP(S)、SOCKS5 协议，以及国家和城市级定位。适用于 API 接入、跨境开发、网络连接测试及数据采集等场景。动态支持免费测试，静态IP低至9.9元/月/条。90折扣码：`0200`
-
-注册地址：https://www.ipwo.net/?ref=githubworkbuddy2apipanel
 
 ## 核心能力
 
@@ -83,6 +55,9 @@ IPWO 住宅代理：为全球 API 连接提供灵活的网络支持。
 | 💬 **系统提示词体系** | 网关自有提示词替换客户端 system（默认 `custom`），从源头消灭 system 来源的内容误报；`passthrough` 遇拦截自动降级重试 |
 | 🗑️ **指纹脱敏** | 出站请求体黑名单指纹字段清洗（可关闭），与提示词体系两层叠加 |
 | 📊 **可观测** | 每请求一行表格日志（TTFB / token 速率 / uid）；**运行日志按天落盘**（重启回填、按今日/3 天/7 天导出 ZIP）；**上游劣化滑窗告警**（5 分钟窗内 TTFB≥8s 占比≥30% 或 5xx≥10% 时打一条聚合 WARN——「全 200 但每个请求 20 秒」这种无告警停摆从此可见）；`/healthz` 带 `service` 身份标识可接负载均衡 / 宿主探活 |
+| 🧮 **剩余配额预测降权** | 6004 撞线历史反推每个 (账号, 模型) 的 24h 预算（撞线前 24h 成功用量采样，跨天 6/3/1 加权、同账号先均值再跨账号），剩余占比 ≤5%/15%/30% 的组合选号权重除 4/3/2/1——撞线前主动避让快烧完的配额线，而不是等 429 才反应。只降权不排除；`features.remaining_priority_enabled` 默认关，热生效 |
+| 🌐 **主备入口自动切换** | 主域 TCP/DNS/TLS 握手失败自动标记 5 分钟，期间改走备源（CN 缺省 = 官方 NetworkFailover 的 copilot.tencent.com），到点回探主入口；`upstream.httpdns_url` 可选 DNS 失败 HTTPDNS 兜底直拨（SNI 不变，指纹层零改动） |
+| 🔐 **面板口令分离** | `-set-panel-password` 把面板与 api_key 拆成两把钥匙（PBKDF2-SHA256 信封，改口令不落明文）；失败按 IP 滑窗限速（5 次/10 分钟封 15 分钟，连续封禁翻倍封顶 1h）；未配置口令时维持 api_key 共用旧行为，前端零改动 |
 | 💾 **状态持久化** | 池状态本地原子落盘 + Upstash Redis 异步镜像（可选），重启择新恢复 |
 | 🎬 **媒体生成 + MCP** | 生图 / 改图 / 出视频（异步任务，可阻塞等结果）与 `POST /mcp`（MCP 工具：生成图片、改图、生成视频、查任务、列媒体模型）；记账、换号、错误策略与对话走同一条路径。另有**可选**的「裁掉右下角水印」后处理（默认关闭）。3D 生成（`/v1/3d/*` + `generate_3d` / `get_3d_task`）代码已就绪但**默认关闭**，打开后临时云凭证由网关用已登录账号自动签发（默认，无须手工收集；也可手工覆盖，见下） |
 | 🖥️ **Web 管理面板** | 内嵌单页面板（明暗主题），账号运维 / 模型档位查询 / 在线改配置（热生效）/ 运行日志 / 积分任务，见 [Web 管理面板](#-web-管理面板) |
@@ -466,7 +441,7 @@ nssm set wb2api-panel Start SERVICE_AUTO_START
 nssm set wb2api-panel AppExit Default Restart
 nssm set wb2api-panel AppStdout 'C:\wb2api\service.log'
 nssm set wb2api-panel AppStderr 'C:\wb2api\service.log'
-nssm start wb2api-panel
+nssm start wb2api-hub
 ```
 
 WinSW 同理（`<startmode>Automatic</startmode>` + `<onfailure action="restart"/>`），不另举例。
@@ -481,8 +456,8 @@ $act = New-ScheduledTaskAction -Execute $exe -WorkingDirectory (Split-Path $exe)
 $trg = New-ScheduledTaskTrigger -AtStartup
 $set = New-ScheduledTaskSettingsSet -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) `
        -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
-Register-ScheduledTask -TaskName 'wb2api-panel' -Action $act -Trigger $trg -Settings $set -RunLevel Highest
-Start-ScheduledTask -TaskName 'wb2api-panel'
+Register-ScheduledTask -TaskName 'wb2api-hub' -Action $act -Trigger $trg -Settings $set -RunLevel Highest
+Start-ScheduledTask -TaskName 'wb2api-hub'
 ```
 
 两个坑：
@@ -503,17 +478,28 @@ Start-ScheduledTask -TaskName 'wb2api-panel'
 macOS 上不用自己拼常驻方案：社区维护了一个菜单栏启动器，常驻图标里能启停 `wb2api`、看账号池健康度、一键更新（下载 → sha256 校验 → 停服 → 原子替换 → 重启，失败回滚），模型清单里能直接复制免费模型的 ID。
 
 - 源码与 Release：[`hardwin2023/workbuddy2api-panel`](https://github.com/hardwin2023/workbuddy2api-panel)（`macapp/` 目录，`swiftc` 直接编译，不需要 Xcode 工程）
-- 更新源已指向本仓库的 Release，资产按 `darwin-<arch>.zip` 选取，`checksums` 走 GitHub 每个资产自带的 sha256 `digest`（拿不到就中止，不降级）
+- 更新源已指向本仓库的 Release，资产按 `wb2api-hub_<version>_darwin_<arch>.zip` 选取（含 `darwin-<arch>` 片段），`checksums` 走 GitHub 每个资产自带的 sha256 `digest`（拿不到就中止，不降级）
 
 **这属于第三方项目，本仓库不构建、不验证它**：我们的 CI 只有 Linux 构建机（`binaries.yml` / `docker-ghcr.yml`），Swift 应用在这里没有回归手段。把它单独放一个仓库 + 这里给个入口，是刻意选择——避免往本仓库塞一份没人能在 CI 上验过的代码。它读的 `/v1/models` 字段（含 `credits` / `promo_*`）由本仓库保证向后兼容：新增字段只增不改，旧客户端读到多少还是多少。
 
 DMG 未公证，首次打开需要右键 →「打开」。
 
-## 🆚 与上游的差异
+## 部署
 
-本分支相对 [上游 master](https://github.com/Sliverkiss/workbuddy2api) 的增量（均已在真实多账号环境验证）：
+| 方式 | 命令 / 说明 |
+|---|---|
+| **Docker（推荐）** | `bash <(curl -fsSL https://raw.githubusercontent.com/justin0406/workbuddy2api-hub/main/scripts/quick-deploy.sh)`——生成 compose + config.json 并起容器；或直接用仓内 `docker-compose.yml`（镜像 `ghcr.io/justin0406/workbuddy2api-hub`，多架构） |
+| **裸二进制** | Release 页按平台下载 `wb2api-hub_<ver>_<os>_<arch>.zip`，解压即用（Windows 双击 / `-m` 启动略，macOS arm64 原生不套 Docker）；首启自动生成含随机 `api_key` 的 `config.json` |
+| **OpenWrt** | Release 页下载 `wb2api-hub_<ver>_<arch>.ipk`（aarch64 / x86_64），`opkg install` 后 `/etc/init.d/wb2api-hub start`；配置在 `/etc/wb2api-hub/config.json`（conffiles，升级不覆盖） |
+| **发布完整性** | 每个 Release 附 `sha256sums.txt`，下载后 `shasum -a 256 -c` 就地核对 |
 
-### 新增
+面板与 API 同端口：`http://127.0.0.1:7863/panel/`（面板）与 `http://127.0.0.1:7863/v1`（API）。默认只绑回环；对公网暴露前请先 `-set-panel-password` 设面板口令并配 TLS。
+
+## 🆚 血脉增量总账
+
+下表是整条血脉相对 Sliverkiss 原始上游的**累计**增量（linguo / misakano / 本仓逐代叠加，均已在真实多账号环境验证；本仓逐代继承，未删减任何一行）：
+
+### 血脉新增
 
 | 能力 | 说明 |
 |---|---|
@@ -540,14 +526,14 @@ DMG 未公证，首次打开需要右键 →「打开」。
 | **用量页积分历史** | 用量视图新增「积分与 token 按小时」表：每小时列出请求数 / prompt / completion / 合计 token / **扣费积分** / 兑换率（1 积分换多少 token，倒序，最近一小时在最上面），卡片另给窗口内积分合计与兑换率。积分取上游末帧 `usage.credit`，**未观测到的请求不计**（「没测到」≠「没花钱」）；随小时桶一起折叠进日桶，保留 90 天；另给窗口内**总积分**卡片（`usage.credit` 求和，无样本时显示 —） |
 | **模型能力透出** | `/v1/models` 附带 `context_length` / `max_output_tokens` / 工具·视觉·思考能力标记 / 积分倍率等上游真实字段，并声明 `reasoning_supported_efforts` / `reasoning_default_effort`：默认档按 `thinking.*` 策略写成网关**实际生效档**（策略关闭时忠于上游），`can_disable_thinking` 的模型在档位表里追加 `off`，目录只给固定档的模型声明为单档 |
 | **models.dev 形状能力声明** | 上一条之外，`/v1/models` 每条再**追加**一组 models.dev 词表字段，给只认这套词的客户端（magpie 等）读：`modalities`（`input` 按 `supports_images` 给 `["text"]` 或 `["text","image"]`；`output` 对话模型恒 `["text"]`、出图模型 `["image"]`）、`limit`（`context`/`output` 直接搬同一轮的 `context_length`/`max_output_tokens`，缺哪个省哪个，**不拿 1M/131072 兜底**）、`tool_call`、`reasoning`、`reasoning_options`（档位取 `reasoning_supported_efforts` 去掉 `off`；有 `off` 或 `can_disable_thinking` 时补 `{"type":"toggle"}`）。**纯追加**：既有键一个字节都不改（`cn:` 前缀、`object`、`created`、`owned_by` 照旧），无数据源的字段（`cost`/`attachment`/`structured_output`/`knowledge`/`release_date`）一律不写——客户端按「字段在不在」判能力，编造比缺失更糟。另加 `supported_reasoning_levels`（`[{"effort":"low"},…]`）：**这是本组里唯一不属于 models.dev 词表的键**，因为 magpie 解析厂商列表时只认它（`internal/catalog/live.go:704` 的 `liveModel.Levels`），「关闭思考」按其 `EffortRank` 写成 `none` 而不是 `off`，出图与无档位模型整键不写。不认这些键的客户端按 JSON 惯例忽略。面板自己的 `/panel/api/models` 不受影响，仍是网关形状 |
-| **安全加固** | 常量时间密钥比较（`internal/httpauth`）、CSP 与安全响应头、UID 白名单防路径穿越、前端属性转义修复 |
+| **安全加固** | 常量时间密钥比较（`internal/httpauth`）、CSP 与安全响应头、UID 白名单防路径穿越、前端属性转义修复；面板口令与 api_key 分离（PBKDF2 信封 + IP 登录限速 + 已验证 token 内存缓存，见核心能力表） |
 | **入站请求体上限（OOM 护栏）** | `server.max_payload_bytes`（默认 64 MiB，允许 8–512 MiB）：读体是 `io.ReadAll` 无界的，一次几百 MB 的上传就能把网关连同伴生面板一起 OOM。超限**先排空有限字节再回** `413 payload_too_large`（不排空则 net/http 关连接，客户端只看到 connection reset）；OpenAI / Anthropic 两种入口各回各自形状。上限刻意远高于真实会话（多图长会话实测几 MB 量级），**不做大请求预拦截**——8 MiB 那种紧上限曾因多图长会话被移除 |
 | **11140 风控连坐保护** | 11140 的两种形态都认（英文 `request illegal` / 中文「账号存在异常行为，已被限制使用」与 `unusual activity`；**code + 文案必须同时成立**，否则会把同 code 的模型级限流误判成账号终态）。命中**就地停手、不换号**——原来的「禁用该号 + 立刻换下一个」会让一个请求顺着轮转把整池账号逐个送进风控；同一 15 分钟窗内 ≥2 个不同账号被限制 → 全池暂停派发 `upstream.restriction_hold_seconds`（默认 1800s；0 = 只停手不暂停），期间 `503 account_restricted_hold` + `Retry-After` |
 | **领养前置修复** | 上游 `travelAdopt` 缺 report 前置导致领养恒失败于 `first_buddy task not completed yet`；本分支修正后实测 +300 到账（3/3 账号） |
 | **原生工具调用标记还原** | 上游（DeepSeek 系）的工具调用原生语法是带全角竖线的标记文本，**仅在请求声明了 `tools` 时**才被上游解析成结构化 `tool_calls`。实测 `tools` 声明在中转环节（Responses → chat/completions 等）丢失是常态，此时模型仍想调工具，标记就以纯文本落进 `content`——Codex 这类只执行结构化 `function_call` 的客户端会把它当普通正文写进会话历史，回合直接结束、工具一次都没跑。网关在出站响应里识别并还原成 `tool_calls`（流式与非流式都覆盖，见下文） |
 | **零输出守卫** | 上游「收下请求却零输出」（HTTP 200 + `finish_reason=length` + 正文/思考/工具全空，典型成因：输入越过模型**真实**窗口，声明的 `context_length` 被虚报）此前被当成一次成功：客户端拿到空正文，网关零日志零计数，下一次照旧挑同一个号撞同一面墙。现在流式在**写出第一个字节之前**判出来（首帧否决窗口延长到首个**可见输出**帧，role 帧不提交响应头）→ 换号重发一次，客户端完全无痕；非流式在聚合体上判定，同样重发一次。全池都撞则如实回 `502 zero_output_length` + 可行动 hint（缩短输入 / 调大 `max_tokens`），**不罚账号、不冷却**（这是请求形态问题，不是账号健康问题） |
 | **整体不可用模型提升** | 11102「该后端无此模型」原是逐账号负缓存：模型整体下架时每个号都要白撞一次，期间 `/v1/models` 照旧列出它。现在同一 realm 有 **≥2 个不同账号**都被上游明确回 11102 → 记为整体不可用（**只凭上游阳性证据，绝不从「远端目录里没有」反推**；11158「号型不允许」是账号权限差异，不参与提升）→ `/v1/models` 不再列出、点名调用在打上游之前 `400 model_unavailable` 指去换模型；面板「整体不可用模型」单列一张表（与「模型锁池」分清：那是限流等就有，这是等不到），给命中账号数 / 复检时刻 / 上游原话 + 逐条与一键恢复（恢复同时清掉各号的 11102 负缓存，否则「恢复了但请求永远挑不到号」）。24h 自动复检，随 `state.json` 持久化 |
-| **账号备份 / 迁移（未实现，待做设计）** | 面板「添加账号 → 备份 / 迁移」：导出为自包含快照（凭据原文 + 备注 + realm + 企业 id + device token），支持**逐个勾选**子集；可选口令加密，**加密在浏览器侧完成**（PBKDF2-SHA256 200k + AES-GCM），口令与明文都不经过网关落盘与日志。导入两种模式取**白名单**（未知值一律 400，不静默回落）：`merge` **只增加**——池中已有的 uid 一个字节都不写（从别人的老备份导入不会用陈旧 token 打断本机活跃号）；`replace` 覆盖/新增，但**快照外的账号一律保留**（刻意不提供「整体替换」，删凭证不可逆）。判重三层：池内 uid → 文件内重复 uid → 规范化（trim + 小写）后重复。备份**不含**本机配置、模型黑名单、保留积分阈值、排程与告警设置，导出文件里用 `note` 写清这条。**当前 main 上没有这个实现**（全树无 PBKDF2 / AES-GCM / `crypto.subtle`，账号导入只有 cockpit 格式一条路），别按这行去面板里找按钮。**已落地的只有一个最小版本**：面板「账号池 → 导出账号」= `GET /panel/api/accounts/export`，输出明文 JSON `{"accounts":[…]}`（凭据原文 + nickname/domain/realm/enterprise_id/expires_at，**不含**备注、暂停/禁用/分组这类运行态），与导入同形，导出的文件直接喂回 `POST /panel/api/import/cockpit` 就能搬到另一台；没有口令加密、没有逐个勾选（issue #287）。要加密快照或子集导出仍按上面那行做设计；眼下整体迁移也可以直接搬 `auths/` + `data/` 目录（见「账号管理」与「凭据管理（auths）」两节） |
+| **账号备份 / 迁移（未实现，待做设计）** | 面板「添加账号 → 备份 / 迁移」：导出为自包含快照（凭据原文 + 备注 + realm + 企业 id + device token），支持**逐个勾选**子集；可选口令加密，**加密在浏览器侧完成**（PBKDF2-SHA256 200k + AES-GCM），口令与明文都不经过网关落盘与日志。导入两种模式取**白名单**（未知值一律 400，不静默回落）：`merge` **只增加**——池中已有的 uid 一个字节都不写（从别人的老备份导入不会用陈旧 token 打断本机活跃号）；`replace` 覆盖/新增，但**快照外的账号一律保留**（刻意不提供「整体替换」，删凭证不可逆）。判重三层：池内 uid → 文件内重复 uid → 规范化（trim + 小写）后重复。备份**不含**本机配置、模型黑名单、保留积分阈值、排程与告警设置，导出文件里用 `note` 写清这条。**当前 main 上没有这个实现**（PBKDF2 目前只用于面板口令哈希（`internal/auth/panelauth.go`），AES-GCM 只用于账号凭证落盘信封（`internal/auth/wbencrypted.go`）；浏览器侧备份加密与账号导入加密快照仍未实现，账号导入只有 cockpit 格式一条路），别按这行去面板里找按钮。**已落地的只有一个最小版本**：面板「账号池 → 导出账号」= `GET /panel/api/accounts/export`，输出明文 JSON `{"accounts":[…]}`（凭据原文 + nickname/domain/realm/enterprise_id/expires_at，**不含**备注、暂停/禁用/分组这类运行态），与导入同形，导出的文件直接喂回 `POST /panel/api/import/cockpit` 就能搬到另一台；没有口令加密、没有逐个勾选（issue #287）。要加密快照或子集导出仍按上面那行做设计；眼下整体迁移也可以直接搬 `auths/` + `data/` 目录（见「账号管理」与「凭据管理（auths）」两节） |
 | **生图 / 改图端点** | `POST /v1/images/generations`、`POST /v1/images/edits`：目录里的 image 模型单列进 `/v1/models`（`image_generation=true`），上游 `/v2/images/generations`、`/v2/images/edits` 透传；`image` 支持公网 URL / `data:` URL / multipart；回执原样透传（含 `usage.credit`），不转存字节 |
 | **出视频端点** | `POST /v1/videos/generations`（上游 `/v2/videos/generations` 提交 → `/v2/videos/tasks` 轮询 → 透出签名直链）+ `GET /v1/videos/{task_id}` + `POST /v1/videos/tasks`。缺省异步秒回 `task_id`（实测 minimax 4s ≈124s、kling 4s ≈473s 出片，所以缺省不等），`wait=true` 才阻塞到出片；任务→账号台账进程内保存，带「已记账」标记与用量快照——重复查询既不重复记账、也不丢 `usage`（上游只回一次） |
 | **生 3D 端点（默认关闭）** | `POST /v1/3d/generations`、`POST /v1/3d/tasks`、`GET /v1/3d/{job_id}`（上游 `agenttool/v1/tcproxy`，TC3 签名）。凭证默认**自动签发**（`features.three_d_auto_token`，默认 true：账号 access token → 官方 `/v2/api-keys` 换 `ck_t_`，按账号缓存、拒绝自动重签；协议自官方客户端 5.9.3 提取并于 2026-11-14 真机验证），`features.three_d_temp_tokens` 作手工覆盖，开关默认关闭（`features.three_d_enabled`）；缺凭证回 503、关着回 403，都不打上游。任务→账号台账与视频同构（`wait` 最长 600s、有界探测自愈、记账只一次、用量快照）。**已做真实上游联通验证**（提交/DONE/计费/下载全链路） |
@@ -557,4 +543,20 @@ DMG 未公证，首次打开需要右键 →「打开」。
 | **预告式收尾救援（可关）** | 模型把话停在半句上（「……：」或「我将…」）却回 `finish_reason=stop` 时，网关补发一次续写，把剩余内容接上去（issue #245 的长会话断写）。代价是每救一次就多打一次上游、重付一遍整段 prompt；这条救援往对话里追加的是 **role=user** 的合成指令，所以使用 `【内部续写指令·非用户输入】` 中性前缀，既让模型能区分真实用户输入，又不暴露项目或网关名称。面板概况卡片显示**今日救援次数**；设 `features.narration_enabled=false` 可整条关掉（热生效，关后行为回到「模型说停就停」）。调试「为什么没救」用 `WB2API_RESCUE_TRACE=1`（只记枚举码，见 `references/rescue-gate-matrix.md`） |
 | **嵌入端点（实验）** | `POST /v1/embeddings`：OpenAI 兼容嵌入，默认关闭（`features.embeddings_enabled`）。上游 `POST /v2/embeddings` 与对话是两套注册表，实测只有 `bge-m3`（1024 维）；`11351` 映射成 404 `model_not_found`，回程补 `object`/`index`，条数不符 502。关闭时回 403 `embeddings_disabled`。单条 `input` 上限约 8192 token（bge-m3 `max_position_embeddings`）：超了上游回 11353/TEI 413，本端回 400 `input_too_large` 且不换号；只限单条，没有单独的条数/总量上限（仍受 8 MiB 请求体上限约束），别按字符数截断 |
 | **补签卡每轮上限** | `schedule.makeup_cards_per_round`（默认 `0` = 不限，保持既有行为）。补签会改账号历史，保守部署设 `1` 即每轮只补一张，剩余漏签下一轮继续；面板保存后热生效 |
+### 本仓（justin0406 fork）新增
 
+| 能力 | 说明 |
+|---|---|
+| **剩余配额预测降权** | `internal/predict`：6004 撞线历史反推 (账号, 模型) 的 24h 预算，选号按剩余占比降权（移植 niyouqianma 血脉，与基座的窗口探针/墙钟冷却/用量聚合拼成完整预测体系）。`features.remaining_priority_enabled` 默认关，热生效；事件簿 `predict-events.json` 随数据目录持久化 |
+| **主备入口自动切换** | `internal/upstream/hosts.go`：连接层失败按 host 标记 5 分钟，chatBase/billingBase 自动改走备源（CN 缺省 = 官方 NetworkFailover 的 copilot.tencent.com）；`upstream.httpdns_url` 可选 HTTPDNS 兜底直拨（借鉴 yreidev 血脉） |
+| **面板口令分离** | `-set-panel-password` 交互式写 PBKDF2 信封（stdlib `crypto/pbkdf2`，修正 Python 血脉无盐 SHA-256 的不足）；IP 滑窗限速 + 已验证 token 内存摘要缓存 |
+| **OpenWrt ipk 发布** | `scripts/pack_ipk.py`（纯 Python ar/tar，BSD/GNU ar 兼容）出 unified ipk，procd 托管 + conffiles 保护配置；release 附 sha256sums.txt |
+| **审计与复盘制度** | `docs/audit/`：出站头逐路径审计（证据分级：参考线索 ≠ 逐字节验证）+ 事故复盘索引（每场事故必须留下一行代码或一条测试）+ 11-128 渠道校验排障手册 |
+| **一键部署** | `scripts/quick-deploy.sh`：Docker compose 一键起（卷路径与仓内真实 compose 对齐），公网模式内置面板口令/TLS 提醒 |
+
+## 安全与合规
+
+- **非官方网关**：使用腾讯 CodeBuddy / WorkBuddy 账号作为上游，官方不提供 OpenAI 形态的开放 API。**仅限本人授权账号、本机 / 私有环境测试**；不要使用主账号，不要共享账号，不要用于商业转售。
+- **账号风险自担**：因使用非官方客户端造成的风控、限流或封禁，由使用者自行承担（上游自 2026-10-23 起持续收紧识别）。
+- **凭证不出本机**：运行时读取的账号凭证只保存在本机 `auths/` 目录，落盘走 AES-256-GCM 信封；本仓无任何凭证上报/遥测端点（`docs/audit/` 的审计口径同样覆盖这一条）。若怀疑泄漏：立即关闭公网暴露 → 联系官方吊销全部 OAuth/设备授权 → 确认旧 token 返回 401 后再重新授权。
+- **公开部署三件套**：改掉默认 `api_key`、`-set-panel-password` 设面板口令、前置 TLS 反代。
