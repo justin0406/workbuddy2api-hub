@@ -18,6 +18,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"sort"
 	"strconv"
@@ -462,13 +463,24 @@ func bearerOf(r *http.Request) string {
 	return tok
 }
 
-// remoteIP 取直连对端的主机部分。刻意不解析 X-Forwarded-For：该头客户端可伪造，
-// 按它限速等于形同虚设；反代部署下应让反代做限速，或经可信代理白名单透出真实 IP
-// （本仓先不做——配置错把伪造头当真的代价，大于拿不到真实 IP 的代价）。
+// remoteIP 取客户端 IP，用于登录限速分桶。
+//
+// 与 server 侧 requestClientIP（logging.go）同一判据：**直连对端是回环/私网**
+// 时才采信 X-Forwarded-For 首段——常规反代（Caddy 同机、Docker 桥接）的 TCP 对端
+// 恒为代理，XFF 才是真实客户端。这个口径不是可选项：Docker Desktop 实测里容器
+// 看到的对端恒为 192.168.65.1，不采信 XFF 的话所有用户共享一个限速桶，一个人
+// 试错五次把全家锁在门外（2026-11-29 公网 v6 部署实锤）。反过来，端口若被直连
+// 暴露，XFF 由对端自己填——伪造头只能换限速桶（多几个并行桶），打不动 PBKDF2
+// 本身；限速分桶的精度损失换取「有意义的按 IP 分桶」，是划算的取舍。
 func remoteIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
 	if err != nil {
-		return r.RemoteAddr
+		host = strings.TrimSpace(r.RemoteAddr)
+	}
+	if ip, perr := netip.ParseAddr(host); perr == nil && (ip.IsLoopback() || ip.IsPrivate()) {
+		if fwd := upstream.ExtractClientIP(r); fwd != "" {
+			return fwd
+		}
 	}
 	return host
 }

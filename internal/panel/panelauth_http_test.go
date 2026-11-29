@@ -12,6 +12,36 @@ import (
 
 // 口令模式的 HTTP 层门禁：PBKDF2 校验、api_key 不再放行、失败限速 429、
 // 首验后缓存（第二轮不重跑 KDF 也能过）。
+
+// remoteIP 判据：Docker Desktop / 反代背后（对端私网）采信 XFF——不同 XFF 各自
+// 独立分桶，互不连坐；直连公网（对端公网 IP）则无视 XFF 防伪造。
+func TestRemoteIPTrustsXFFOnlyFromPrivatePeer(t *testing.T) {
+	mk := func(remoteAddr, xff string) string {
+		req := httptest.NewRequest("GET", "/panel/api/overview", nil)
+		req.RemoteAddr = remoteAddr
+		if xff != "" {
+			req.Header.Set("X-Forwarded-For", xff)
+		}
+		return remoteIP(req)
+	}
+	// Docker Desktop 桥接：对端恒 192.168.65.1（私网）→ 信 XFF。
+	if got := mk("192.168.65.1:54321", "2409:8a34::1"); got != "2409:8a34::1" {
+		t.Fatalf("private peer should trust XFF, got %q", got)
+	}
+	// XFF 缺失回落对端。
+	if got := mk("192.168.65.1:54321", ""); got != "192.168.65.1" {
+		t.Fatalf("private peer without XFF falls back to peer, got %q", got)
+	}
+	// 直连公网：XFF 不可信（防伪造换桶/栽赃）。
+	if got := mk("203.0.113.7:4444", "10.0.0.1"); got != "203.0.113.7" {
+		t.Fatalf("public peer must NOT trust XFF, got %q", got)
+	}
+	// 回环对端（本机反代）同样信 XFF。
+	if got := mk("127.0.0.1:5000", "10.1.1.9"); got != "10.1.1.9" {
+		t.Fatalf("loopback peer should trust XFF, got %q", got)
+	}
+}
+
 func TestPanelPasswordHTTPGating(t *testing.T) {
 	enc, err := auth.HashPanelPassword("panel-secret-pass", auth.DefaultPanelRounds)
 	if err != nil {
