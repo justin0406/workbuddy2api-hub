@@ -293,3 +293,16 @@ func TestHTTPDNSSingleFlight(t *testing.T) {
 		t.Fatalf("同 host 并发应只查一次，实际 %d 次", got)
 	}
 }
+
+// TestHostMarkDownCaseInsensitive 失败标记的读写必须同口径：写入带大小写、
+// 查询转小写时，同一条目永远查不中，主源已挂也会被反复选中。
+func TestHostMarkDownCaseInsensitive(t *testing.T) {
+	c := New()
+	c.markHostDown("API.Example.COM")
+	if !c.hostMarkedDown("api.example.com") {
+		t.Fatal("大写写入的标记必须能被小写查询命中")
+	}
+	if !c.hostMarkedDown("API.Example.COM") {
+		t.Fatal("原样大小写查询也应命中")
+	}
+}

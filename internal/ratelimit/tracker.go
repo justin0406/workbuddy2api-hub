@@ -75,7 +75,11 @@ type Tracker struct {
 	// writeMu 串行化「读策略 → 改一条 → 落盘」整段。Upsert/Delete/SetLimitOrder 等
 	// 都是单条改动的 RMW：各自先 Policy() 再 Save 时，两个并发面板请求会互相覆盖
 	// （后写者带着旧快照把前者的改动抹掉）。锁只包写路径，请求路径仍是零锁快照。
-	writeMu     sync.Mutex
+	writeMu sync.Mutex
+	// refreshMu 串行化 Refresh：Build 要读策略/用量、耗时可达几十毫秒，两次重叠
+	// 的 Refresh（后台 ticker 与面板保存各触发一次）会乱序发布快照——慢的那次带
+	// 着更旧的用量把新快照覆盖掉，页面与选号判定会退回上一轮的状态。
+	refreshMu   sync.Mutex
 	policy      Policy
 	lastErr     error
 	quotaResets map[string]time.Time // usageKey -> 上游 6004 重置时刻
@@ -158,6 +162,8 @@ func (t *Tracker) Refresh() {
 	if t == nil {
 		return
 	}
+	t.refreshMu.Lock()
+	defer t.refreshMu.Unlock()
 	t.mu.Lock()
 	p := clonePolicy(t.policy)
 	resets := make(map[string]time.Time, len(t.quotaResets))

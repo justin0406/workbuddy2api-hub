@@ -83,7 +83,10 @@ func (c *Client) markHostDown(host string) {
 	if host == "" {
 		return
 	}
-	c.hostMarks.Store(host, time.Now().Add(hostFailTTL))
+	// 与 hostMarkedDown 同口径小写：host 来自 URL.Host（大小写随配置），
+	// 写入不归一会让同一条目永远查不中——主备切换就会在主源已经失败时
+	// 反复回主源。
+	c.hostMarks.Store(strings.ToLower(host), time.Now().Add(hostFailTTL))
 }
 
 // hostMarkedDown 报告 host 是否在失败标记的有效期内。
