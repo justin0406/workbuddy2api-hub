@@ -162,23 +162,58 @@ func (c *Client) dnsFallbackDial(outer func(ctx context.Context, network, addr s
 	}
 }
 
-// httpdnsLookup 查 HTTPDNS 拿 A 记录（带缓存）。url 模板里的 {host} 是占位符。
+// httpdnsLookup 查 HTTPDNS 拿 A 记录（带缓存 + 同 host 单飞）。
+// url 模板里的 {host} 是占位符。
+//
+// 为什么不持锁发查询：一次 HTTPDNS 查询最长 3s，全局锁会把这个延迟传染给
+// 所有 host 的出站拨号（DNS 挂了时尤其致命：每个拨号都在等别人那 3s）。
+// 这里只对「同 host」合并：一个 goroutine 查、其余等信号，不同 host 互不阻塞。
 func (c *Client) httpdnsLookup(host string) (string, bool) {
-	now := time.Now()
-	c.httpdnsMu.Lock()
-	defer c.httpdnsMu.Unlock()
-	if e, ok := c.httpdns[host]; ok {
-		ttl := httpdnsTTL
-		if e.negative {
-			ttl = httpdnsNegTTL
+	for {
+		now := time.Now()
+		c.httpdnsMu.Lock()
+		if e, ok := c.httpdns[host]; ok {
+			ttl := httpdnsTTL
+			if e.negative {
+				ttl = httpdnsNegTTL
+			}
+			if now.Sub(e.at) < ttl {
+				c.httpdnsMu.Unlock()
+				return e.ip, e.ip != ""
+			}
 		}
-		if now.Sub(e.at) < ttl {
-			return e.ip, e.ip != ""
+		if wait, ok := c.httpdnsWait[host]; ok {
+			// 已有查询在飞：放锁等它，醒来后重查缓存。
+			c.httpdnsMu.Unlock()
+			<-wait
+			continue
 		}
+		if c.httpdnsWait == nil {
+			c.httpdnsWait = map[string]chan struct{}{}
+		}
+		wait := make(chan struct{})
+		c.httpdnsWait[host] = wait
+		c.httpdnsMu.Unlock()
+
+		ip, ok := c.queryAndPublish(host, wait)
+		return ip, ok
 	}
-	ip, ok := c.httpdnsQuery(host)
-	c.httpdns[host] = httpdnsEntry{ip: ip, at: now, negative: !ok}
-	return ip, ok
+}
+
+// queryAndPublish 单飞查询并把结果（含负缓存）发布给等待者。无论查询结果如何
+// 都必须 close(wait)，否则等待者永久阻塞。
+func (c *Client) queryAndPublish(host string, wait chan struct{}) (ip string, ok bool) {
+	defer func() {
+		c.httpdnsMu.Lock()
+		delete(c.httpdnsWait, host)
+		if c.httpdns == nil {
+			c.httpdns = map[string]httpdnsEntry{}
+		}
+		c.httpdns[host] = httpdnsEntry{ip: ip, at: time.Now(), negative: !ok}
+		c.httpdnsMu.Unlock()
+		close(wait)
+	}()
+	return c.httpdnsQuery(host)
 }
 
 // httpdnsQuery 真正发查询。请求走**IP 字面量**的 HTTPS（默认模板 223.5.5.5），

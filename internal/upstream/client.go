@@ -1085,6 +1085,10 @@ type Client struct {
 	hostMarks sync.Map // host(lower) → time.Time（标记到期时刻）
 	httpdnsMu sync.Mutex
 	httpdns   map[string]httpdnsEntry
+	// httpdnsWait 记录正在查询的 host（host → 结果就绪信号）。HTTPDNS 只在 DNS
+	// 明确失败时才走，但一次查询最长 3s；用全局锁把它包住会让所有出站拨号串行
+	// 等一次查询。改成「同 host 单飞、不同 host 并行」：等待者只等信号，不持锁。
+	httpdnsWait map[string]chan struct{}
 
 	// GlobalEnabled 是否启用 global realm 路由（config global.enabled，缺省 true）。
 	// false 时即便用户 auth 写了 realm=global 也**不**路由到 global base——
@@ -1148,6 +1152,7 @@ func New() *Client {
 		GlobalEnabled: true,
 	}
 	c.httpdns = map[string]httpdnsEntry{}
+	c.httpdnsWait = map[string]chan struct{}{}
 	// DNS 兜底包在 dialer 上（先包再装进 transport，TLS 拨号自然继承——
 	// newTLSDialer 经 d.DialContext 拿原始连接，SNI 仍由 url.Host 决定）。
 	rawDial := d.DialContext

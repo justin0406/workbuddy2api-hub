@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -204,3 +205,91 @@ func TestChatBaseFailoverWire(t *testing.T) {
 }
 
 func authForBaseTest() *auth.Auth { return &auth.Auth{AccessToken: "at", UID: "u1"} }
+
+// TestHTTPDNSSingleFlight 并发查同一个 host 只打一次 HTTPDNS（同 host 单飞），
+// 别的 host 不被它阻塞（此前全局锁把一次 3s 查询的延迟传染给所有出站拨号）。
+func TestHTTPDNSSingleFlight(t *testing.T) {
+	c := New()
+	var mu sync.Mutex
+	queries := map[string]int{}
+	release := make(chan struct{})
+	dns := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host := "unknown"
+		if i := strings.Index(r.URL.RawQuery, "name="); i >= 0 {
+			host = r.URL.RawQuery[i+len("name="):]
+			if j := strings.Index(host, "&"); j >= 0 {
+				host = host[:j]
+			}
+		}
+		mu.Lock()
+		queries[host]++
+		first := queries[host] == 1
+		mu.Unlock()
+		if first && host == "same.invalid" {
+			<-release // 让 same.invalid 的首笔查询挂在「在飞」状态
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"Answer": []map[string]any{{"data": "127.0.0.1", "type": 1}},
+		})
+	}))
+	defer dns.Close()
+	c.HTTPDNSURL = dns.URL + "/resolve?name={host}&type=A"
+	c.httpdns = map[string]httpdnsEntry{}
+	c.httpdnsWait = map[string]chan struct{}{}
+
+	const n = 8
+	var wg sync.WaitGroup
+	ips := make([]string, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			if ip, ok := c.httpdnsLookup("same.invalid"); ok {
+				ips[i] = ip
+			}
+		}(i)
+	}
+
+	// 等首个查询真的起飞，再确认只有一笔在飞。
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		mu.Lock()
+		inflight := queries["same.invalid"]
+		mu.Unlock()
+		if inflight > 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	mu.Lock()
+	if got := queries["same.invalid"]; got != 1 {
+		mu.Unlock()
+		t.Fatalf("同 host 并发时应只有 1 笔查询在飞，实际 %d 笔", got)
+	}
+	mu.Unlock()
+
+	// 别的 host 必须能独立完成（不被 same.invalid 的 3s 窗口串行化）。
+	otherDone := make(chan struct{})
+	go func() {
+		defer close(otherDone)
+		c.httpdnsLookup("other.invalid")
+	}()
+	select {
+	case <-otherDone:
+	case <-time.After(time.Second):
+		t.Fatal("不同 host 的查询被串行化了（全局锁未拆）")
+	}
+
+	close(release)
+	wg.Wait()
+	for i, ip := range ips {
+		if ip != "127.0.0.1" {
+			t.Fatalf("第 %d 个等待者没拿到结果: %q", i, ip)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if got := queries["same.invalid"]; got != 1 {
+		t.Fatalf("同 host 并发应只查一次，实际 %d 次", got)
+	}
+}
