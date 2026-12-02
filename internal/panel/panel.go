@@ -1969,6 +1969,13 @@ func (p *Panel) accountProbeBan(w http.ResponseWriter, r *http.Request) {
 	if err != nil && isSessionDeadErr(err) {
 		switch p.cfg.Upstream.VerifySessionByRefresh(a) {
 		case upstream.VerifyAlive:
+			// refresh 已在上游轮换 RT：必须立刻落盘，否则进程在此之后重启，
+			// 磁盘上留的是已作废的旧 RT，下一次刷新直接判死（与 server 网关 401
+			// 求证路径同一口径）。落盘失败不改变判定结论，但要让运维看见。
+			if serr := a.SaveAtomicRetry(); serr != nil {
+				log.Printf("ERR: panel: probe_ban uid=%s refresh 成功但落盘失败: %v", uid, serr)
+				resp["save_error"] = serr.Error()
+			}
 			resp["verdict"] = "blocked"
 			resp["detail"] = err.Error()
 			resp["advice"] = "会话仍有效，但请求被上游风控拦截（可能仍是 11140 封禁）—— 继续观察，勿反复 revive"

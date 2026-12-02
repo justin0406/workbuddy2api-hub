@@ -86,13 +86,26 @@ func (p *Pool) ScheduleModelWindow(uid, model string, resetAt time.Time, quota b
 	// 会留下永不触发的记录，没有清理就会一直跟着 state.json 落盘。
 	p.pruneWindowsLocked(now)
 	key := windowKey(uid, model)
-	if w, ok := p.windows[key]; ok && w.ResetAt.Equal(resetAt) {
-		if quota && !w.Quota {
-			w.Quota = true
-			p.dirty.Store(true)
-			return true
+	if w, ok := p.windows[key]; ok {
+		if w.ResetAt.Equal(resetAt) {
+			if quota && !w.Quota {
+				w.Quota = true
+				p.dirty.Store(true)
+				return true
+			}
+			return false
 		}
-		return false
+		// 单调合并：同一窗口的多个 429 响应会乱序到达，较晚返回的旧响应不得把重置
+		// 时刻往回调——否则巡检会在上游真正重置前提前探针，探针结果还会反过来污染
+		// 窗口账本。只把 quota 标志合并进来。
+		if w.ResetAt.After(resetAt) {
+			if quota && !w.Quota {
+				w.Quota = true
+				p.dirty.Store(true)
+				return true
+			}
+			return false
+		}
 	}
 	p.windows[key] = &ModelWindow{UID: uid, Model: model, ResetAt: resetAt, Quota: quota}
 	p.dirty.Store(true)

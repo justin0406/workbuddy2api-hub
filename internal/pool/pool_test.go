@@ -812,11 +812,26 @@ func TestCooldownHardDoesNotAdvanceSoftStreak(t *testing.T) {
 	p := New("")
 	p.Add(&auth.Auth{UID: "u1"})
 	p.CooldownUntilTomorrow4AM("u1", "余额不足")
-	if st, _ := p.Status("u1"); st.SoftStreak != 0 {
-		t.Fatalf("hard cooldown must not touch soft_streak, got %d", st.SoftStreak)
+	before, _ := p.Status("u1")
+	if before.SoftStreak != 0 {
+		t.Fatalf("hard cooldown must not touch soft_streak, got %d", before.SoftStreak)
 	}
+	// 并发的 429 不得把仍在生效的硬冷却缩成软冷却：空余额号提前回池会反复打 402，
+	// 而「先 402 后 429」在并发请求里是常态（2026-12 审计）。
 	p.CooldownSoftRate("u1", 600*time.Second, time.Time{}, "x")
-	wantCoolSec(t, p, "u1", 600, 3)
+	after, _ := p.Status("u1")
+	if !after.Cooling || after.CoolKind != "hard_credit" {
+		t.Fatalf("软限流不得覆盖硬冷却类型，got %+v", after)
+	}
+	if d := after.Until.Sub(before.Until); d > 2*time.Second || d < -2*time.Second {
+		t.Fatalf("软限流不得改动硬冷却到期时刻：before=%v after=%v", before.Until, after.Until)
+	}
+	if after.SoftStreak != 0 {
+		t.Errorf("软限流被硬冷却挡下时不应推进 soft_streak, got %d", after.SoftStreak)
+	}
+	if after.Reason != "余额不足" {
+		t.Errorf("硬冷却的台账原因不应被限流文案覆盖, got %q", after.Reason)
+	}
 }
 
 func TestSoftStreakPersistsAcrossReload(t *testing.T) {

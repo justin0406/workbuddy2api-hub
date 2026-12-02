@@ -184,3 +184,28 @@ func TestDropModelWindow(t *testing.T) {
 		t.Fatal("重复撤销应返回 false")
 	}
 }
+
+// TestScheduleModelWindowKeepsLaterReset 乱序旧响应不得把窗口重置时刻往回调：
+// 同一窗口的多个 429 会并发、乱序到达，回调会让巡检提前探针。
+func TestScheduleModelWindowKeepsLaterReset(t *testing.T) {
+	p := New("")
+	now := time.Now()
+	later := now.Add(2 * time.Hour)
+	earlier := now.Add(time.Hour)
+	if !p.ScheduleModelWindow("u1", "glm-5.3", later, false, now) {
+		t.Fatal("首次登记应返回 true")
+	}
+	if p.ScheduleModelWindow("u1", "glm-5.3", earlier, false, now) {
+		t.Fatal("更早的重置时刻不应重写窗口")
+	}
+	if got := p.ModelWindows()[0].ResetAt; !got.Equal(later) {
+		t.Fatalf("ResetAt 被往回调了：got %v want %v", got, later)
+	}
+	// 但 quota 标记仍要合并进来（信息只增不减）。
+	if !p.ScheduleModelWindow("u1", "glm-5.3", earlier, true, now) {
+		t.Fatal("更早时刻附带 quota 标记应返回 true（标志变更）")
+	}
+	if w := p.ModelWindows()[0]; !w.Quota || !w.ResetAt.Equal(later) {
+		t.Fatalf("quota 应合并、ResetAt 应保持较晚：%+v", w)
+	}
+}

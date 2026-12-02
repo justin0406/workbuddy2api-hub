@@ -244,3 +244,54 @@ func TestModelBlockTTLShortEnoughToSelfHeal(t *testing.T) {
 		t.Fatalf("退避到不了封顶：base<<%d = %v < max %v", modelBlockShift, modelBlockBaseTTL<<modelBlockShift, modelBlockMaxTTL)
 	}
 }
+
+// TestModelCooldownKeepsLaterWallClock 乱序响应不得缩短模型冷却：
+// 先撞 6004（上游说次日重置），随后旧 11102 到达时不能把 Until 缩成几分钟，
+// 也不能把 ResetAt 抹掉——否则网关会在上游重置前反复试探。
+func TestModelCooldownKeepsLaterWallClock(t *testing.T) {
+	p := New("")
+	p.Add(&auth.Auth{UID: "u1"})
+	now := time.Now()
+	reset := now.Add(6 * time.Hour)
+	p.CooldownSoftForModel("u1", time.Minute, reset, "glm-5.3", "6004 model rate limit")
+
+	p.BlockModelBackoff("u1", "glm-5.3", "6004 code 11102 old response")
+
+	st, ok := p.Status("u1")
+	if !ok {
+		t.Fatal("status missing")
+	}
+	var got *RateLimitedModel
+	for i := range st.RateLimitedModels {
+		if st.RateLimitedModels[i].Model == "glm-5.3" {
+			got = &st.RateLimitedModels[i]
+		}
+	}
+	if got == nil {
+		t.Fatalf("模型冷却记录丢失: %+v", st.RateLimitedModels)
+	}
+	if got.Until.Before(reset.Add(-2 * time.Second)) {
+		t.Fatalf("6004 的 6 小时墙钟被 11102 缩短到 %v（want ~%v）", got.Until, reset)
+	}
+	// ResetAt 与 Until 相等时台账会省略该列（省一列展示），故这里只要求
+	// 「要么被省略、要么仍是原墙钟」，不能是别的更早时刻。
+	if !got.ResetAt.IsZero() && !got.ResetAt.Equal(reset) {
+		t.Fatalf("ResetAt 被改写：got %v want %v", got.ResetAt, reset)
+	}
+}
+
+// TestCooldownSoftRateKeepsHardCooling 并发「先 402 后 429」不得把硬冷却缩成软冷却。
+func TestCooldownSoftRateKeepsHardCooling(t *testing.T) {
+	p := New("")
+	p.Add(&auth.Auth{UID: "u1"})
+	p.CooldownUntilTomorrow4AM("u1", "余额不足")
+	before, _ := p.Status("u1")
+	p.CooldownSoftRate("u1", time.Minute, time.Time{}, "429 rate limit")
+	after, _ := p.Status("u1")
+	if after.CoolKind != "hard_credit" {
+		t.Fatalf("硬冷却被软限流覆盖：kind=%s", after.CoolKind)
+	}
+	if d := after.Until.Sub(before.Until); d > 2*time.Second || d < -2*time.Second {
+		t.Fatalf("硬冷却到期时刻被改动：%v → %v", before.Until, after.Until)
+	}
+}

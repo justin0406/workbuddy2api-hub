@@ -111,3 +111,39 @@ func TestVerifyInconclusiveWithoutRefreshToken(t *testing.T) {
 		t.Fatalf("verdict = %v, want VerifyInconclusive（无 RT 无法求证）", got)
 	}
 }
+
+// TestVerifyInconclusiveOnUnrelated4xx refresh 回 404（路由未发布/路径调整）不是
+// token 失效的证据。旧实现把「非 5xx / 非 429 / 非网关 401 / 非 WAF 的 4xx」一律
+// 判死，一次边缘发布抖动就足以让健康号累计到阈值被禁用。
+func TestVerifyInconclusiveOnUnrelated4xx(t *testing.T) {
+	for _, status := range []int{400, 403, 404, 409, 422} {
+		c := verifyProbe{status, `{"code":` + itoa(status) + `,"msg":"not found"}`, "application/json"}.client()
+		if got := c.VerifySessionByRefresh(newAuthForVerify()); got != VerifyInconclusive {
+			t.Errorf("status=%d verdict = %v, want VerifyInconclusive（非鉴权类 4xx 不是死号判词）", status, got)
+		}
+	}
+}
+
+// TestVerifyDeadOn401InvalidGrant 带业务信封的 401 invalid_grant/revoked 仍是明确判词
+// （与网关 HTML 401 页区分开：后者无 `"code":`/`"msg":` 信封）。
+func TestVerifyDeadOn401InvalidGrant(t *testing.T) {
+	c := verifyProbe{401, `{"code":401,"msg":"invalid_grant: refresh token revoked"}`, "application/json"}.client()
+	if got := c.VerifySessionByRefresh(newAuthForVerify()); got != VerifyDead {
+		t.Fatalf("verdict = %v, want VerifyDead", got)
+	}
+}
+
+// itoa 避免为两条新用例引入 strconv 依赖语义差异（测试内小工具）。
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var b [8]byte
+	i := len(b)
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(b[i:])
+}

@@ -114,7 +114,15 @@ func (t *Tracker) RecordQuotaReset(realm, uid, model string, at time.Time) {
 	if t.quotaResets == nil {
 		t.quotaResets = map[string]time.Time{}
 	}
-	t.quotaResets[usageKey(realm, uid, model)] = at
+	key := usageKey(realm, uid, model)
+	// 单调合并：同一 (账号, 模型) 的 6004 响应会并发、乱序到达。较晚返回的旧响应
+	// 不能把重置时刻往回调——账本会据此提前从错误起点重新起算用量（并提前解除
+	// 本地配额排除），等于把还没恢复额度的号放回池子。
+	if old, ok := t.quotaResets[key]; ok && old.After(at) {
+		t.mu.Unlock()
+		return
+	}
+	t.quotaResets[key] = at
 	t.mu.Unlock()
 }
 

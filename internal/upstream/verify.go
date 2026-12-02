@@ -110,5 +110,26 @@ func (c *Client) VerifySessionByRefresh(a *auth.Auth) VerifyVerdict {
 		IsGatewayUnauthorized(re.Status, re.Msg) || IsWafBlocked(re.Status, re.Msg) {
 		return VerifyInconclusive
 	}
-	return VerifyDead
+	// 只有「应用层明确拒绝」才是死号判词。
+	//
+	// 这里不能沿用「不是上面那几类 4xx 就当死」的写法：refresh 的失败路径与 chat 不同，
+	// 4xx 可能来自路由没发布（404）、参数被拒（400）、业务侧拒绝（403）、冲突（409）……
+	// 这些只说明 refresh 这次走了另一条错误分支，与 token 有效性无关。把它们计成
+	// session dead，累计到阈值就会禁用完全健康的账号（本仓在网关 401 求证上踩过两次
+	// 同一类误杀，见 issue #66）。判死只认三类证据：
+	//   - Classify 明确归 ErrSessionDead（12153 / Offline user session not found）；
+	//   - 原文是吊销/过期/invalid_grant（RefreshDeadKind 能拆开 12153 的两种形态）；
+	//   - 其余一律无判词，交给调用方继续观察。
+	switch RefreshDeadKind(re) {
+	case "revoked", "expired", "invalid_grant", "12153":
+		return VerifyDead
+	case "gateway401":
+		// HTML 页是边缘/网关形态，不是业务判词（上面 401/403 分支已覆盖常见路径，
+		// 这里兜住「状态码不是 401 却回 HTML」的奇怪口径）。
+		return VerifyInconclusive
+	}
+	if re.Kind == ErrSessionDead {
+		return VerifyDead
+	}
+	return VerifyInconclusive
 }

@@ -32,6 +32,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -590,8 +591,20 @@ func (c *Client) DesktopChatWithExpert(a *auth.Auth, expertID string) (conversat
 	}
 	if os.Getenv("WB2A_DEBUG_CHAT") != "" {
 		fmt.Printf("[dbg] URL=%s\n", req.URL)
+		// 凭证头必须打码：这个开关的用途是核对出站指纹，不是导出账号。整包
+		// header 原样打印会把 Authorization / X-API-Key / X-Device-Token 变成
+		// 可直接重放的凭据，而 stdout 会流进容器日志、CI 归档和 issue 截图。
+		keys := make([]string, 0, len(req.Header))
 		for k := range req.Header {
-			fmt.Printf("[dbg] %s: %s\n", k, req.Header.Get(k))
+			keys = append(keys, k)
+		}
+		sort.Strings(keys) // 稳定顺序，多次打印可逐行 diff
+		for _, k := range keys {
+			v := req.Header.Get(k)
+			if dbgSecretHeader(k) {
+				v = redactSecret(v)
+			}
+			fmt.Printf("[dbg] %s: %s\n", k, v)
 		}
 	}
 	resp, err := c.do(req, a, false)
@@ -717,4 +730,18 @@ func desktopExpertActualUse(e MarketExpert, conversationID, requestID string) De
 		"conversationId": conversationID, "requestId": requestID, "messageId": "msg-" + requestID[len(requestID)-8:],
 		"requestModelId": "fast-model", "requestModelName": "fast-model",
 	}
+}
+
+// dbgSecretHeader 判断某个出站头是否携带可直接重放的凭据（调试打印必须打码）。
+func dbgSecretHeader(name string) bool {
+	switch strings.ToLower(name) {
+	case "authorization", "proxy-authorization", "x-api-key", "x-device-token", "cookie", "set-cookie":
+		return true
+	}
+	return false
+}
+
+// redactSecret 只保留长度：够判断「是不是换了一个 token」，不足以重放。
+func redactSecret(v string) string {
+	return fmt.Sprintf("<redacted len=%d>", len(strings.TrimSpace(v)))
 }

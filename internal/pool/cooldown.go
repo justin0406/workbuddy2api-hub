@@ -208,7 +208,14 @@ func (p *Pool) Cooldown(uid string, kind CoolKind, d time.Duration, reason strin
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
-		e.until = time.Now().Add(d)
+		now := time.Now()
+		// 软冷却不得缩短仍在生效的硬冷却（余额耗尽 → 次日 04:00）。与
+		// CooldownSoftRate 同一口径：硬冷却只能由新的硬冷却（更晚的重置时刻）或
+		// 真实成功（revive）解除。
+		if kind == CoolSoft && e.coolKind == CoolHard && now.Before(e.until) {
+			return
+		}
+		e.until = now.Add(d)
 		e.coolKind = kind
 		e.reason = reason
 		// 非模型级冷却入口：清空会参与路由的模型级冷却，避免上一次
@@ -250,6 +257,12 @@ func (p *Pool) CooldownSoftForModel(uid string, base time.Duration, resetAt time
 			until := resetAt
 			if !until.After(now) {
 				until = now.Add(time.Millisecond)
+			}
+			// 单调合并：同一 (号, 模型) 的多个 6004 响应会并发、乱序到达。较晚返回
+			// 的旧响应不能把已经记下的更晚墙钟往回调——那会让网关在上游重置前就
+			// 重新试探，白打 429。到期时间只准往后推。
+			if prev, ok := e.modelCooldowns[model]; ok && prev.Until.After(until) {
+				return
 			}
 			e.modelCooldowns[model] = modelCooldown{
 				Until:   until,
@@ -408,10 +421,26 @@ func (p *Pool) BlockModelBackoff(uid, model, reason string) {
 	if e.modelCooldowns == nil {
 		e.modelCooldowns = map[string]modelCooldown{}
 	}
+	// 单调合并：已有更晚的冷却（典型是 6004 带来的次日重置墙钟）时，不能用这条
+	// 短退避把它缩短，也不能抹掉 ResetAt——否则同一账号先撞 6004、后撞 11102
+	// 就会把几小时的冷却压缩成几分钟。只累加命中计数供台账观察。
+	newUntil := now.Add(ttl)
+	prev := e.modelCooldowns[model]
+	if prev.Until.After(newUntil) {
+		prev.Hits = hits
+		e.modelCooldowns[model] = prev
+		p.dirty.Store(true)
+		return
+	}
+	resetAt := prev.ResetAt
+	if !resetAt.After(now) {
+		resetAt = time.Time{} // 过期的上游墙钟不再进台账
+	}
 	e.modelCooldowns[model] = modelCooldown{
-		Until:  now.Add(ttl),
-		Reason: reason,
-		Hits:   hits,
+		Until:   newUntil,
+		ResetAt: resetAt,
+		Reason:  reason,
+		Hits:    hits,
 	}
 	p.dirty.Store(true)
 }
@@ -538,6 +567,15 @@ func (p *Pool) CooldownSoftRate(uid string, base time.Duration, resetAt time.Tim
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
 		now := time.Now()
+		// 硬冷却优先：余额耗尽（CoolHard，通常到次日 04:00）是确定性损失，软限流
+		// （429）只是临时拥塞。并发请求里「先 402 后 429」的顺序很常见，若无条件
+		// 重写 until 并把类型改成 CoolSoft，几小时的硬冷却会被缩成几分钟——空余额
+		// 账号提前回池，继续反复打 402，并把整个池子的健康度看错。
+		// 已有更新的硬冷却时直接跳过本次软冷却，连 reason 也不覆盖（台账要留真实的
+		// 「积分耗尽」而不是被后来的限流文案顶掉）。
+		if e.coolKind == CoolHard && now.Before(e.until) {
+			return
+		}
 		if !resetAt.IsZero() {
 			e.until = p.cappedSoftUntilLocked(now, resetAt)
 		} else if e.coolKind != CoolSoft || !now.Before(e.until) {
