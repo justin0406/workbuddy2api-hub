@@ -109,3 +109,45 @@ func TestStreamFirstFrameContentBlockedUsesRescue(t *testing.T) {
 		t.Fatalf("抢救重发应成功，code=%d body=%s", rec.Code, rec.Body)
 	}
 }
+
+// TestHeadVetoDoesNotCountAsSuccess 首帧否决换号时不能先把成功记账落下：
+// NoteSuccess 会清零 401 连续计数与熔断/软限流计数，落早了就等于「失败前先把
+// 进度擦掉」——反复发生则 12153 计数永远到不了禁用阈值。
+func TestHeadVetoDoesNotCountAsSuccess(t *testing.T) {
+	veto := `data: {"error":{"code":11102,"message":"model unavailable"}}` + "\n\ndata: [DONE]\n\n"
+	okStream := `data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"}}]}` + "\n\n" +
+		"data: [DONE]\n\n"
+	up := &switchUpstream{replies: []struct {
+		status int
+		body   string
+	}{{200, veto}, {200, okStream}}}
+	p := testPoolWith(
+		&auth.Auth{UID: "u1", AccessToken: "at-u1", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "u2", AccessToken: "at-u2", ExpiresAt: 9999999999},
+	)
+	h := NewHandler(Config{Pool: p, Upstream: up.client(), MaxRotate: 3})
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[{"role":"user","content":"hi"}]}`)))
+	if rec.Code != 200 {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+	}
+
+	up.mu.Lock()
+	calls := append([]switchCall(nil), up.calls...)
+	up.mu.Unlock()
+	if len(calls) < 2 {
+		t.Fatalf("预期首帧否决后换号重试，实际调用 %d 次", len(calls))
+	}
+	uidOf := func(c switchCall) string { return strings.TrimPrefix(c.auth, "Bearer at-") }
+	vetoed, winner := uidOf(calls[0]), uidOf(calls[len(calls)-1])
+
+	// 被否决的号一次成功都不能记；最终成功的号恰好记 1 次。
+	if st, ok := p.Status(vetoed); ok && st.SuccessCount != 0 {
+		t.Fatalf("被首帧否决的号 %s 记了成功 SuccessCount=%d", vetoed, st.SuccessCount)
+	}
+	if st, ok := p.Status(winner); ok && st.SuccessCount != 1 {
+		t.Fatalf("最终成功的号 %s SuccessCount=%d want 1", winner, st.SuccessCount)
+	}
+}

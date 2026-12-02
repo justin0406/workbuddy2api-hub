@@ -601,11 +601,21 @@ type streamOptions struct {
 	clientGone func() bool
 	// headKeepalive 首帧心跳间隔（见 headkeepalive.go）；0 = 关闭。
 	headKeepalive time.Duration
+	// firstFrameOK 首帧否决窗口关闭（第一帧确认不是上游错误）时回调一次。
+	// 调用方用它把「成功记账」推迟到真的拿到可用帧之后：此前 NoteSuccess 在
+	// 只拿到 200 响应头时就算成功，首帧否决换号会先把失败计数清零再记错，
+	// 于是 401 计数（离禁用差几次）被反复抹掉。
+	firstFrameOK func()
 }
 
 // WithClientGoneFn 注入「客户端是否已断开」的判定（可为 nil）。
 func WithClientGoneFn(fn func() bool) StreamOption {
 	return func(o *streamOptions) { o.clientGone = fn }
+}
+
+// WithFirstFrameOK 注入「首帧确认可用」回调（恰调用一次；空流/首帧否决不调用）。
+func WithFirstFrameOK(fn func()) StreamOption {
+	return func(o *streamOptions) { o.firstFrameOK = fn }
 }
 
 // WithModelEcho 强制所有出站帧的顶层 model 字段为 name（issue #30：模型映射）。
@@ -915,6 +925,15 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 	// （或整个流零有效帧）就返回 HeadVetoError 而不写字节——上层据此换号重试，
 	// 客户端看不到这次失败（见 HeadVetoError）。
 	headOpen := true
+	// headSettled 保证 firstFrameOK 只回调一次（首帧确认可用 = 否决窗口关闭）。
+	headSettled := false
+	settleHead := func() {
+		if headSettled || o.firstFrameOK == nil {
+			return
+		}
+		headSettled = true
+		o.firstFrameOK()
+	}
 	// upstreamDone 上游是否显式发过 data: [DONE]。与 finishSeen（本层是否已向客户端
 	// 写出过 finish_reason）合起来判「这段流是不是被截断」：两者都没有 = 上游连接在
 	// 说一半时断了，既没有正常收尾也没给终态。
@@ -992,6 +1011,8 @@ readLoop:
 					}
 				}
 			}
+			// 首帧确认可用（不是 error 帧/失败帧）：否决窗口关闭，成功记账可以落了。
+			settleHead()
 			n, werr := writeFrame(payload)
 			validFrames += n
 			if werr != nil {
@@ -1007,6 +1028,7 @@ readLoop:
 			// 直接丢弃。实测 GLM 的工具调用首帧（携带 id+name）正是被这样吞掉的：
 			// 调用整个消失、completed 的 output 变 null，客户端对 null .map 崩溃。
 			headOpen = false
+			settleHead()
 			if _, werr := io.WriteString(w, line); werr != nil {
 				return werr
 			}

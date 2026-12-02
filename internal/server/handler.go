@@ -2403,16 +2403,25 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 			continue
 		}
-		h.cfg.Pool.NoteSuccess(acct.UID)
 		// 成功才带头。uid 是十六进制，昵称可能非 ASCII，不入头。
 		w.Header().Set("X-Wb-Account", acct.UID)
-		// 11102 负缓存清命：该账号该模型实测成功，立即解除避让（不必等 TTL 到期）。
-		// BlockModelClear 按 "11102" reason 前缀识别，只清 11102 条目、不碰 6004 独立冷却。
-		h.cfg.Pool.BlockModelClear(acct.UID, curModel)
-		// 粘性跟随最终成功号：本轮成功的账号成为该会话的粘性绑定（覆盖旧绑定）。
-		// 若 sticky 号失败、轮换到别的号成功，这里把会话重绑到新号，多轮对话下一跳不再随机抽。
-		if bindKey != "" && h.cfg.Session != nil {
-			h.cfg.Session.Bind(bindKey, acct.UID)
+		// 成功记账：NoteSuccess 会清零失败/熔断/软限流连续数、401 连续计数，并清
+		// 11102 模型负缓存、把会话粘到这个号。**流式必须等首帧确认可用**——只拿到
+		// 200 响应头不等于成功：首帧否决（upstream.HeadVetoError）会换号重试，那时
+		// 清零已经把本次要记的失败抹掉，反复发生就让 401 计数永远到不了禁用阈值。
+		noteSuccess := func() {
+			h.cfg.Pool.NoteSuccess(acct.UID)
+			// 11102 负缓存清命：该账号该模型实测成功，立即解除避让（不必等 TTL 到期）。
+			// BlockModelClear 按 "11102" reason 前缀识别，只清 11102 条目、不碰 6004 独立冷却。
+			h.cfg.Pool.BlockModelClear(acct.UID, curModel)
+			// 粘性跟随最终成功号：本轮成功的账号成为该会话的粘性绑定（覆盖旧绑定）。
+			// 若 sticky 号失败、轮换到别的号成功，这里把会话重绑到新号，多轮对话下一跳不再随机抽。
+			if bindKey != "" && h.cfg.Session != nil {
+				h.cfg.Session.Bind(bindKey, acct.UID)
+			}
+		}
+		if !peek.Stream {
+			noteSuccess()
 		}
 		if peek.Stream {
 			// 流式：透传结束后立即关闭上游 body，避免 defer 在轮转场景下堆积 fd。
@@ -2440,7 +2449,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}), upstream.WithMarkupRepair(repair), upstream.WithModelEcho(modelEcho),
 				// 客户端已断开时上游只是被动跟随，别把断流记成上游故障（日志归因）。
 				upstream.WithClientGoneFn(func() bool { return r.Context().Err() != nil }),
-				upstream.WithHeadKeepalive(h.cfg.HeadKeepalive))
+				upstream.WithHeadKeepalive(h.cfg.HeadKeepalive),
+				// 首帧确认可用后才落成功记账（见 noteSuccess 的说明）。
+				upstream.WithFirstFrameOK(noteSuccess))
 			// 首帧否决（见 upstream.HeadVetoError）：网关一个字节都没写出，这次尝试对
 			// 客户端完全无痕——按错误类型处置账号后换号，而不是把「HTTP 200 + error 帧」
 			// 透给客户端（SSE 发过字节就改不了状态码，此前只能这么兜底）。
