@@ -2459,7 +2459,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					frameKind = upstream.FrameKind(hv.Payload)
 				}
 				if frameKind == upstream.ErrContentBlocked {
-					// 流内出现内容拦截帧：本条输入的抢救形态被判失效，别再重放。
+					// 与 HTTP 400 的 content_blocked 同口径：客户端一个字节没收到，
+					// 抢救阶梯（拆分/下移 system、最后整段改写）仍可重发。此前这里
+					// 直接 forget + 400，同样的误报在流式请求上就没有第二次机会。
+					if rescueBlocked() {
+						delete(triedFor(curModel), acct.UID)
+						releaseHeld()
+						i--
+						continue
+					}
+					// 抢救用完/不适用：本条输入的抢救形态被判失效，别再重放。
 					h.rescue.forget(rescueKeyOf())
 					rescueInvalidated = true
 				}

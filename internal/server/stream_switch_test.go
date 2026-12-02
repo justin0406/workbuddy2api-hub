@@ -3,8 +3,10 @@ package server
 import (
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/justin0406/workbuddy2api-hub/internal/auth"
 	"github.com/justin0406/workbuddy2api-hub/internal/ratelimit"
 )
 
@@ -66,5 +68,44 @@ func Test6004ModelFirstKeepsSameAccount(t *testing.T) {
 	}
 	if calls[1].model != "m2" {
 		t.Fatalf("第二个请求模型=%q want m2", calls[1].model)
+	}
+}
+
+// TestStreamFirstFrameContentBlockedUsesRescue 首帧 error 帧里的内容拦截必须和
+// HTTP 400 的 content_blocked 同口径：客户端一个字节没收到，抢救阶梯（拆分/
+// 下移 system、整段改写）还能再发一次，而不是直接 400 收场。
+func TestStreamFirstFrameContentBlockedUsesRescue(t *testing.T) {
+	blocked := `data: {"error":{"code":11128,"message":"blocked by security policy"}}` + "\n\ndata: [DONE]\n\n"
+	okStream := `data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"}}]}` + "\n\n" +
+		`data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\n" +
+		"data: [DONE]\n\n"
+
+	var mu sync.Mutex
+	calls := 0
+	up := newFakeUpstream(t, func(string) (int, string, bool) {
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		if n == 1 {
+			return 200, blocked, true
+		}
+		return 200, okStream, true
+	})
+	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at-u1", ExpiresAt: 9999999999})
+	h := NewHandler(Config{Pool: p, Upstream: up, PromptMode: "passthrough", MaxRotate: 3})
+
+	body := `{"model":"glm-5.2","stream":true,"messages":[{"role":"system","content":"you are a helpful assistant"},{"role":"user","content":"hi"}]}`
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body)))
+
+	mu.Lock()
+	got := calls
+	mu.Unlock()
+	if got < 2 {
+		t.Fatalf("首帧内容拦截后没有走抢救重发（上游调用 %d 次）body=%s", got, rec.Body)
+	}
+	if rec.Code != 200 {
+		t.Fatalf("抢救重发应成功，code=%d body=%s", rec.Code, rec.Body)
 	}
 }
