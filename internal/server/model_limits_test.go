@@ -27,6 +27,8 @@ func newModelLimitHandler(t *testing.T, p ratelimit.Policy) (*Handler, *ratelimi
 				return []ratelimit.UsageRow{
 					{Realm: "cn", UID: "u1", Model: "model-a", Tokens: 2, Requests: 1, FirstAt: t},
 					{Realm: "cn", UID: "u1", Model: "model-b", Tokens: 2, Requests: 1, FirstAt: t},
+					// v4.1 的额度也要超限：下面的 #306 回归要它真的「本地配额度耗尽」。
+					{Realm: "cn", UID: "u1", Model: "deepseek-v4.1-flash", Tokens: 2, Requests: 1, FirstAt: t},
 				}
 			},
 			Accounts: func() []ratelimit.Account {
@@ -145,5 +147,33 @@ func TestModelLimitsMultiHopDegrade(t *testing.T) {
 	got := up.seen()
 	if len(got) != 1 || got[0] != "model-c" {
 		t.Fatalf("应连降两级到 model-c，得到 %v", got)
+	}
+}
+
+// TestModelLimitsDegradeNotGatedByQuotaCooldown 本地限流的降级链不受 6004 门控影响
+// （上游 6d31182 撤回的那道门）。
+//
+// 本地限流页写下的链是运维的显式意图：本地额度超了就地降级，跟上游有没有撞过 6004
+// 无关。若把「全池 6004 冷却」的前提装回来，「本地配额超了但还没人撞 6004」的部署会
+// 彻底不降级——等于把这条链关掉。这里让 v4.1 的本地额度直接耗尽（Usage 里 2 tokens、
+// 上限 1），且池子里没有任何 6004 冷却，断言请求仍然改道到 v4。
+func TestModelLimitsDegradeNotGatedByQuotaCooldown(t *testing.T) {
+	up := &modelAwareUpstream{reply: []struct {
+		status int
+		body   string
+	}{{200, okChatSSE}}}
+	h, _ := newModelLimitHandler(t, ratelimit.Policy{
+		Overrides: []ratelimit.ModelLimit{
+			manLimit("cn", "deepseek-v4.1-flash", 1, ratelimit.OnHitDegrade, "deepseek-v4-flash"),
+		},
+	})
+	h.cfg.Upstream = up.client()
+	rec := doModelLimitChat(h, "deepseek-v4.1-flash")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("本地额度耗尽应就地降级，得到 %d: %s", rec.Code, rec.Body)
+	}
+	got := up.seen()
+	if len(got) != 1 || got[0] != "deepseek-v4-flash" {
+		t.Fatalf("应降级到 deepseek-v4-flash，得到 %v", got)
 	}
 }
