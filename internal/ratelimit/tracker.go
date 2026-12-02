@@ -54,8 +54,12 @@ type accountQuotaState struct {
 	// resetApplied 表示最近一次 Build 已经按 resetAt 之后的用量重算过该号；
 	// 此时即使 resetAt 已过，也必须尊重 Build 得出的“新用量是否又超了”。
 	resetApplied map[string]bool
-	routable     int
-	row          Row
+	// usageSince 表示 Deps.UsageSince 可用（能按 resetAt 重算用量）。不可用时
+	// 绝不能因为 resetAt 已过就放行：那样重置后的新消耗永远不会被记账，
+	// 账号会在本地配额上被永久放行。
+	usageSince bool
+	routable   int
+	row        Row
 }
 
 // Tracker 是策略 + 快照 + 判定的持有者。
@@ -67,7 +71,11 @@ type accountQuotaState struct {
 type Tracker struct {
 	cfg TrackerConfig
 
-	mu          sync.Mutex
+	mu sync.Mutex
+	// writeMu 串行化「读策略 → 改一条 → 落盘」整段。Upsert/Delete/SetLimitOrder 等
+	// 都是单条改动的 RMW：各自先 Policy() 再 Save 时，两个并发面板请求会互相覆盖
+	// （后写者带着旧快照把前者的改动抹掉）。锁只包写路径，请求路径仍是零锁快照。
+	writeMu     sync.Mutex
 	policy      Policy
 	lastErr     error
 	quotaResets map[string]time.Time // usageKey -> 上游 6004 重置时刻
@@ -184,6 +192,7 @@ func (t *Tracker) Refresh() {
 			excluded:     map[string]bool{},
 			resetAt:      map[string]time.Time{},
 			resetApplied: map[string]bool{},
+			usageSince:   deps.UsageSince != nil,
 		}
 		if st.order == "" {
 			st.order = OrderAccountFirst
@@ -268,6 +277,24 @@ func (t *Tracker) Save(p Policy) (Policy, error) {
 	return clonePolicy(p), nil
 }
 
+// mutate 串行执行一次策略改写：持 writeMu 取一份可变副本，fn 返回 false 表示
+// 无改动（不必落盘），返回错误则不落盘。落盘与发布仍交给 Save。
+func (t *Tracker) mutate(fn func(p *Policy) (bool, error)) (Policy, error) {
+	t.writeMu.Lock()
+	defer t.writeMu.Unlock()
+	t.mu.Lock()
+	p := clonePolicy(t.policy)
+	t.mu.Unlock()
+	changed, err := fn(&p)
+	if err != nil {
+		return t.Policy(), err
+	}
+	if !changed {
+		return clonePolicy(p), nil
+	}
+	return t.Save(p)
+}
+
 // Upsert 新增/替换一条覆盖项（作用域为域+模型时；全空的域与模型表示改默认项）。
 func (t *Tracker) Upsert(l ModelLimit) (Policy, error) {
 	if t == nil {
@@ -277,23 +304,20 @@ func (t *Tracker) Upsert(l ModelLimit) (Policy, error) {
 	if err := ValidateLimit(n); err != nil {
 		return t.Policy(), err
 	}
-	p := t.Policy()
-	if n.Realm == "" && n.Model == "" {
-		p.Default = n
-		return t.Save(p)
-	}
-	replaced := false
-	for i := range p.Overrides {
-		if sameScope(p.Overrides[i], n) {
-			p.Overrides[i] = n
-			replaced = true
-			break
+	return t.mutate(func(p *Policy) (bool, error) {
+		if n.Realm == "" && n.Model == "" {
+			p.Default = n
+			return true, nil
 		}
-	}
-	if !replaced {
+		for i := range p.Overrides {
+			if sameScope(p.Overrides[i], n) {
+				p.Overrides[i] = n
+				return true, nil
+			}
+		}
 		p.Overrides = append(p.Overrides, n)
-	}
-	return t.Save(p)
+		return true, nil
+	})
 }
 
 // SetLimitOrder 只改某层的 6004 处理顺序，不碰该层其它字段。
@@ -306,26 +330,27 @@ func (t *Tracker) SetLimitOrder(realm, model, order string) (Policy, error) {
 	if order != "" && order != OrderAccountFirst && order != OrderModelFirst {
 		return t.Policy(), fmt.Errorf("未知 6004 处理顺序 %q", order)
 	}
-	p := t.Policy()
-	if strings.TrimSpace(realm) == "" && strings.TrimSpace(model) == "" {
-		p.Default.LimitOrder = order
-		if p.Default.LimitOrder == "" {
-			p.Default.LimitOrder = OrderAccountFirst
+	return t.mutate(func(p *Policy) (bool, error) {
+		if strings.TrimSpace(realm) == "" && strings.TrimSpace(model) == "" {
+			p.Default.LimitOrder = order
+			if p.Default.LimitOrder == "" {
+				p.Default.LimitOrder = OrderAccountFirst
+			}
+			return true, nil
 		}
-		return t.Save(p)
-	}
-	want := NormalizeOverride(ModelLimit{Realm: realm, Model: model, LimitOrder: order})
-	for i := range p.Overrides {
-		if sameScope(p.Overrides[i], want) {
-			p.Overrides[i].LimitOrder = order
-			return t.Save(p)
+		want := NormalizeOverride(ModelLimit{Realm: realm, Model: model, LimitOrder: order})
+		for i := range p.Overrides {
+			if sameScope(p.Overrides[i], want) {
+				p.Overrides[i].LimitOrder = order
+				return true, nil
+			}
 		}
-	}
-	if order == "" {
-		return p, nil
-	}
-	p.Overrides = append(p.Overrides, want)
-	return t.Save(p)
+		if order == "" {
+			return false, nil
+		}
+		p.Overrides = append(p.Overrides, want)
+		return true, nil
+	})
 }
 
 // SetOnlyObserve 切换全局总闸：true = 只观察（本地不拦/不改道），false = 手动策略生效。
@@ -333,9 +358,10 @@ func (t *Tracker) SetOnlyObserve(observe bool) (Policy, error) {
 	if t == nil {
 		return DefaultPolicy(), fmt.Errorf("模型限流映射未启用")
 	}
-	p := t.Policy()
-	p.OnlyObserve = observe
-	return t.Save(p)
+	return t.mutate(func(p *Policy) (bool, error) {
+		p.OnlyObserve = observe
+		return true, nil
+	})
 }
 
 // Delete 删除一条覆盖项（按域+模型匹配，忽略大小写）。
@@ -344,16 +370,17 @@ func (t *Tracker) Delete(realm, model string) (Policy, error) {
 		return DefaultPolicy(), fmt.Errorf("模型限流映射未启用")
 	}
 	want := Normalize(ModelLimit{Realm: realm, Model: model})
-	p := t.Policy()
-	kept := make([]ModelLimit, 0, len(p.Overrides))
-	for _, o := range p.Overrides {
-		if sameScope(o, want) {
-			continue
+	return t.mutate(func(p *Policy) (bool, error) {
+		kept := make([]ModelLimit, 0, len(p.Overrides))
+		for _, o := range p.Overrides {
+			if sameScope(o, want) {
+				continue
+			}
+			kept = append(kept, o)
 		}
-		kept = append(kept, o)
-	}
-	p.Overrides = kept
-	return t.Save(p)
+		p.Overrides = kept
+		return true, nil
+	})
 }
 
 // ApplyPreset 套用内置预设。
@@ -361,11 +388,14 @@ func (t *Tracker) ApplyPreset(id string) (Policy, error) {
 	if t == nil {
 		return DefaultPolicy(), fmt.Errorf("模型限流映射未启用")
 	}
-	p, err := ApplyPreset(t.Policy(), id)
-	if err != nil {
-		return t.Policy(), err
-	}
-	return t.Save(p)
+	return t.mutate(func(p *Policy) (bool, error) {
+		out, err := ApplyPreset(*p, id)
+		if err != nil {
+			return false, err
+		}
+		*p = out
+		return true, nil
+	})
 }
 
 // Reset 回到出厂口径（跟随上游）。
@@ -373,7 +403,10 @@ func (t *Tracker) Reset() (Policy, error) {
 	if t == nil {
 		return DefaultPolicy(), fmt.Errorf("模型限流映射未启用")
 	}
-	return t.Save(DefaultPolicy())
+	return t.mutate(func(p *Policy) (bool, error) {
+		*p = DefaultPolicy()
+		return true, nil
+	})
 }
 
 // Decide 返回该 (域, 模型) 此刻的判定。零值 = 放行；未启用或行不存在也放行
@@ -397,6 +430,12 @@ func (t *Tracker) Decide(realm, model string) Decision {
 // 还被缓存里的旧用量多挡一个 Refresh 周期。
 func quotaResetPassed(st accountQuotaState, uid string, now time.Time) bool {
 	if st.resetApplied[uid] {
+		return false
+	}
+	// 没有 UsageSince 就没法重算重置后的用量：此时“到点即放行”会让该号在
+	// 本地配额上永久免检（重置后的新消耗不计账）。保守做法是继续按旧用量挡住，
+	// 等窗口自然滚过。
+	if !st.usageSince {
 		return false
 	}
 	at, ok := st.resetAt[uid]

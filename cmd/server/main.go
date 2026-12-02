@@ -118,14 +118,22 @@ func main() {
 			// 首次运行：目录下没有配置 → 自动落一份推荐配置（含随机 api_key）再加载。
 			// 双击 exe / 裸跑 docker 即开，无需先手工复制样例。
 			if key, werr := WriteDefault(*cfgPath); werr == nil {
-				log.Printf("config %s 不存在，已生成推荐配置（api_key=%s，记录在该文件里，可自行修改）", *cfgPath, key)
+				// 只打掩码：完整 key 就在配置文件里（0600），不必让它进日志/日志采集。
+				log.Printf("config %s 不存在，已生成推荐配置（api_key=%s，完整值见该文件，可自行修改）", *cfgPath, maskSecret(key))
 				cfg, err = Load(*cfgPath)
 			}
 			if err != nil {
-				// 生成失败（目录只读等）：退回纯默认 + env（旧行为兜底），不阻塞启动。
+				// 生成失败（目录只读等）：退回默认 + env，但绝不能沿用内置的空 api_key ——
+				// VerifyBearer 对空 key 恒放行，那等于把网关裸暴露。改用一次性随机 key：
+				// 本次启动仍可用，重启后变化，用户需要固化时自行写进配置文件。
 				log.Printf("config %s not found (auto-generate failed), using defaults+env: %v", *cfgPath, err)
 				loadedFrom = ""
-				cfg, err = Load("")
+				if cfg, err = Load(""); err == nil && cfg.APIKey == "" {
+					if key, kerr := RandomAPIKey(); kerr == nil {
+						cfg.APIKey = key
+						log.Printf("WARN: 未能落盘配置，本次启动使用临时 api_key=%s（重启后变化，请写入 %s 或环境变量 WB2A_API_KEY）", key, *cfgPath)
+					}
+				}
 			}
 		}
 		if err != nil {

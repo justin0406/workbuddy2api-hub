@@ -35,6 +35,13 @@ type loginLimiter struct {
 	now     func() time.Time // 测试注入
 }
 
+const loginSweepThreshold = 4096
+
+// loginSweepThreshold 超过这么多条就做一次全表清扫。表是按远端 IP 分桶的：
+// 公网部署下扫段/换 IP 的爆破会不断写入新 key，而单条记录只在「同一 IP 再次
+// 出现」时才被顺手 GC —— 没有全表清扫时表只增不减。阈值取 4096：正常部署
+// 远达不到，攻击批量刷也不会让内存无界增长。
+
 type loginFail struct {
 	lastSeen     time.Time     // 最近一次交互（allow / 失败），GC 依据
 	windowStart  time.Time     // 当前失败窗口起点
@@ -50,11 +57,28 @@ func newLoginLimiter() *loginLimiter {
 	}
 }
 
+// maybeSweepLocked 在条目数超过阈值时清掉长期无交互的桶（封禁中的保留）。
+// 调用方须持有 l.mu。
+func (l *loginLimiter) maybeSweepLocked(now time.Time) {
+	if len(l.entries) <= loginSweepThreshold {
+		return
+	}
+	for ip, e := range l.entries {
+		if now.Before(e.blockedUntil) {
+			continue
+		}
+		if now.Sub(e.lastSeen) > loginGCAfter {
+			delete(l.entries, ip)
+		}
+	}
+}
+
 // allow 返回是否放行；被拦时返回还剩多久解封（调用方据此写 Retry-After）。
 func (l *loginLimiter) allow(ip string) (bool, time.Duration) {
 	now := l.now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.maybeSweepLocked(now)
 	e, ok := l.entries[ip]
 	if !ok {
 		return true, 0

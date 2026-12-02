@@ -240,3 +240,30 @@ func TestTokenQuotaPctAppliesToExplicitQuota(t *testing.T) {
 		t.Fatalf("pct = %d, want 90", row.Quota.TokenQuotaPct)
 	}
 }
+
+// TestQuotaResetWithoutUsageSinceStaysBlocked Deps.UsageSince 缺失（未装用量存储）时
+// 不能因为 6004 重置时刻已过就放行：没有重算能力，重置后的新消耗不会进账本，
+// 放行等于让该号在本地配额上永久免检。
+func TestQuotaResetWithoutUsageSinceStaysBlocked(t *testing.T) {
+	now := time.Now()
+	d := switchDeps()
+	d.Now = func() time.Time { return now }
+	d.Usage = func(time.Duration) []UsageRow {
+		return []UsageRow{{Realm: "cn", UID: "a", Model: "m1", Tokens: 160}}
+	}
+	d.UsageSince = nil
+	tr := NewTracker(TrackerConfig{Path: filepath.Join(t.TempDir(), "limits.json"), Deps: d})
+	if _, err := tr.Save(Policy{Default: Normalize(ModelLimit{
+		Source: SourceManual, TokenQuotaPerAccount: 100,
+	})}); err != nil {
+		t.Fatal(err)
+	}
+	if ex := tr.ExcludedAccounts("cn", "m1"); !ex["a"] {
+		t.Fatalf("重置前 a 应被排除，得到 %+v", ex)
+	}
+	tr.RecordQuotaReset("cn", "a", "m1", now.Add(-time.Minute))
+	tr.Refresh()
+	if ex := tr.ExcludedAccounts("cn", "m1"); !ex["a"] {
+		t.Fatalf("没有 UsageSince 时重置后仍应按旧用量挡住 a，得到 %+v", ex)
+	}
+}
