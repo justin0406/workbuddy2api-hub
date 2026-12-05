@@ -2135,6 +2135,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		// 按模型的首字节策略（upstream.model_header_timeout_seconds）需要当前模型名。
+		// 每轮都要刷：6004 降级 / 本地限流降级会换模型，超时表得跟着实际出站的模型走。
+		chatMeta.Model = curModel
+
 		// 客户端 IP 按请求传递（PassthroughIP 开启时注入；消除共享字段竞态）。
 		attemptStarted := time.Now()
 		var hopTiming upstream.ChatTiming

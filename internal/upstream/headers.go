@@ -557,6 +557,9 @@ type ChatMeta struct {
 	// 对话的模型调用（面板自动任务、夜猫子、工具侧摘要）填 auxiliary。真机另有
 	// compaction / subagent / team 三档，网关没有对应路径，故不预留假值。
 	AgentType string
+	// Model 本轮实际请求的网关模型名（已映射后的名字，可带 realm 前缀）。
+	// 只用于网关侧策略（按模型的首字节超时），不注入任何请求头——上游不认识它。
+	Model string
 }
 
 // ChatHeaders 在 common 之上加 chat 专属的账号头。
