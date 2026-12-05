@@ -96,8 +96,8 @@ func TestQuotaScanViewWiring(t *testing.T) {
 	}
 	a := string(app)
 	for _, want := range []string{
-		"quotascan: '额度扫描'",     // TITLES 注册
-		"if (v === 'quotascan')",  // go() 分发
+		"quotascan: '额度扫描'",        // TITLES 注册
+		"if (v === 'quotascan')",   // go() 分发
 		"function renderQuotaScan", // 渲染函数
 		"async function loadQuotaScan",
 		"async function runQuotaScan",

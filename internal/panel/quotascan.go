@@ -58,13 +58,13 @@ func (s *quotaScanRunState) snapshot() (running bool, since, last time.Time, sen
 func (p *Panel) quotaScan(w http.ResponseWriter, r *http.Request) {
 	running, since, last, sent := p.qsRun.snapshot()
 	resp := map[string]any{
-		"enabled":  p.cfg.QuotaScanEnabled != nil && p.cfg.QuotaScanEnabled(),
-		"running":  running,
-		"interval": p.cfg.QuotaScanIntervalMinutes,
-		"batch":    p.cfg.QuotaScanBatch,
-		"last_run": last,
+		"enabled":   p.cfg.QuotaScanEnabled != nil && p.cfg.QuotaScanEnabled(),
+		"running":   running,
+		"interval":  p.cfg.QuotaScanIntervalMinutes,
+		"batch":     p.cfg.QuotaScanBatch,
+		"last_run":  last,
 		"last_sent": sent,
-		"rows":     []quotascan.Row{},
+		"rows":      []quotascan.Row{},
 	}
 	if running {
 		resp["started_at"] = since
