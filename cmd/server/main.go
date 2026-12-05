@@ -721,6 +721,9 @@ func main() {
 	if cfg.Schedule.WindowProbeEnabled {
 		sch.StartModelWindowProbe(ctx)
 	}
+	// 认证债务审计要用的告警出口：告警未启用时留 nil（authAudit 内部已兜底，
+	// 仍然每 5 分钟出一条日志——日志才是主要可见面，webhook 是附加项）。
+	var auditMon *alert.Monitor
 	if cfg.Alerting.Enabled {
 		mon := alert.New(alert.Config{
 			Enabled:          true,
@@ -739,6 +742,7 @@ func main() {
 		}, alertSource{pool: p, h: gw})
 		go mon.Run(ctx)
 		// 排程轮次结果汇总的推送出口（告警 webhook 同一条管道；未启用则只落面板日志）。
+		auditMon = mon
 		pn.SetNotifier(mon.Notify)
 		log.Printf("alerting: webhook on, every %ds", cfg.Alerting.IntervalSeconds)
 		// 上游目录改版监控也走这条管道（未启用告警时只写日志，见下方 watchdog 段）。
@@ -751,6 +755,9 @@ func main() {
 		go gw.WatchCatalog(ctx, time.Duration(cfg.Watchdog.IntervalSeconds)*time.Second, nil)
 		log.Printf("watchdog: 上游目录监控开（未配置 alerting，仅写日志），每 %ds", cfg.Watchdog.IntervalSeconds)
 	}
+	// 认证债务审计：5 分钟一次，状态变化才打日志/推送。重登、封禁、RT 失效倒计时
+	// 都从这里出，不再要求运维盯面板。
+	go authAudit(ctx, p, auditMon)
 
 	// 启动即预热模型积分倍率表：倍率只在 FetchModels/FetchGlobalModelInfos 成功时
 	// 填充（两者均懒触发），重启后到首次 /v1/models 或面板模型页被访问之前，
