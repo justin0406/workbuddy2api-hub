@@ -73,8 +73,8 @@ type credPools struct {
 
 // 派生池的空闲预算（见 transport() 里的说明）。
 const (
-	derivedMaxIdleConns      = 4
-	derivedMaxIdlePerHost    = 2
+	derivedMaxIdleConns   = 4
+	derivedMaxIdlePerHost = 2
 )
 
 func newCredPools(base *http.Transport) *credPools {
@@ -241,8 +241,10 @@ func (c *Client) clientFor(base *http.Client, a *auth.Auth) *http.Client {
 	if c.connPools == nil || base == nil {
 		return base
 	}
+	// 基座要经锁读：SetBase 可能在配置热重载时与请求并发。
+	baseTr := c.connPools.baseTransport()
 	tr := c.connPools.transport(credKey(a))
-	if tr == nil || tr == c.connPools.base {
+	if tr == nil || tr == baseTr {
 		return base
 	}
 	cp := *base
