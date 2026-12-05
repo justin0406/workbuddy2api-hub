@@ -2446,3 +2446,47 @@ func stripJSCommentsAndStrings(src string) string {
 	}
 	return b.String()
 }
+
+// TestIndexHTMLNoInlineEventHandlers 页面不得出现内联事件处理器（on*="..."）。
+//
+// CSP 是 `script-src 'self'`（internal/panel/index.go:67），内联事件处理器会被整条
+// 拦掉——看着写了、实际没生效。密钥门就踩过这个坑：`<form onsubmit="return false">`
+// 被拦，回车触发浏览器原生表单提交，整页刷新把刚输入的密钥和面板状态一起丢掉
+// （上游 0f67373）。拦截统一放 app.js 的 addEventListener。
+func TestIndexHTMLNoInlineEventHandlers(t *testing.T) {
+	p := newTestPanel()
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, httptest.NewRequest("GET", "/panel/", nil))
+	body := rec.Body.String()
+
+	// 只认「空格 + onxxx=」这种真事件属性，避开 JSON/文案里的同名子串。
+	re := regexp.MustCompile(`\son[a-z]+\s*=\s*["']`)
+	if m := re.FindString(body); m != "" {
+		at := strings.Index(body, m)
+		lo := at - 60
+		if lo < 0 {
+			lo = 0
+		}
+		hi := at + 80
+		if hi > len(body) {
+			hi = len(body)
+		}
+		t.Fatalf("index.html contains inline event handler (blocked by CSP): ...%s...", body[lo:hi])
+	}
+}
+
+// TestKeyFormSubmitIntercepted 密钥门的 form 必须有 submit 拦截：
+// 不拦就整页刷新（CSP 下内联 onsubmit 无效，所以必须在 app.js 里 addEventListener）。
+func TestKeyFormSubmitIntercepted(t *testing.T) {
+	js, err := os.ReadFile("app.js")
+	if err != nil {
+		t.Fatalf("read app.js: %v", err)
+	}
+	s := string(js)
+	if !strings.Contains(s, "keyForm.addEventListener('submit'") {
+		t.Fatal("app.js 缺少 keyForm 的 submit 拦截：回车会触发原生表单提交、整页刷新")
+	}
+	if !strings.Contains(s, "preventDefault()") {
+		t.Fatal("submit 拦截必须调 preventDefault()")
+	}
+}
