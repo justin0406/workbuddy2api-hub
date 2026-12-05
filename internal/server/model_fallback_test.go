@@ -403,3 +403,25 @@ func TestDeepSeekFallbackWaitsForAllAccounts(t *testing.T) {
 		})
 	}
 }
+
+// TestChatEmptyModelFallsBackToAuto 空 model 回落 auto（上游 fbe2a35）。
+//
+// OpenAI 兼容客户端在只配了一个模型时经常省略 model 字段；旧行为是把空 model 原样
+// 发上游，变成 400 model_unavailable。这里断言请求体确实被改写成 "auto"，且响应成功。
+func TestChatEmptyModelFallsBackToAuto(t *testing.T) {
+	up := &modelAwareUpstream{reply: []struct {
+		status int
+		body   string
+	}{{200, okChatSSE}}}
+	h := newFallbackHandler(nil, up.client())
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"messages":[{"role":"user","content":"hi"}]}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("空 model 应回落 auto 并成功，得到 %d: %s", rec.Code, rec.Body)
+	}
+	got := up.seen()
+	if len(got) != 1 || got[0] != "auto" {
+		t.Fatalf("上游应收到 model=auto，得到 %v", got)
+	}
+}
