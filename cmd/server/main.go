@@ -191,10 +191,12 @@ func main() {
 	}
 	if cfg.SessionSticky.Enabled {
 		sessRouter = session.New(session.Config{
-			TTL:        cfg.SessionTTL,
-			GCInterval: cfg.SessionGCInterval,
-			Store:      store,
-			Available:  p.AvailableUIDs,
+			TTL:          cfg.SessionTTL,
+			GCInterval:   cfg.SessionGCInterval,
+			HistoryDepth: cfg.SessionSticky.HistoryDepth,
+			MaxMessages:  cfg.SessionSticky.MaxMessages,
+			Store:        store,
+			Available:    p.AvailableUIDs,
 			// realm 感知闭包：带前缀模型名按 realm 过滤可用账号（跨 realm 不泄漏）；
 			// 裸名走 cn（现状零回归）。闭包内部 resolveModel 剥前缀，再按 realm 过滤。
 			AvailableForModel: realmAwareAvailableForModel(p),
@@ -633,18 +635,19 @@ func main() {
 	// MCP serverInfo.version 与面板 /status 用同一个版本串（本地构建是 dev）。
 	server.BuildVersion = appVersion
 	gw = server.NewHandler(server.Config{
-		Pool:         p,
-		Upstream:     up,
-		APIKey:       cfg.APIKey,
-		Session:      sessRouter,
-		StickyCount:  sessCount,
-		RedisMode:    redisMode,
-		SoftCooldown: cfg.SoftRateDur,
-		Panel:        pn,
-		Live:         live,
-		Usage:        rec,
-		RequestLog:   requestLog,
-		PromptMode:   cfg.Prompt.Mode,
+		Pool:              p,
+		Upstream:          up,
+		APIKey:            cfg.APIKey,
+		Session:           sessRouter,
+		StickyCount:       sessCount,
+		StickyMaxMessages: cfg.SessionSticky.MaxMessages,
+		RedisMode:         redisMode,
+		SoftCooldown:      cfg.SoftRateDur,
+		Panel:             pn,
+		Live:              live,
+		Usage:             rec,
+		RequestLog:        requestLog,
+		PromptMode:        cfg.Prompt.Mode,
 		// 模型降级路由表：读 live 快照（支持面板热更，改完即生效、无需重启）。
 		ModelFallback: func() map[string]string { return live.Load().ModelFallback },
 		// 模型限流映射 tracker：本地强制（选号前判定）与降级链都走它（nil = 未启用）。
