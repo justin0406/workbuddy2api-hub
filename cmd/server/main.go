@@ -276,6 +276,9 @@ func main() {
 	if !ok {
 		log.Fatalf("upstream transport type unexpected: %T", up.HTTP.Transport)
 	}
+	// 连接池按凭据隔离：默认开（nil = 开）。关掉即回落单池，见 upstream.connPool。
+	connPoolOn := cfg.Upstream.ConnPoolPerCredential == nil || *cfg.Upstream.ConnPoolPerCredential
+	up.ConfigureConnPool(connPoolOn, cfg.Upstream.ConnPoolMaxIdentities, cfg.Upstream.ConnPoolIdleSeconds)
 	proxies, err := proxypool.New(stateSibling(cfg.StateFile, "proxy-pool.json"),
 		upRT.Next().(*http.Transport), upstream.NewDNSDialer(cfg.DNSServers))
 	if err != nil {
@@ -1163,6 +1166,8 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	}
 	// 思考档位策略热生效：改默认档 / 切换客户端优先或作用域后，下一次 chat 即按新策略。
 	up.SetEffortPolicy(effortPolicyOf(newCfg))
+	newConnPoolOn := newCfg.Upstream.ConnPoolPerCredential == nil || *newCfg.Upstream.ConnPoolPerCredential
+	up.ConfigureConnPool(newConnPoolOn, newCfg.Upstream.ConnPoolMaxIdentities, newCfg.Upstream.ConnPoolIdleSeconds)
 	p.SetBreaker(newCfg.Pool.BreakerThreshold, newCfg.BreakerCooldownDur, newCfg.BreakerCooldownMaxD)
 	p.SetMaxInFlight(newCfg.Pool.MaxInFlight)
 	p.SetMaxInFlightGlobal(newCfg.Pool.MaxInFlightGlobal)

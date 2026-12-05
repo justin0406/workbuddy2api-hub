@@ -219,6 +219,7 @@ func (c *Client) rebuildTLSDialer() {
 	if d == nil {
 		d = newDialer()
 	}
+	var baseTr *http.Transport
 	for _, cl := range []*http.Client{c.HTTP, c.ChatHTTP} {
 		if cl == nil {
 			continue
@@ -231,11 +232,21 @@ func (c *Client) rebuildTLSDialer() {
 		case *FailoverRT:
 			t, _ = rt.Next().(*http.Transport)
 		}
+		if t != nil && baseTr == nil {
+			baseTr = t // 两个 client 共用同一个内层 transport，取一次即可
+		}
 		if t != nil && t.DialTLSContext != nil {
 			// 拨号统一过 DNS 兜底（hosts.go）：SetDNSDialer 换了解析器也不能把回退弄丢。
 			t.DialContext = c.dnsFallbackDial(d.DialContext)
 			t.DialTLSContext = newTLSDialer(c.dnsFallbackDial(d.DialContext), nil, c.TLSFingerprint)
 		}
+	}
+	// 派生池是从基座 Clone 出来的，仍指着旧拨号闭包——必须重建，
+	// 否则改了 DNS/指纹但已建过的凭据池静默继续用旧配置。
+	// 基座取**内层** *http.Transport：c.HTTP.Transport 外层是 FailoverRT，
+	// 直接断言 *http.Transport 会 panic（上游没有这层包装）。
+	if c.connPools != nil && baseTr != nil {
+		c.connPools.SetBase(baseTr)
 	}
 }
 

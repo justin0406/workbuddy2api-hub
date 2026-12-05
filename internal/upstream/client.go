@@ -964,8 +964,12 @@ type Client struct {
 
 	// ChatHTTP 聊天 SSE 专用 client：无总时长上限（Timeout=0），首字节由
 	// Transport.ResponseHeaderTimeout 约束，流中空闲由 IdleTimeout 约束。
-	// 与 HTTP 共享同一个 *http.Transport 实例，连接池不重复。
+	// 与 HTTP 共享同一个基座 *http.Transport；按凭据派生的池见 connPools。
 	ChatHTTP *http.Client
+
+	// connPools 按账号凭据隔离的出站连接池（见 connpool.go）。
+	// nil 或关闭时回落 HTTP/ChatHTTP 自带的基座 Transport。
+	connPools *credPools
 
 	// HeaderTimeout 聊天 SSE 首字节前（响应头）超时；<=0 表示未设置（回落 HTTP.Timeout）。
 	HeaderTimeout time.Duration
@@ -1168,6 +1172,9 @@ func New() *Client {
 	rt := &FailoverRT{next: tr, mark: c.markHostDown}
 	c.HTTP = &http.Client{Timeout: 120 * time.Second, Transport: rt}
 	c.ChatHTTP = &http.Client{Timeout: 0, Transport: rt} // 无总时长；首字节由 ResponseHeaderTimeout 管
+	// 按凭据隔离的连接池以**内层** *http.Transport 为克隆基座（见 connpool.go）。
+	// 外层 FailoverRT 是 host 失败标记，派生时由 clientFor 重新包上，不能丢。
+	c.connPools = newCredPools(tr)
 	c.TLSFingerprint = TLSFingerprintNode
 	c.dialer = d
 	c.SanitizeFingerprints.Store(true)
