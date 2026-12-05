@@ -586,6 +586,19 @@ func main() {
 		Balance: bal,
 		// 任务历史（签到/活跃/旅行等一行一次真实尝试）：nil 时 /panel/api/tasks 返回 501。
 		Tasks: taskHist,
+		// 主动配额扫描：nil 时视图降级为「未启用」，手动触发返回 501。
+		QuotaScan: quotaScan,
+		// RunQuotaScan 手动跑一轮（面板按钮）。sch 为 nil 时返回 0，不报错——
+		// 面板只管展示「跑了 0 条」，不必区分「没调度器」和「没有到期线」。
+		RunQuotaScan: func() int {
+			if sch == nil {
+				return 0
+			}
+			return sch.RunQuotaScanOnce(context.Background())
+		},
+		QuotaScanEnabled:         func() bool { return quotaScan != nil },
+		QuotaScanIntervalMinutes: cfg.Pool.QuotaScanIntervalMinutes,
+		QuotaScanBatch:           cfg.Pool.QuotaScanBatch,
 		// 后台任务的自动触发开关与成长任务排程共用热配置（schedule.growth_enabled）。
 		AutoTasksEnabled: sch.GrowthEnabled,
 		AuthDir:          cfg.AuthDir,
