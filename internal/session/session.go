@@ -79,7 +79,6 @@ type Config struct {
 	// 时，它仍握着这段会话的上游前缀缓存。保留历史后降级只把该号后移（Demote），
 	// 冷却结束可原地复用缓存，而不是重新哈希到一个从未见过的号上（整段前缀 miss）。
 	HistoryDepth int
-
 }
 
 // Router 会话粘性路由器。
