@@ -38,6 +38,7 @@ import (
 	"github.com/justin0406/workbuddy2api-hub/internal/scheduler"
 	"github.com/justin0406/workbuddy2api-hub/internal/server"
 	"github.com/justin0406/workbuddy2api-hub/internal/session"
+	"github.com/justin0406/workbuddy2api-hub/internal/taskhist"
 	"github.com/justin0406/workbuddy2api-hub/internal/updater"
 	"github.com/justin0406/workbuddy2api-hub/internal/upstream"
 	"github.com/justin0406/workbuddy2api-hub/internal/usage"
@@ -339,6 +340,13 @@ func main() {
 	// 采样动作挂在余额刷新之后（见 internal/scheduler），这里只管装配与落盘生命周期。
 	balPath := stateSibling(cfg.StateFile, "balance_history.json")
 	bal := balance.New(balPath)
+	// 任务历史：一行一次真实尝试（见 internal/taskhist）。与 state.json 同目录，
+	// 改 state_file 时历史目录跟着走，不需要额外配置项。
+	taskHistPath := stateSibling(cfg.StateFile, "task-history")
+	taskHist := taskhist.Open(taskHistPath, taskhist.DefaultDays, taskhist.DefaultMaxLines)
+	if taskHist != nil {
+		log.Printf("[taskhist] 任务历史已启用: %s（保留 %d 天）", taskHistPath, taskhist.DefaultDays)
+	}
 	bal.Start()
 	defer bal.Stop()
 	log.Printf("[balance] 余额趋势采样已启用: %s 每 %v 一点（%s）", balPath, balance.Interval(), bal.Describe())
@@ -353,6 +361,7 @@ func main() {
 		GrowthHours:    cfg.Schedule.GrowthHours,
 		// 余额采样记录器：挂在余额刷新之后（scheduler 内），nil = 不采样。
 		Balance: bal,
+		Tasks:   taskHist,
 		// 快过期积分优先消耗：签到/余额刷新按此窗口分桶（issue:积分过期）。
 		ExpiringSoonWindow:  cfg.ExpiringSoonDur,
 		CheckinDisabled:     !cfg.Schedule.CheckinEnabled,
@@ -552,6 +561,8 @@ func main() {
 		ModelLimits: modelLimits,
 		// 余额趋势采样记录器：nil 时该视图返回 501。
 		Balance: bal,
+		// 任务历史（签到/活跃/旅行等一行一次真实尝试）：nil 时 /panel/api/tasks 返回 501。
+		Tasks: taskHist,
 		// 后台任务的自动触发开关与成长任务排程共用热配置（schedule.growth_enabled）。
 		AutoTasksEnabled: sch.GrowthEnabled,
 		AuthDir:          cfg.AuthDir,

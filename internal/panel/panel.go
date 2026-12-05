@@ -37,6 +37,7 @@ import (
 	"github.com/justin0406/workbuddy2api-hub/internal/ratelimit"
 	"github.com/justin0406/workbuddy2api-hub/internal/reqlog"
 	"github.com/justin0406/workbuddy2api-hub/internal/scheduler"
+	"github.com/justin0406/workbuddy2api-hub/internal/taskhist"
 	"github.com/justin0406/workbuddy2api-hub/internal/updater"
 	"github.com/justin0406/workbuddy2api-hub/internal/upstream"
 	"github.com/justin0406/workbuddy2api-hub/internal/usage"
@@ -84,6 +85,10 @@ type Config struct {
 
 	// StickyCount 返回粘性会话绑定数；nil 时报告 0。
 	StickyCount func() int
+
+	// Tasks 任务历史读取源（见 internal/taskhist）；nil 时 /panel/api/tasks 返回 501。
+	// 只读：写入在 scheduler，面板只管展示。
+	Tasks *taskhist.Store
 
 	// RescueToday 今日各类救援次数（narration/toolonly/starved）；nil 时不上报。
 	// 用来把「今天怎么突然多花了钱」变成面板上一眼能看到的数（issue #273）。
@@ -308,6 +313,7 @@ func (p *Panel) routes() {
 	// 清空请求事件归档（issue #160）：日志留存归运营自己管，别只能等定期 prune。
 	p.mux.HandleFunc("POST /panel/api/request_logs/clear", p.requestLogsClear)
 	p.mux.HandleFunc("GET /panel/api/credit_history", p.creditHistory)
+	p.mux.HandleFunc("GET /panel/api/tasks", p.taskHistory)
 	p.mux.HandleFunc("GET /panel/api/models", p.models)
 	// (账号 × 模型) 手动开关：运维显式禁用某账号的某模型（永久语义，仅手动解）。
 	// 与上游触发的临时冷却（6004/11102）正交，且手动优先。
