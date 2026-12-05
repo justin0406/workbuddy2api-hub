@@ -166,3 +166,58 @@ func TestBalanceProbe401SessionDeadLocalizedMessage(t *testing.T) {
 		t.Fatalf("本地化 12153 文案也必须判死，session dead 计数=%d want 1", st.SessionDeadFails)
 	}
 }
+
+// TestBalanceProbe401RefreshDeadButUsableBacksOff RT 已失效但 AT 仍有效时，必须记退避
+// （上游 87a4c33）：否则每个 5 分钟余额轮次都去 refresh 一次注定失败的 RT，白烧请求、
+// 抬高风控面，日志也每轮刷一行。
+//
+// 判据是 arm upstream.SessionDeadButUsable —— AT 未过期即「号还能用」。这里给 AT 一小时
+// 有效期，refresh 恒回 12153。
+func TestBalanceProbe401RefreshDeadButUsableBacksOff(t *testing.T) {
+	f := &healFake{sessionDie: true}
+	srv := f.server(t)
+	a := &auth.Auth{UID: "u1", AccessToken: "at-old", RefreshToken: "rt-1",
+		ExpiresAt: time.Now().Add(time.Hour).Unix()}
+	s := healScheduler(t, srv.URL, a)
+
+	s.RunBalanceRefreshNow()
+	if f.refresh != 1 {
+		t.Fatalf("首轮应求证一次 refresh，实际 %d", f.refresh)
+	}
+	// 退避生效：第二轮不再打 refresh，但余额探测照常。
+	s.RunBalanceRefreshNow()
+	if f.refresh != 1 {
+		t.Fatalf("RT 已判死应进退避，第二轮 refresh 调用=%d want 1", f.refresh)
+	}
+	if f.probe != 2 {
+		t.Fatalf("余额探测=%d want 2（退避只挡 refresh，不挡探测）", f.probe)
+	}
+	// 不进 session dead：AT 还有效，号在 chat 侧是健康的。
+	if st, _ := s.cfg.Pool.Status("u1"); st.SessionDeadFails != 0 {
+		t.Fatalf("AT 有效时不该计 session dead: %+v", st)
+	}
+	if st, _ := s.cfg.Pool.Status("u1"); !st.RenewDead {
+		t.Fatalf("应标记 RenewDead（面板据此提示需重新登录）: %+v", st)
+	}
+}
+
+// TestLogAuthSkipOncePerWindow 退避期内「跳过 refresh」只留一条日志（同一窗口）。
+func TestLogAuthSkipOncePerWindow(t *testing.T) {
+	s := New(Config{})
+	if !s.logAuthSkipOnce("u1") {
+		t.Fatal("首次应允许打印")
+	}
+	if s.logAuthSkipOnce("u1") {
+		t.Fatal("同一退避窗口内不应重复打印")
+	}
+	if !s.logAuthSkipOnce("u2") {
+		t.Fatal("不同账号互不影响")
+	}
+	// 窗口过期后可再打一条。
+	s.authHealMu.Lock()
+	s.authHealLogAt["u1"] = time.Now().Add(-authHealBackoff - time.Minute)
+	s.authHealMu.Unlock()
+	if !s.logAuthSkipOnce("u1") {
+		t.Fatal("窗口过期后应恢复打印")
+	}
+}
