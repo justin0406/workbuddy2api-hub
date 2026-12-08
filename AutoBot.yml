@@ -115,6 +115,19 @@ upstream:
     - HonorC05/workbuddy-auto-checkin
     # 多账号签到桌面端（Tauri）：积分趋势与账号切换的交互参考
     - onlyveyou/wb-checkin
+    # 多平台白嫖额度聚进 DSH 一个池：WorkBuddy 多账号容错、十四家扫码登录、模型路由、
+    # 本地 OpenAI 网关。多 provider 聚合与额度池化的成熟实现（2026-12 检索）
+    - XDTrees/dsh-xdpool
+    # linguo 基线 + Trae / Qoder / MiniMax / 豆包 / CodeArts 多平台账号面板（Go）：
+    # 「Go 里怎么接 Qoder/Trae 账号」的现成样本
+    - xu20060420fan-cell/workbuddy2api-trae-qoder-minimax-panel
+    # 把 WorkBuddy 账号当 model provider 导入 DSH：一账号一路由，体量小，可对照域/前缀路由
+    - LIUFelix2004/dsh-workbuddy
+    # 账号管理 + 全网签到 + 免费模型发现 + token/积分统计 + token 反代给其它 agent 的桌面控制台
+    - walter-io/workbuddy-console
+    # Kotlin 原生 Android 移植（非套壳）：自研 HTTP 服务器 + SSE、前台 Service 保活、
+    # 官方目录口径裁剪。与已有的 xibai6668/Android-AI-gateway（聚合器）互补
+    - yintaozhou1/wb2api_android
 
   # 每片 4 个仓串行：串行是硬要求（免费档 10 RPM 共享一个池），
   # 放大每片只为少付 setup 开销（每片一次 pip install ≈2 分钟）
