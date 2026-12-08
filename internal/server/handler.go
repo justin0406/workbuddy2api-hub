@@ -1517,6 +1517,22 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// tracker 为 nil（未装配）时整段跳过 —— 未启用该功能时行为逐字节不变。
 	if tr := h.cfg.ModelLimits; tr != nil {
 		if d := tr.Decide(realm, curModel); d.Action != "" {
+			if row, ok := tr.RowOf(realm, curModel); ok {
+				source := ratelimit.LimitSourceLocalHold
+				switch d.Kind {
+				case "tokens":
+					source = ratelimit.LimitSourceLocalQuota
+				case "pool_credit":
+					source = ratelimit.LimitSourcePoolCredit
+				}
+				resetAt, _ := time.Parse(time.RFC3339, row.QuotaResetAt)
+				tr.RecordLimitEvent(ratelimit.LimitEvent{
+					At: time.Now(), Realm: realm, Model: curModel, Source: source,
+					Scope:  ratelimit.LimitEventScopePool,
+					Tokens: row.Pool.UsedTokens, Credits: row.Pool.UsedCredits,
+					Requests: row.Usage.Requests, ResetAt: resetAt, Reason: d.Reason,
+				})
+			}
 			switch d.Action {
 			case ratelimit.ActionHold:
 				msg := fmt.Sprintf("model %s hit its token/credit quota on realm %s", curModel, realm)
@@ -2124,6 +2140,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// no_healthy_account（那是「账号不可用」，客户端会按服务端故障重试）。
 			if tr := h.cfg.ModelLimits; tr != nil && tr.LocalQuotaExhausted(realm, curModel) {
 				row, _ := tr.RowOf(realm, curModel)
+				resetAt, _ := time.Parse(time.RFC3339, row.QuotaResetAt)
+				tr.RecordLimitEvent(ratelimit.LimitEvent{
+					At: time.Now(), Realm: realm, Model: curModel, Source: ratelimit.LimitSourceLocalQuota,
+					Scope:  ratelimit.LimitEventScopePool,
+					Tokens: row.Pool.UsedTokens, Credits: row.Pool.UsedCredits,
+					Requests: row.Usage.Requests, ResetAt: resetAt,
+					Reason: "all accounts reached the local token quota",
+				})
 				if row.RetryAfterSec > 0 {
 					w.Header().Set("Retry-After", strconv.Itoa(row.RetryAfterSec))
 				}
@@ -2351,6 +2375,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 先按本轮模型罚账号/记冷却。两种策略都要做：A 在 M 上 6004，
 				// 至少 M 对 A 进入冷却；后续无论换号还是换模型都不能再选回 A@M。
 				h.applyErrorPolicy(acct.UID, kind, string(respBody), curModel, uerr)
+				// 真实限流事件（issue #339）：这条 6004 分支会 settle 后直接 continue，
+				// 落不到下面 ErrSoftRate 的统一点，所以事件在这里记。重置时刻的回写
+				// 仍交给 settleModelRateLimit（两条信封共用的口径），不重复记。
+				resetAt, _ := upstream.ParseRateReset(string(respBody))
+				if resetAt.IsZero() && uerr != nil && uerr.RetryAfter > 0 {
+					resetAt = time.Now().Add(uerr.RetryAfter)
+				}
+				h.recordUpstreamLimitEvent(realm, acct.UID, curModel, ratelimit.LimitSourceUpstream6004, 6004, string(respBody), resetAt)
 				lastErr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody), RetryAfter: uerr.RetryAfter}
 				// 路由决策交给与首帧否决共用的 settleModelRateLimit：先换号/先换模型、
 				// v4.1→v4 全池改道、重置时刻回写本地账本，两份信封同一套口径。
@@ -2534,6 +2566,18 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			lastErr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody), RetryAfter: uerr.RetryAfter}
 			// 同上：模型级冷却/窗口登记按本轮实际出站的模型，避免降级后把错误记到原模型。
 			h.applyErrorPolicy(acct.UID, kind, string(respBody), curModel, uerr)
+			if kind == upstream.ErrSoftRate {
+				source := ratelimit.LimitSourceUpstream429
+				code := 429
+				if upstream.IsModelRateLimit(string(respBody)) {
+					source, code = ratelimit.LimitSourceUpstream6004, 6004
+				}
+				resetAt, _ := upstream.ParseRateReset(string(respBody))
+				if resetAt.IsZero() && uerr.RetryAfter > 0 {
+					resetAt = time.Now().Add(uerr.RetryAfter)
+				}
+				h.recordUpstreamLimitEvent(realm, acct.UID, curModel, source, code, string(respBody), resetAt)
+			}
 			fail(acct.UID)
 			// v4.1→v4 特殊对：非「模型繁忙」的 6004 且全池都已 6004 冷却时，就地改道
 			// 付费变体续跑；否则走下面的常规换号，别在其他号还有免费窗口时提前付费。
@@ -2659,6 +2703,17 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					// 改道、accountBudget 预算、重置时刻回写本地账本，全部走同一个
 					// settleModelRateLimit。首帧否决只是「同一个错误的另一种信封」，
 					// 不能因为传输形态不同就退化成只认一个特例的简化版。
+					// 限流事件在这里也记一笔：429 根本不进 settle（settle 只管 6004 的
+					// 路由），漏了它限流页就只剩模型级那半边。
+					if kind == upstream.ErrSoftRate {
+						source := ratelimit.LimitSourceUpstream429
+						code := 429
+						if upstream.IsModelRateLimit(hv.Payload) {
+							source, code = ratelimit.LimitSourceUpstream6004, 6004
+						}
+						resetAt, _ := upstream.ParseRateReset(hv.Payload)
+						h.recordUpstreamLimitEvent(realm, acct.UID, curModel, source, code, hv.Payload, resetAt)
+					}
 					if kind == upstream.ErrSoftRate && upstream.IsModelRateLimit(hv.Payload) &&
 						!upstream.IsModelBusy(hv.Payload) &&
 						settleModelRateLimit(acct, hv.Payload, 0, limitOrder, accountBudget) {
@@ -3536,6 +3591,35 @@ var requestErrorCodes = map[upstream.ErrKind]string{
 // 零值/防御路径下为 nil，冷却时长回落既有计算。
 //
 // 11140 账号限制的「停止换号 + 连坐计数」不在这里：由调用方随后调 noteRestriction（见 restrict.go）。
+// recordUpstreamLimitEvent 把一次真实的 6004/429 命中冻结成账本事件。
+// 事件里的 token/积分是本地窗口账本在触发时刻的累计，不是上游内部计数器：
+// 6004 响应通常没有 usage，这次失败请求本身也不能当成一次成功 token 消耗。
+func (h *Handler) recordUpstreamLimitEvent(realm, uid, model, source string, code int, body string, resetAt time.Time) {
+	if h == nil || h.cfg.ModelLimits == nil {
+		return
+	}
+	snap := h.cfg.ModelLimits.UsageSnapshot(realm, uid, model)
+	h.cfg.ModelLimits.RecordLimitEvent(ratelimit.LimitEvent{
+		At: time.Now(), Realm: realm, UID: uid, Model: model, Source: source,
+		Scope:  ratelimit.LimitEventScopeAccount,
+		Tokens: snap.Tokens, Credits: snap.Credits, CreditSamples: snap.CreditSamples,
+		Requests: snap.Requests, UpstreamCode: code, ResetAt: resetAt, Reason: body,
+		RequestID: rateLimitRequestID(body),
+	})
+}
+
+// rateLimitRequestID 只从结构化 requestId 字段取值；错误体里的其它数字
+// （例如 request_id 中恰好含 6004）不能被当成业务 code。
+func rateLimitRequestID(body string) string {
+	var env struct {
+		RequestID string `json:"requestId"`
+	}
+	if json.Unmarshal([]byte(body), &env) == nil {
+		return strings.TrimSpace(env.RequestID)
+	}
+	return ""
+}
+
 func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, model string, uerr *upstream.Error) {
 	switch kind {
 	case upstream.ErrHardCredit:
