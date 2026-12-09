@@ -8320,7 +8320,7 @@ async function releaseRestriction() {
       ? '已解除：' + realms.map(r => r + '（原剩 ' + rel[r] + '）').join('、')
       : '当前没有连坐暂停');
   } catch (e) {
-    toast('解除失败：' + e.message, 'bad');
+    toast('解除失败：' + e.message, 'err');
   } finally {
     if (btn) { btn.disabled = false; btn.textContent = '立即解除'; }
   }

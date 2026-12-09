@@ -134,7 +134,10 @@ func main() {
 				if cfg, err = Load(""); err == nil && cfg.APIKey == "" {
 					if key, kerr := RandomAPIKey(); kerr == nil {
 						cfg.APIKey = key
-						log.Printf("WARN: 未能落盘配置，本次启动使用临时 api_key=%s（重启后变化，请写入 %s 或环境变量 WB2A_API_KEY）", key, *cfgPath)
+						// 不打完整值：这行会进日志/日志采集，而它是可用的 bearer 凭据
+						// （上一行同一场景已经用 maskSecret 掩码，这里别漏）。这个 key 本来
+						// 就是一次性的（重启即变），要固定只能自己写配置或设环境变量。
+						log.Printf("WARN: 未能落盘配置，本次启动使用临时随机 api_key（重启后变化，值不写日志；如需固定请写入 %s 或设环境变量 WB2A_API_KEY）", *cfgPath)
 					}
 				}
 			}
@@ -555,21 +558,13 @@ func main() {
 	// 6004 撞线历史反推 (账号, 模型) 的 24h 预算，选号按剩余占比降权（只降权不排除）。
 	// 事件簿与 state.json 同目录（predict-events.json），重启后预算历史不丢。
 	predictor := predict.NewTracker(stateSibling(cfg.StateFile, "predict-events.json"),
-		// 用量求和：usage.Recorder 的窗口聚合按 (realm, uid, model) 出行，这里
-		// 过滤到 predict 要的那一对。realm 为空（unknown 窗口）时不按域过滤。
+		// 用量求和：一次扫全部桶建索引（rec.ModelIndex，桶没变复用 / 变了 5s 后重建），
+		// 每个事件组合只做 O(log) 查表，不再各自全量遍历桶（原来每个组合都拉一遍
+		// ModelWindow，复杂度 O(组合数 × 桶数) 且长时间占 usage.mu）。口径与原
+		// ModelWindow + 过滤求和逐位一致（见 internal/usage/modelindex_test.go 的
+		// 2160 组等值用例）。realm 为空（unknown 窗口）时不按域过滤。
 		func(uid, model, realm string, from, to time.Time) int64 {
-			rows := rec.ModelWindow(usage.Window{From: from, To: to})
-			var sum int64
-			for _, row := range rows {
-				if row.UID != uid || row.Model != model {
-					continue
-				}
-				if realm != "" && row.Realm != "" && row.Realm != realm {
-					continue
-				}
-				sum += row.Tokens
-			}
-			return sum
+			return rec.ModelIndex().Sum(uid, model, realm, from, to)
 		},
 		func() bool { return live.Load().RemainingPriority })
 	if err := predictor.LoadEvents(); err != nil {
@@ -1321,6 +1316,11 @@ func restartRequiredFields(current, next *Config) []string {
 	changed("upstream.device_token", current.Upstream.DeviceToken, next.Upstream.DeviceToken)
 	changed("upstream.device_token_file", current.Upstream.DeviceTokenFile, next.Upstream.DeviceTokenFile)
 	changed("upstream.passthrough_ip", current.Upstream.PassthroughIP, next.Upstream.PassthroughIP)
+	// 同形：装配期算成 time.Duration 写进 server.Config.RestrictionHold，Handler 持的是
+	// 值拷贝（internal/server/handler.go:280 `cfg Config`），请求路径每次 note 时读
+	// h.cfg.RestrictionHold，没有热改入口。不列这一项的表现是：面板说「已保存并立即
+	// 生效」，实际全池暂停时长仍是旧值，且没有任何提示。
+	changed("upstream.restriction_hold_seconds", current.Upstream.RestrictionHoldSeconds, next.Upstream.RestrictionHoldSeconds)
 	changed("features.three_d_auto_token", current.Features.ThreeDAutoToken, next.Features.ThreeDAutoToken)
 	// cn.chat_base / cn.billing_base 同样只在装配期写进上游 client（请求路径并发读取，不做热改）。
 	changed("cn.chat_base", current.CN.ChatBase, next.CN.ChatBase)
