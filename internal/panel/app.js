@@ -2336,6 +2336,7 @@ const CFG_MAP = {
   keep_recent_rounds: ['prompt', 'keep_recent_rounds'],
   sanitize_blacklist_fingerprints: ['features', 'sanitize_blacklist_fingerprints'],
   sanitize_brand_scope: ['features', 'sanitize_brand_scope'],
+  response_identity_restore: ['features', 'response_identity_restore'],
   embeddings_enabled: ['features', 'embeddings_enabled'],
   three_d_enabled: ['features', 'three_d_enabled'],
   session_sticky_enabled: ['session_sticky', 'enabled'],

@@ -1034,6 +1034,11 @@ type Client struct {
 	// SanitizeBrandScope 身份类规则（品牌词）的作用域："all"（默认，所有消息角色，
 	// 与上游既有行为一致）或 "identity"（仅 system/developer；features.sanitize_brand_scope）。
 	SanitizeBrandScope atomic.Value // string
+	// IdentityRestore 响应身份还原（features.response_identity_restore，默认 false）：
+	// 把服务端回包里的「DeepSeekRuntime」（出站身份改写后的名字）还原成
+	// 「DeepSeek Harness」。与出站 sanitizeIdentityRewrites 严格互逆，详见
+	// identity_restore.go；面板保存配置热改，chat 热路径并发读，用 atomic.Bool。
+	IdentityRestore atomic.Bool
 
 	// effortPolicy 网关思考档位策略（config thinking 节，见 effort_policy.go）：
 	// 面板保存配置热更新，chat 热路径用 atomic.Pointer 读取——存入的是规范化后的

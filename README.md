@@ -584,6 +584,7 @@ DMG 未公证，首次打开需要右键 →「打开」。
 | **OpenWrt ipk 发布** | `scripts/pack_ipk.py`（纯 Python ar/tar，BSD/GNU ar 兼容）出 unified ipk，procd 托管 + conffiles 保护配置；release 附 sha256sums.txt |
 | **审计与复盘制度** | `docs/audit/`：出站头逐路径审计（证据分级：参考线索 ≠ 逐字节验证）+ 事故复盘索引（每场事故必须留下一行代码或一条测试）+ 11-128 渠道校验排障手册 |
 | **一键部署** | `scripts/quick-deploy.sh`：Docker compose 一键起（卷路径与仓内真实 compose 对齐），公网模式内置面板口令/TLS 提醒 |
+| **响应身份还原** | `internal/upstream/identity_restore.go`：出站把品牌词改成 `DeepSeekRuntime`（`sanitize_brand_scope`），回包/思考里的这个名字再还原成 `DeepSeek Harness`，让客户端看到的身份与出站改写严格互逆。流式按字节分片还原（规则跨帧也不会漏字），URL/域名/文件路径/代码标识符里的同名字串不动。`features.response_identity_restore` 默认关，热生效 |
 
 ## 安全与合规
 

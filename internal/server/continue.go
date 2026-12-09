@@ -124,6 +124,11 @@ type continueReader struct {
 	errSeen  bool
 	id       string
 
+	// restoreText / restoreReason 响应身份还原（features.response_identity_restore）：
+	// 下游看到的名字与出站改写严格互逆，两路各一个实例——正文与思考是两条独立的
+	// 分片序列，共用一个会把彼此的 carry 搅乱。nil = 关闭（默认）。
+	restoreText, restoreReason *upstream.IdentityRestorer
+
 	blindRetried bool // 断流盲重试已用（每请求一次；见 canContinue）
 
 	starvedTried bool // 空截断救援已用（每请求一次；见 tryStarvedRetry）
@@ -233,6 +238,10 @@ func newContinueReader(ctx context.Context, up *upstream.Client, acct *auth.Auth
 func newContinueReaderWithFloor(ctx context.Context, up *upstream.Client, acct *auth.Auth, body []byte, clientIP string, meta upstream.ChatMeta, rc io.ReadCloser, budgetFloor int64) *continueReader {
 	r := &continueReader{ctx: ctx, up: up, acct: acct, body: body, clientIP: clientIP, meta: meta, cur: rc,
 		lastClientAt: time.Now(), budgetFloor: budgetFloor}
+	if up != nil && up.IdentityRestore.Load() {
+		r.restoreText = upstream.NewIdentityRestorer(true)
+		r.restoreReason = upstream.NewIdentityRestorer(true)
+	}
 	r.br = bufio.NewReaderSize(rc, 64*1024)
 	r.limitSet, r.limit = bodyOutputLimit(body)
 	r.openCtx, r.stopOpen = context.WithCancel(ctx)
@@ -415,6 +424,10 @@ func (r *continueReader) frame(payload string) {
 			if d, ok := c["delta"].(map[string]any); ok {
 				if s, ok := d["reasoning_content"].(string); ok && s != "" {
 					r.reason.WriteString(s)
+					out := s
+					if r.restoreReason != nil {
+						out = r.restoreReason.Write(s)
+					}
 					// 续写段思考的接缝策略（两个子情形）：
 					//   - 正文尚未开始（r.text==0）：照常外泄。此时 responses 侧的
 					//     reasoning item 还开着，续写思考只是往同一个 item 里续 delta，
@@ -428,12 +441,19 @@ func (r *continueReader) frame(payload string) {
 					if r.seg > 0 && r.text.Len() > 0 {
 						delete(d, "reasoning_content")
 						rebuilt = true
+					} else if out != s {
+						d["reasoning_content"] = out
+						rebuilt = true
 					}
 					deltaNonEmpty = true
 				}
 				if s, ok := d["content"].(string); ok && s != "" {
 					visible, hidden := r.filterBrowserContent(s)
 					r.text.WriteString(s)
+					out := s
+					if r.restoreText != nil {
+						out = r.restoreText.Write(s)
+					}
 					if hidden {
 						hiddenContentOnly = visible == ""
 						if hiddenContentOnly {
@@ -441,6 +461,9 @@ func (r *continueReader) frame(payload string) {
 						} else {
 							d["content"] = visible
 						}
+						rebuilt = true
+					} else if out != s {
+						d["content"] = out
 						rebuilt = true
 					}
 					if visible != "" {
@@ -453,6 +476,9 @@ func (r *continueReader) frame(payload string) {
 				}
 			}
 			if fr, ok := c["finish_reason"].(string); ok && fr != "" {
+				// 还原器尾部残留（最多 30 字节）必须在 finish 之前发出：finish 之后
+				// 的帧会进 tail，续写成功时整段丢弃，尾巴就永久丢了。
+				r.flushRestorers()
 				r.finish = fr
 			}
 		}
@@ -582,6 +608,36 @@ func sumUsage(acc, u map[string]any) map[string]any {
 	}
 	sumInto(acc, u)
 	return acc
+}
+
+// flushRestorers 吐出两个还原器的尾部残留，作为一帧独立的 delta 下发。
+//
+// 只在 finish 之前调用：那之后帧会进 tail（续写成功则丢弃），尾巴会跟着丢。
+// 尾帧自带 id/model，客户端按普通 chunk 消费；没有残留时什么都不发。
+func (r *continueReader) flushRestorers() {
+	tail := r.restoreText.Flush()
+	tailReason := r.restoreReason.Flush()
+	if tail == "" && tailReason == "" {
+		return
+	}
+	delta := map[string]any{}
+	if tail != "" {
+		delta["content"] = tail
+		r.text.WriteString(tail)
+	}
+	if tailReason != "" {
+		delta["reasoning_content"] = tailReason
+		r.reason.WriteString(tailReason)
+	}
+	frame := map[string]any{
+		"id":      r.id,
+		"object":  "chat.completion.chunk",
+		"model":   bareModelOf(r.body),
+		"choices": []any{map[string]any{"index": 0, "delta": delta}},
+	}
+	if raw, err := json.Marshal(frame); err == nil {
+		r.emit(string(raw))
+	}
 }
 
 func (r *continueReader) emit(payload string) {

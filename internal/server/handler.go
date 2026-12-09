@@ -2991,6 +2991,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 标记修复（非流式）：把正文里的原生工具调用标记还原成 message.tool_calls。
 		// 只在「没有结构化 tool_calls」且「finish_reason 为 stop」时生效（见 dsml.go）；
 		// 名单为空时走弱判定（tools 声明在中转环节丢失是常态）。
+		// 响应身份还原（features.response_identity_restore，默认关）：把正文/思考里
+		// 出站改写后的名字换回客户端期待的那个。放在工具标记修复之前——两件事互不
+		// 影响，但还原是纯文本替换，先做能让后续日志看到最终文本。
+		if h.cfg.Upstream != nil && h.cfg.Upstream.IdentityRestore.Load() {
+			upstream.RestoreAggregatedIdentity(resp)
+		}
 		mrepair := upstream.RepairAggregatedResponse(resp, declaredTools, true)
 		if n := mrepair.Converted(); n > 0 {
 			log.Printf("INFO: [server] non-stream model=%s: repaired %d native tool call(s) from assistant text (tool names known=%d)",

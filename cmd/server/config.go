@@ -382,6 +382,15 @@ type Config struct {
 		// 默认取 identity：这条规则是为 system 里的身份句设计的，把它套到用户数据上会让
 		// 「原样复述」「文件里的标识符」被静默改写（issue #318）。
 		SanitizeBrandScope string `json:"sanitize_brand_scope"`
+		// ResponseIdentityRestore 实验特性：把响应正文与推理文本里的改写值还原回
+		// 客户端原文（DeepSeekRuntime → DeepSeek Harness）。文档见
+		// internal/upstream/identity_restore.go。默认关闭，与入站改写独立控制：
+		// 开启不改变入站/出站请求体，只影响下发给客户端的可见文本。
+		//
+		// 为什么默认关：还原是「按子串改模型输出」，地址/标识符包围的命中已跳过，
+		// 但正文里正常讨论这个名字时仍会被还原（见文档「已知局限」）。需要 1:1
+		// 复述原文的部署应保持关闭。
+		ResponseIdentityRestore bool `json:"response_identity_restore"`
 		// EmbeddingsEnabled 实验特性：OpenAI 兼容嵌入端点 /v1/embeddings 的总开关。
 		// 默认关闭——上游嵌入只注册了 bge-m3 一个模型（1024 维），实际可用性随账号/租户
 		// 而异，且与对话模型是两套注册表，不适合默认敞开。面板保存后经 livecfg 热生效。
@@ -792,6 +801,7 @@ func Default() *Config {
 	c.Global.Enabled = true
 	c.Features.SanitizeBlacklistFingerprints = true
 	c.Features.SanitizeBrandScope = "identity"
+	c.Features.ResponseIdentityRestore = false
 	// 6020/6021 排队等待（见 internal/server/handler.go 的 ErrUpstreamBusy 分支）：
 	// 缺省等一轮（60s 上限），避免把上游明说「40 秒后再来」的排队秒变成客户端可见失败。
 	c.Features.BusyRetry = true
