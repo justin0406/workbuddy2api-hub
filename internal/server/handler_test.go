@@ -2895,3 +2895,96 @@ func TestNoHealthyHintPointsAtRealmPrefix(t *testing.T) {
 		t.Errorf("另一域无健康号时应退回固定文案，got %q", got)
 	}
 }
+
+// TestChatNonStreamAggregateUsageMissing 非流式首次聚合的行为锁：上游全程没有 usage 帧。
+// 期望（改前实测）：聚合体**完全不带 usage 键**（不是 usage:null、不是零值对象），
+// 账号记账不产生 usage（UsageCount=0、三项 token 全 0），响应仍 200 且正文完整。
+func TestChatNonStreamAggregateUsageMissing(t *testing.T) {
+	body := "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1753600000,\"model\":\"glm-5.2\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"你好\"}}]}\n\n" +
+		"data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1753600000,\"model\":\"glm-5.2\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" +
+		"data: [DONE]\n\n"
+	up := newFakeUpstream(t, func(string) (int, string, bool) { return 200, body, true })
+	h := NewHandler(Config{
+		Pool:     testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999}),
+		Upstream: up,
+	})
+	req := httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","stream":false,"messages":[{"role":"user","content":"hi"}]}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("resp not json: %v body=%s", err, rec.Body)
+	}
+	if _, has := resp["usage"]; has {
+		t.Fatalf("usage 缺失时聚合体不应带 usage 键: %s", rec.Body)
+	}
+	if resp["object"] != "chat.completion" {
+		t.Errorf("object=%v", resp["object"])
+	}
+	ch := resp["choices"].([]any)[0].(map[string]any)
+	if ch["finish_reason"] != "stop" {
+		t.Errorf("finish_reason=%v", ch["finish_reason"])
+	}
+	msg := ch["message"].(map[string]any)
+	if msg["content"] != "你好" || msg["role"] != "assistant" {
+		t.Errorf("message=%v", msg)
+	}
+	st, ok := h.cfg.Pool.Status("u1")
+	if !ok {
+		t.Fatal("account status missing")
+	}
+	if st.TokenUsage.RequestCount != 1 || st.TokenUsage.UsageCount != 0 ||
+		st.TokenUsage.PromptTokens != 0 || st.TokenUsage.CompletionTokens != 0 || st.TokenUsage.TotalTokens != 0 {
+		t.Errorf("usage 缺失时不应记账: %+v", st.TokenUsage)
+	}
+}
+
+// TestChatNonStreamAggregateThinkingMissing 非流式首次聚合的行为锁：思考通道全程没有
+// reasoning_content（只有正文 + usage）。期望（改前实测）：message 里**不带
+// reasoning_content 键**（不是空串），usage 照常出现在聚合体里并按实记账。
+func TestChatNonStreamAggregateThinkingMissing(t *testing.T) {
+	body := "data: {\"id\":\"chatcmpl-2\",\"object\":\"chat.completion.chunk\",\"created\":1753600000,\"model\":\"glm-5.2\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"你好\"}}]}\n\n" +
+		"data: {\"id\":\"chatcmpl-2\",\"object\":\"chat.completion.chunk\",\"created\":1753600000,\"model\":\"glm-5.2\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" +
+		"data: {\"id\":\"chatcmpl-2\",\"object\":\"chat.completion.chunk\",\"created\":1753600000,\"model\":\"glm-5.2\",\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":5,\"total_tokens\":8}}\n\n" +
+		"data: [DONE]\n\n"
+	up := newFakeUpstream(t, func(string) (int, string, bool) { return 200, body, true })
+	h := NewHandler(Config{
+		Pool:     testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999}),
+		Upstream: up,
+	})
+	req := httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","stream":false,"messages":[{"role":"user","content":"hi"}]}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("resp not json: %v body=%s", err, rec.Body)
+	}
+	ch := resp["choices"].([]any)[0].(map[string]any)
+	msg := ch["message"].(map[string]any)
+	if _, has := msg["reasoning_content"]; has {
+		t.Fatalf("thinking 缺失时 message 不应带 reasoning_content 键: %s", rec.Body)
+	}
+	if msg["content"] != "你好" {
+		t.Errorf("content=%q", msg["content"])
+	}
+	u, ok := resp["usage"].(map[string]any)
+	if !ok {
+		t.Fatalf("usage 应存在: %s", rec.Body)
+	}
+	if u["prompt_tokens"] != float64(3) || u["completion_tokens"] != float64(5) || u["total_tokens"] != float64(8) {
+		t.Errorf("usage=%v", u)
+	}
+	st, _ := h.cfg.Pool.Status("u1")
+	if st.TokenUsage.UsageCount != 1 || st.TokenUsage.PromptTokens != 3 ||
+		st.TokenUsage.CompletionTokens != 5 || st.TokenUsage.TotalTokens != 8 {
+		t.Errorf("token usage=%+v", st.TokenUsage)
+	}
+}

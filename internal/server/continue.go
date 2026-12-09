@@ -97,6 +97,18 @@ func internalNudgeText(nudge string) string {
 // （": keepalive"），只喂活连接不带语义。≤0 = 每条被吞帧都补（测试确定性用）。
 var keepaliveEvery = 10 * time.Second
 
+// identityRestorer 响应身份还原器的最小接口（*upstream.IdentityRestorer 实现它）。
+//
+// 用接口而不是具体类型：规则表在 upstream 包内是私有的，server 侧的测试无法构造
+// 一个「真的会扣留字节」的还原器实例（当前规则表为空时 NewIdentityRestorer 直接
+// 返回 nil），扣留/flush 的时序就无从回归。接口只声明本层真正用到的两个方法。
+type identityRestorer interface {
+	// Write 处理一个分片，返回可立即下发的部分，其余扣在 carry 里。
+	Write(delta string) string
+	// Flush 交还扣留的尾部残留（没有残留时返回 ""）。
+	Flush() string
+}
+
 // continueReader 读上游 SSE 并做帧级续写拼接。它在 stats/StreamHint 之下、
 // 上游 body 之上：上层看到的永远是「一条完整且恰好一个终态」的流。
 // 非流式（Aggregate）路径不接线——截断与重试语义由各自路径既有逻辑负责。
@@ -127,7 +139,7 @@ type continueReader struct {
 	// restoreText / restoreReason 响应身份还原（features.response_identity_restore）：
 	// 下游看到的名字与出站改写严格互逆，两路各一个实例——正文与思考是两条独立的
 	// 分片序列，共用一个会把彼此的 carry 搅乱。nil = 关闭（默认）。
-	restoreText, restoreReason *upstream.IdentityRestorer
+	restoreText, restoreReason identityRestorer
 
 	blindRetried bool // 断流盲重试已用（每请求一次；见 canContinue）
 
@@ -239,8 +251,15 @@ func newContinueReaderWithFloor(ctx context.Context, up *upstream.Client, acct *
 	r := &continueReader{ctx: ctx, up: up, acct: acct, body: body, clientIP: clientIP, meta: meta, cur: rc,
 		lastClientAt: time.Now(), budgetFloor: budgetFloor}
 	if up != nil && up.IdentityRestore.Load() {
-		r.restoreText = upstream.NewIdentityRestorer(true)
-		r.restoreReason = upstream.NewIdentityRestorer(true)
+		// 注意：NewIdentityRestorer 在规则表为空时返回 nil 的 *IdentityRestorer，
+		// 直接赋给接口字段会得到「非 nil 接口包着 nil 指针」——方法本身对 nil 接收者
+		// 安全，但语义上要的是「关闭」，这里显式判空再赋值。
+		if rt := upstream.NewIdentityRestorer(true); rt != nil {
+			r.restoreText = rt
+		}
+		if rr := upstream.NewIdentityRestorer(true); rr != nil {
+			r.restoreReason = rr
+		}
 	}
 	r.br = bufio.NewReaderSize(rc, 64*1024)
 	r.limitSet, r.limit = bodyOutputLimit(body)
@@ -390,6 +409,9 @@ func (r *continueReader) frame(payload string) {
 	}
 	if _, hasErr := obj["error"]; hasErr {
 		r.errSeen = true
+		// 还原器尾部残留（最多 ~30 字节）在 error 帧之前下发：扣留的字节是上游已经
+		// 产出的正文，出错不该把已经写出来的回答吞掉半截（与 finish 路径同一理由）。
+		r.flushRestorers()
 		r.emit(payload)
 		return
 	}
@@ -401,6 +423,8 @@ func (r *continueReader) frame(payload string) {
 		log.Printf("WARN: [continue] acct=%s 流内失败帧 code=%d msg=%q → 按显式失败终止（不续写）",
 			logfmt.Label(r.acct.UID, r.acct.Nickname), code, msg)
 		r.errSeen = true
+		// 同上：流内失败帧之前先把还原器扣留的尾部吐出去，已产出的正文完整落地。
+		r.flushRestorers()
 		r.emit(payload)
 		return
 	}
@@ -419,10 +443,18 @@ func (r *continueReader) frame(payload string) {
 	deltaNonEmpty := false
 	hiddenContentOnly := false
 	rebuilt := false
+	// restoreDelta 本帧向还原器喂过正文/思考分片：扣留的尾部字节可能就是这一帧的
+	// 尾巴，所以这一帧的正文必须**先于** flush 下发，否则下游会看到「尾部 + 正文」倒序。
+	restoreDelta := false
+	// finishReason 本帧带来的终态取值：先记下来，等这一帧的正文处理完再决定 flush 时机。
+	finishReason := ""
+	var firstChoice map[string]any
 	if chs, ok := obj["choices"].([]any); ok && len(chs) > 0 {
 		if c, ok := chs[0].(map[string]any); ok {
+			firstChoice = c
 			if d, ok := c["delta"].(map[string]any); ok {
 				if s, ok := d["reasoning_content"].(string); ok && s != "" {
+					restoreDelta = true
 					r.reason.WriteString(s)
 					out := s
 					if r.restoreReason != nil {
@@ -448,6 +480,7 @@ func (r *continueReader) frame(payload string) {
 					deltaNonEmpty = true
 				}
 				if s, ok := d["content"].(string); ok && s != "" {
+					restoreDelta = true
 					visible, hidden := r.filterBrowserContent(s)
 					r.text.WriteString(s)
 					out := s
@@ -476,10 +509,9 @@ func (r *continueReader) frame(payload string) {
 				}
 			}
 			if fr, ok := c["finish_reason"].(string); ok && fr != "" {
-				// 还原器尾部残留（最多 30 字节）必须在 finish 之前发出：finish 之后
-				// 的帧会进 tail，续写成功时整段丢弃，尾巴就永久丢了。
-				r.flushRestorers()
-				r.finish = fr
+				// 只记值：flush 时机推迟到本帧正文处理完之后（见下方 finishReason 分支），
+				// 否则「同帧带正文 + finish」时扣留的尾部会先于正文下发（倒序）。
+				finishReason = fr
 			}
 		}
 	}
@@ -491,6 +523,29 @@ func (r *continueReader) frame(payload string) {
 		if raw, err := json.Marshal(obj); err == nil {
 			payload = string(raw)
 		}
+	}
+	if finishReason != "" {
+		if restoreDelta && deltaNonEmpty {
+			// 同帧带正文与终态：正文必须按原始顺序先下发（剥掉 finish_reason），再吐
+			// 还原器扣留的尾部，最后只带终态的帧入 tail —— 续写成功时 tail 整段丢弃，
+			// 正文不会被回放第二次；降级回放时也不重复正文。
+			delete(firstChoice, "finish_reason")
+			if raw, err := json.Marshal(obj); err == nil {
+				r.emit(string(raw))
+			}
+			r.flushRestorers()
+			firstChoice["delta"] = map[string]any{}
+			firstChoice["finish_reason"] = finishReason
+			r.finish = finishReason
+			if raw, err := json.Marshal(obj); err == nil {
+				r.tail = append(r.tail, string(raw))
+			}
+			return
+		}
+		// 还原器尾部残留（最多 30 字节）必须在 finish 之前发出：finish 之后的帧
+		// 会进 tail，续写成功时整段丢弃，尾巴就永久丢了。
+		r.flushRestorers()
+		r.finish = finishReason
 	}
 	// 空帧（各字段皆空的 no-op 帧、且非终态）→ 吞掉；这是残余的静默源，
 	// 按需补 keepalive（chat 路径注释帧直达；codex 路径的续写思考帧已改为
@@ -614,20 +669,30 @@ func sumUsage(acc, u map[string]any) map[string]any {
 //
 // 只在 finish 之前调用：那之后帧会进 tail（续写成功则丢弃），尾巴会跟着丢。
 // 尾帧自带 id/model，客户端按普通 chunk 消费；没有残留时什么都不发。
+//
+// **不**把 tail 再写进 r.text / r.reason：这两个 builder 累计的是「上游发来的全部
+// 字节」（见 frame() 里 `r.text.WriteString(s)` / `r.reason.WriteString(s)`，都在
+// 还原器之前、用原始分片写入），还原器扣留的 carry 只是同一批字节的暂存视图。
+// 再写一遍会让续写请求的 assistant 前缀重复、starvedByThinking 的长度判据失真。
 func (r *continueReader) flushRestorers() {
-	tail := r.restoreText.Flush()
-	tailReason := r.restoreReason.Flush()
+	// 字段是接口：nil 接口上调方法会 panic（关闭时两个字段都是 nil 接口），
+	// 必须先判空——具体类型的 nil 指针可以安全调用，nil 接口不行。
+	var tail, tailReason string
+	if r.restoreText != nil {
+		tail = r.restoreText.Flush()
+	}
+	if r.restoreReason != nil {
+		tailReason = r.restoreReason.Flush()
+	}
 	if tail == "" && tailReason == "" {
 		return
 	}
 	delta := map[string]any{}
 	if tail != "" {
 		delta["content"] = tail
-		r.text.WriteString(tail)
 	}
 	if tailReason != "" {
 		delta["reasoning_content"] = tailReason
-		r.reason.WriteString(tailReason)
 	}
 	frame := map[string]any{
 		"id":      r.id,
@@ -742,6 +807,10 @@ func (r *continueReader) endSegment(sawDone bool) {
 	// A candidate that was cut before its closing brace must be returned to the
 	// client verbatim; otherwise the filtering layer would swallow normal text.
 	r.flushBrowserHold()
+	// 还原器扣留的尾部（最多 ~30 字节）在段结束时必须落地：段以 EOF/读错误结束时
+	// 不会再有 finish 帧，不在这里吐就会一路带进下一段、在收尾时才发——那时它已经
+	// 排在续写段正文之后，顺序就错了。Flush 幂等（carry 清空后再调返回空）。
+	r.flushRestorers()
 	// 本段 usage 计入记账合计：必须在任何换段（救援、续写、盲重试）之前。
 	r.flushSegUsage()
 	// 安全续写段的裁决：拿到完整工具调用就采纳（继续正常收尾），否则回滚到首段终态。
@@ -837,6 +906,10 @@ func (r *continueReader) finishStream(sawDone bool) {
 	if r.done {
 		return
 	}
+	// 正常收尾也要把还原器扣留的尾部吐出去（endSegment 已 flush 过一次，这里是
+	// 幂等兜底：换段失败路径与任何漏网的终态都从这里过一遍），否则最多 ~30 字节的
+	// 已产出正文会永久丢失。
+	r.flushRestorers()
 	// 段在没有任何 finish 的情况下以 EOF/读错误结束：疑似上游断流（正常收尾都带
 	// finish_reason）。客户端此前会看到「被标 completed 的中途截断」——这里把
 	// 本层早就知道的事实落到客户端可见的协议字段里（本文件开头那条契约：上层看到
