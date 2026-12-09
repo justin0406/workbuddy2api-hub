@@ -1362,6 +1362,13 @@ func (c *Client) brandScopeGlobal() bool {
 // 返回改写后的请求体、客户端原始请求档位与本次实际生效档位
 // （requested 与 effective 的区别见 prepareBodyOpt 注释；issue #43）。
 func (c *Client) prepareBody(body []byte, realm, uid, conversationID, convReqID, traceID string) ([]byte, string, string) {
+	return c.prepareBodyConsole(body, realm, uid, conversationID, convReqID, traceID, false)
+}
+
+// prepareBodyConsole 同 prepareBody，末尾多一个 consoleSystem 开关（global 请求置 true，
+// 由调用方按 c.globalOn(a) 判定）。兜底 system 注入并入 prepareBodyOpt 已经持有的 map，
+// 不再在 prepared body 上二次 Unmarshal/Marshal（issue：整树往返两遍）。
+func (c *Client) prepareBodyConsole(body []byte, realm, uid, conversationID, convReqID, traceID string, consoleSystem bool) ([]byte, string, string) {
 	body = prepareKimiTools(body, realm)
 	efforts, defs := c.effortsSnapshot(realm), c.defaultEffortsSnapshot(realm)
 	maxOut := c.modelMaxOutSnapshot(realm)
@@ -1378,7 +1385,7 @@ func (c *Client) prepareBody(body []byte, realm, uid, conversationID, convReqID,
 	// prompt_cache_key 注入（P0 费用优化，费用降 ~17×）：按账号隔离的稳定缓存键，
 	// 让同一客户端对同一账号的连续请求命中上游前缀缓存。与 body 归一化共用
 	// prepareBodyOpt 的同一次 map 解析，不再二次 Unmarshal/Marshal。
-	return prepareBodyOpt(body, c.SanitizeFingerprints.Load(), c.brandScopeGlobal(), efforts, defs, maxOut, realm, c.EffortPolicy(), uid, conversationID, true, int(c.KeepRecentRounds.Load()), convReqID, traceID)
+	return prepareBodyOptConsole(body, c.SanitizeFingerprints.Load(), c.brandScopeGlobal(), efforts, defs, maxOut, realm, c.EffortPolicy(), uid, conversationID, true, int(c.KeepRecentRounds.Load()), convReqID, traceID, consoleSystem)
 }
 
 // effortsSnapshot 返回 effort 能力缓存副本；nil 表示未知（透传不降级）。
@@ -1874,15 +1881,14 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 		ctx = context.Background()
 	}
 	prepStart := time.Now()
-	prepared, requested, effort := c.prepareBody(body, a.Realm(), a.UID, cacheKeySource(meta), meta.ConversationRequestID, effectiveTraceID(a.UID, meta))
+	// 兜底 system 注入并入 prepareBody 的同一次 map 解析（consoleSystem=c.globalOn(a)），
+	// 与旧实现在 prepared body 上再跑一遍 ensureConsoleSystem 逐字节等价。
+	prepared, requested, effort := c.prepareBodyConsole(body, a.Realm(), a.UID, cacheKeySource(meta), meta.ConversationRequestID, effectiveTraceID(a.UID, meta), c.globalOn(a))
 	if timing != nil {
 		// Zero means unmeasured; coarse clocks can report zero for completed work.
 		timing.Prep += max(time.Since(prepStart), time.Nanosecond)
 		timing.RequestedEffort = requested // 客户端原始档位（未携带 → 空）
 		timing.Effort = effort             // 生效档位（可能被降级；空 = 未参与降级）
-	}
-	if c.globalOn(a) {
-		prepared = ensureConsoleSystem(prepared)
 	}
 	// reqCtx 的 cancel 在每个出口显式调用（Do 失败 / ≥400 / 成功分支移交 monitorBody），
 	// 循环本身各分支必 return——无循环尾兜底代码（此前外层 var cancel 从未赋值 +

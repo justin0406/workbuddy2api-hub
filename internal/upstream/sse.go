@@ -980,14 +980,22 @@ readLoop:
 	for {
 		line, err := readLine()
 		trimmed := strings.TrimRight(line, "\r\n")
-		switch {
-		case strings.HasPrefix(trimmed, "data: [DONE]"):
-			// 上游显式结束：停止读取，DONE 之后的任何数据（含垃圾帧）一律不再透传。
-			// [DONE] 统一在循环结束后写出，保证恰好一个。
-			upstreamDone = true
-			break readLoop
-		case strings.HasPrefix(trimmed, "data: "):
-			payload := strings.TrimPrefix(trimmed, "data: ")
+		// SSE 规范允许字段名后的冒号省略空格（`data:{...}` / `data:[DONE]`）。旧实现
+		// 只认 "data: "（带空格），这两种合法帧被当普通行原样写出、**不计 validFrames**，
+		// 流尾因「零有效帧」补一个 empty upstream stream 错误——上游明明正常发了正文。
+		// 统一识别 "data:" 前缀，剥掉后**只去掉一个**可选前导空格（不得 TrimSpace：
+		// `data:  x` 的 payload 语义是 " x"，多吃掉空格就改了正文）。
+		if strings.HasPrefix(trimmed, "data:") {
+			payload := trimmed[len("data:"):]
+			if strings.HasPrefix(payload, " ") {
+				payload = payload[1:]
+			}
+			if strings.HasPrefix(payload, "[DONE]") {
+				// 上游显式结束：停止读取，DONE 之后的任何数据（含垃圾帧）一律不再透传。
+				// [DONE] 统一在循环结束后写出，保证恰好一个。
+				upstreamDone = true
+				break readLoop
+			}
 			if headOpen {
 				headOpen = false
 				// 带 error 键的帧即上游 error-passthrough 形态（判据同 writeFrame）：
@@ -1027,7 +1035,7 @@ readLoop:
 			if werr != nil {
 				return werr
 			}
-		case trimmed != "":
+		} else if trimmed != "" {
 			// 注释/其他行：原样透传，并**补回帧分隔空行**。
 			// shortcut: 这一行就提交了响应头，首帧否决窗口随之关闭（首帧即注释的
 			// 形态罕见，不为此缓冲整段头部）。

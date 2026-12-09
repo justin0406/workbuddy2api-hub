@@ -25,6 +25,17 @@ import (
 const (
 	imageConvMaxBytes  = 32 << 20
 	imageConvMaxPixels = 40_000_000
+	// imageConvMaxEncoded 能解出 ≤ imageConvMaxBytes 字节的 base64 文本长度上界
+	// （4 个字符 → 3 字节，padding 只会让实际更短）：E > 4*(M/3+1) ⇒ E/4*3 > M。
+	// 超出即**必然**超限，因此在 base64 解码（= 分配 raw）之前就能拦下。
+	imageConvMaxEncoded = (imageConvMaxBytes/3 + 1) * 4
+)
+
+// 测试注入点（生产恒为 nil，零开销）：用来证明「预检/头部检查拦下 ⇒ 解码从未发生」。
+// 不靠耗时或分配量猜——计数器是唯一自证的凭据。
+var (
+	imageConvOnBase64Decode func()
+	imageConvOnPNGDecode    func()
 )
 
 // ConvertImageDataURL 把一个 data URL 里的 BMP/ICO 转成 PNG，返回新 URL 与是否转换。
@@ -45,7 +56,23 @@ func ConvertImageDataURL(url string) (string, bool) {
 	if idx := strings.IndexByte(header, ';'); idx > 0 {
 		header = header[:idx]
 	}
-	raw, err := base64.StdEncoding.DecodeString(url[comma+1:])
+	// 已知原样透传的格式：零解码直接返回。
+	//
+	// 旧实现对**所有** data URL 都先整段 base64 解码，再查 32MiB 上限——开关打开后
+	// 每一张普通 png/jpeg（客户端截图的绝对多数）都要白白分配一份 raw 副本，而上限是
+	// 在分配**之后**才查的，超限图等于先把内存吃满再拒绝。
+	if mime := strings.ToLower(strings.TrimSpace(header)); mime == "image/png" || mime == "image/jpeg" {
+		return url, false
+	}
+	// 需要转换的格式（bmp/ico/webp/…）：按**编码后的长度**预检上限，同样不分配。
+	payload := url[comma+1:]
+	if len(payload) > imageConvMaxEncoded {
+		return url, false
+	}
+	if imageConvOnBase64Decode != nil {
+		imageConvOnBase64Decode()
+	}
+	raw, err := base64.StdEncoding.DecodeString(payload)
 	if err != nil || len(raw) == 0 || len(raw) > imageConvMaxBytes {
 		return url, false
 	}
@@ -158,6 +185,24 @@ func decodeICO(raw []byte) (image.Image, bool) {
 	body := raw[bestOff : bestOff+bestLen]
 	if len(body) < 8 || !bytes.Equal(body[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}) {
 		return nil, false
+	}
+	// 像素上限必须落在 png.Decode **之前**：Decode 会按 IHDR 声明的尺寸先分配整张
+	// 像素缓冲，一张 <32MiB 的高压缩巨图足以在网关里先吃掉几个 GB 内存——外层
+	// ConvertImageDataURL 的 4000 万像素检查是在拿到 image.Image 之后才做的，形同虚设。
+	// DecodeConfig 只读 header，不分配像素。
+	cfg, err := png.DecodeConfig(bytes.NewReader(body))
+	if err != nil {
+		return nil, false
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 {
+		return nil, false
+	}
+	// 用除法而不是 w*h：两者都是 int，相乘在 32 位平台上会溢出成负数直接绕过检查。
+	if cfg.Width > imageConvMaxPixels/cfg.Height {
+		return nil, false
+	}
+	if imageConvOnPNGDecode != nil {
+		imageConvOnPNGDecode()
 	}
 	img, err := png.Decode(bytes.NewReader(body))
 	if err != nil {

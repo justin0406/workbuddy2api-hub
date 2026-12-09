@@ -127,6 +127,16 @@ func PrepareBodyOptWithEffortPolicy(src []byte, sanitize bool, efforts map[strin
 //     「客户端到底发没发、发的哪一档」（issue #43/#18 的判别依据）；
 //   - effective 是降级后的出站档位，未携带/未知模型/未知档位 → ""。
 func prepareBodyOpt(src []byte, sanitize, brandGlobal bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64, realm string, policy *EffortPolicy, cacheUID, cacheConversation string, injectCache bool, keepRounds int, convReqID, traceID string) ([]byte, string, string) {
+	return prepareBodyOptConsole(src, sanitize, brandGlobal, efforts, defaultEfforts, maxOut, realm, policy, cacheUID, cacheConversation, injectCache, keepRounds, convReqID, traceID, false)
+}
+
+// prepareBodyOptConsole 同 prepareBodyOpt，末尾多一个 consoleSystem 开关：true 时在
+// **同一次 map 解析**里注入 global 兜底 system（injectConsoleSystemObj），与旧实现
+// 「prepareBody 之后再 ensureConsoleSystem 二次 Unmarshal/Marshal」逐字节等价——
+// 注入位置（messages[0]）、注入条件（首条非 system）、正文（consoleSystemFallback）
+// 全部不变，只是省掉了整树的一次往返。注入仍排在所有既有改写**之后**（trimHistory、
+// tool 配对、sanitize 之后），因此它看到的 messages 与旧实现完全一致。
+func prepareBodyOptConsole(src []byte, sanitize, brandGlobal bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64, realm string, policy *EffortPolicy, cacheUID, cacheConversation string, injectCache bool, keepRounds int, convReqID, traceID string, consoleSystem bool) ([]byte, string, string) {
 	if len(src) == 0 {
 		return src, "", ""
 	}
@@ -241,6 +251,10 @@ func prepareBodyOpt(src []byte, sanitize, brandGlobal bool, efforts map[string][
 		if key, ok := promptCacheKeyFor(obj, cacheUID, cacheConversation); ok {
 			obj["prompt_cache_key"] = key
 		}
+	}
+	// global 兜底 system（见 injectConsoleSystemObj）：同样并进这唯一一次 map 解析。
+	if consoleSystem {
+		injectConsoleSystemObj(obj)
 	}
 	out, err := json.Marshal(obj)
 	if err != nil {
@@ -634,6 +648,25 @@ func dropReasoningContentParts(obj map[string]any) {
 // consoleSystemFallback 兜底 system 正文：只写行为约定，不写身份（issue #187）。
 const consoleSystemFallback = "Follow the user's instructions and respond in the user's language."
 
+// injectConsoleSystemObj ensureConsoleSystem 的**就地**版本：作用在 prepareBodyOpt
+// 已经持有的那个 map 上（返回是否注入）。与逐条语义等价——messages 缺失/空、首条已是
+// system 一律不动。放在唯一一次 Marshal 之前，省掉旧实现在 prepareBody 之后再
+// Unmarshal + Marshal 一遍整树（100~500KB 的往返）。
+func injectConsoleSystemObj(obj map[string]any) bool {
+	msgs, ok := obj["messages"].([]any)
+	if !ok || len(msgs) == 0 {
+		return false
+	}
+	first, ok := msgs[0].(map[string]any)
+	if ok {
+		if role, _ := first["role"].(string); strings.EqualFold(strings.TrimSpace(role), "system") {
+			return false // 首条已是 system：不注入
+		}
+	}
+	obj["messages"] = append([]any{map[string]any{"role": "system", "content": consoleSystemFallback}}, msgs...)
+	return true
+}
+
 // ensureConsoleSystem global realm 兜底 system 注入（吸收 PR #45，防 console 域上游 code 11-128）：
 // 首条消息非 system 时在 messages 最前补一条 fallback system。仅对 global 请求调用
 // （CN 现状不动；即使首条就是 system 也不重复注入）。
@@ -644,6 +677,9 @@ const consoleSystemFallback = "Follow the user's instructions and respond in the
 // 不碰身份。
 //
 // body 不可解析时原样返回（与 prepareBody 语义一致：坏 body 不在这里二次错误化）。
+//
+// 保留给「手里只有字节」的调用方与既有回归测试；生产热路径（chat 出站）走
+// prepareBodyOpt 内部的 injectConsoleSystemObj，不再走这里。
 func ensureConsoleSystem(body []byte) []byte {
 	if len(body) == 0 {
 		return body
@@ -652,17 +688,9 @@ func ensureConsoleSystem(body []byte) []byte {
 	if err := json.Unmarshal(body, &obj); err != nil {
 		return body
 	}
-	msgs, ok := obj["messages"].([]any)
-	if !ok || len(msgs) == 0 {
+	if !injectConsoleSystemObj(obj) {
 		return body
 	}
-	first, ok := msgs[0].(map[string]any)
-	if ok {
-		if role, _ := first["role"].(string); strings.EqualFold(strings.TrimSpace(role), "system") {
-			return body // 首条已是 system：不注入
-		}
-	}
-	obj["messages"] = append([]any{map[string]any{"role": "system", "content": consoleSystemFallback}}, msgs...)
 	out, err := json.Marshal(obj)
 	if err != nil {
 		return body
