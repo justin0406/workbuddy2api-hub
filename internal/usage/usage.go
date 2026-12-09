@@ -8,10 +8,12 @@
 //
 // 保留策略（分片粒度自动降级，总量因此有界）：
 //   - 近 hourlyKeep 小时内：小时桶（细粒度，看尖峰）
-//   - 更早：折叠为日桶，**永久保留**（看长期趋势）
+//   - 更早：折叠为日桶
+//   - 日桶保留 dayKeep（默认 400 天）：超出即淘汰，内存与落盘体积因此有上界。
+//     取舍见 dayKeep 的注释——预测与统计回看多远的数据。
 //
 // 落盘：data/usage.json，原子替换 + 防抖刷新（默认 30s），重启不丢。
-// 桶数上界 ≈ 账号数 × 模型数 × (hourlyKeep + 已过天数)，实测单桶约 90 字节。
+// 桶数上界 ≈ 账号数 × 模型数 × (hourlyKeep + dayKeep 天数)，实测单桶约 90 字节。
 package usage
 
 import (
@@ -32,6 +34,24 @@ import (
 
 // hourlyKeep 小时桶的保留时长；超出后折叠为日桶。
 const hourlyKeep = 90 * 24 * time.Hour
+
+// dayKeep 日桶的保留时长；超出即淘汰（内存与落盘同时收缩）。
+//
+// 取舍：日桶此前**永不淘汰**，桶数 = 账号数 × 模型数 × 已过天数，内存与
+// data/usage.json 体积随运行时间单调增长，没有上界。
+//   - 预测层（internal/predict）只看撞线事件往前 72h + 24h 窗口样本；
+//   - 面板统计的「全部历史」口径看长期趋势，一年多的日粒度足够回答
+//     「去年同月用了多少」，再早的日粒度基本没人查；
+//   - 需要永久留存的口径走请求归档（reqlog），不靠用量桶。
+//
+// 所以取 400 天：覆盖「去年同月 / 同比」这类最远的回看，又给总量一个硬上界。
+// var 而非 const：测试要把它调小才能覆盖淘汰路径。
+var dayKeep = 400 * 24 * time.Hour
+
+// rollupEvery 后台折叠/淘汰的最小间隔。Rollup 是 O(桶数) 的全量扫描，不能每 30s
+// 跟着落盘 tick 跑；小时桶按 90 天保留、精确到小时，小时级触发绰绰有余。
+// 桶数超 maxBuckets 时不看这个间隔，立即折（硬上限优先）。
+const rollupEvery = time.Hour
 
 // flushInterval 防抖落盘间隔。
 const flushInterval = 30 * time.Second
@@ -89,11 +109,30 @@ type file struct {
 
 // Recorder 并发安全的用量记录器。
 type Recorder struct {
-	mu      sync.Mutex
+	mu sync.Mutex
+	// flushMu 把「快照 → 清 dirty → 写盘」串成一段临界区。
+	//
+	// 只有 mu 是不够的：快照与清 dirty 虽然原子，但写盘在锁外——后台 30s flush
+	// 与面板 Save 并发时，先快照的那次可能**后**落盘，把更新的数据覆盖掉
+	//（磁盘停在旧快照、内存已前进）。flushMu 保证落盘顺序与快照顺序一致。
+	// 锁序：flushMu → mu（Add/Rollup/Snapshot 只拿 mu，不会与本锁成环）。
+	flushMu sync.Mutex
 	path    string
 	buckets map[string]*bucket // key: scope|realm|uid|model|rate
 	dirty   bool
 	started time.Time
+	// lastRollup 上次 Rollup 的时刻（仅用于后台节流）。
+	lastRollup time.Time
+
+	// version 每次桶集合变化（Add 新建桶 / Rollup 折叠或淘汰 / load）自增。
+	// ModelIndex 的缓存据此判断「桶没变就不必重建」。
+	version int64
+
+	// idxMu 保护 ModelIndex 缓存。锁序：idxMu → mu（与 flushMu → mu 同向，不成环）。
+	idxMu  sync.Mutex
+	idx    *ModelIndex
+	idxAt  time.Time
+	idxVer int64
 
 	// 落盘失败观测（进 Snapshot，面板可见「用量文件已 N 轮没写成功」）：
 	// 失败计数 + 最近一次错误。dirty 在失败后立即置回 true，等下个 tick 重试。
@@ -141,8 +180,12 @@ func (r *Recorder) Start() {
 			case <-t.C:
 				r.mu.Lock()
 				n := len(r.buckets)
+				last := r.lastRollup
 				r.mu.Unlock()
-				if n > maxBuckets {
+				// 桶数超硬上限立即折；否则按 rollupEvery 节流。
+				// 此前只在超限时折，等于小时桶永远不折叠、日桶永不淘汰——
+				// 保留策略整条是空转的。
+				if n > maxBuckets || last.IsZero() || time.Since(last) >= rollupEvery {
 					r.Rollup(time.Now())
 				}
 				r.flush(false)
@@ -246,19 +289,24 @@ func (r *Recorder) Add(now time.Time, realm, uid, model string, d Delta, ok bool
 		b.CM += d.CacheMissTokens
 	}
 	r.dirty = true
+	r.version++ // 桶内容变了：ModelIndex 缓存据此失效
 }
 
 // Rollup 把超出 hourlyKeep 的小时桶折叠为日桶（按本地日历日）；桶数超 maxBuckets
-// 时额外从最旧的小时桶开始折（否则那个硬上限是空转，见下）。
-// 幂等：同一小时反复折叠不会重复计数（先累加再删源桶）。
+// 时额外从最旧的小时桶开始折（否则那个硬上限是空转，见下）；再把超出 dayKeep 的
+// 日桶淘汰掉（内存与落盘体积因此有上界）。
+// 幂等：同一小时反复折叠不会重复计数（先累加再删源桶）；淘汰只删不改，重复调用
+// 不会动还在保留期内的桶。
 func (r *Recorder) Rollup(now time.Time) {
 	if r == nil {
 		return
 	}
 	cutoff := now.Add(-hourlyKeep)
+	dayCutoff := now.Add(-dayKeep)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.lastRollup = now
 
 	type move struct {
 		from, to string
@@ -320,7 +368,33 @@ func (r *Recorder) Rollup(now time.Time) {
 	}
 	if folded > 0 {
 		r.dirty = true
+		r.version++
 		log.Printf("[usage] 折叠 %d 个小时桶为日桶（保留 %v 细粒度，现 %d 桶）", folded, hourlyKeep, len(r.buckets))
+	}
+
+	// 日桶淘汰：超出 dayKeep 的整日桶直接删。删掉即从下一次落盘里消失，磁盘同步收缩。
+	// 只淘汰「解析得出时间且确实超期」的桶——脏 scope（解析失败）一律留着，
+	// 免得把无法判断年龄的数据当垃圾清掉。
+	// 淘汰不改变统计语义：超出保留期的查询本来就查不到桶，返回空/零即可，
+	// 不报错也不 panic（SnapshotWindow / ModelWindow 都是「桶不在就不计入」）。
+	evicted := 0
+	for k, b := range r.buckets {
+		if !strings.HasPrefix(b.Scope, "d:") {
+			continue
+		}
+		ts, err := time.ParseInLocation(dayLayout, strings.TrimPrefix(b.Scope, "d:"), time.Local)
+		if err != nil {
+			continue
+		}
+		if ts.Before(dayCutoff) {
+			delete(r.buckets, k)
+			evicted++
+		}
+	}
+	if evicted > 0 {
+		r.dirty = true
+		r.version++
+		log.Printf("[usage] 淘汰 %d 个超期日桶（保留最近 %v，现 %d 桶）", evicted, dayKeep, len(r.buckets))
 	}
 }
 
@@ -343,6 +417,7 @@ func (r *Recorder) load() error {
 		b := f.Buckets[i]
 		r.buckets[b.Scope+"|"+b.Realm+"|"+b.UID+"|"+b.Model+"|"+b.Rate] = &b
 	}
+	r.version++
 	log.Printf("[usage] 已恢复 %d 个用量桶（%s）", len(r.buckets), r.path)
 	return nil
 }
@@ -351,6 +426,12 @@ func (r *Recorder) flush(force bool) {
 	if r == nil || r.path == "" {
 		return
 	}
+	// flushMu 覆盖「快照 + 清 dirty + 写盘」整段：快照顺序必须等于落盘顺序。
+	// 没有它时，后台 30s flush 先快照、面板 Save 后快照但先写完，慢的那次把
+	// 更新的数据从磁盘上覆盖掉（内存是对的、磁盘停在旧快照，崩溃即丢数据）。
+	r.flushMu.Lock()
+	defer r.flushMu.Unlock()
+
 	r.mu.Lock()
 	if !r.dirty && !force {
 		r.mu.Unlock()

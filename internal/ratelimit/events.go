@@ -273,39 +273,44 @@ func (t *Tracker) SetAccountQuota(realm, model, uid string, quota int64) (Policy
 		return t.Policy(), fmt.Errorf("账号配额不能为负")
 	}
 
-	p := t.Policy()
-	want := NormalizeOverride(ModelLimit{Realm: realm, Model: model})
-	for i := range p.Overrides {
-		if !sameScope(p.Overrides[i], want) {
-			continue
-		}
-		cur := p.Overrides[i]
-		out := make([]AccountOverride, 0, len(cur.AccountOverrides)+1)
-		replaced := false
-		for _, ov := range cur.AccountOverrides {
-			if strings.EqualFold(strings.TrimSpace(ov.UID), uid) {
-				if quota > 0 {
-					ov.Token = quota
-					out = append(out, ov)
-				}
-				replaced = true
+	// 必须走 mutate（持 writeMu 的读-改-写）：此前这里是「Policy() 读一份 → 改 →
+	// Save 落盘」，与并发的 Upsert / 面板整份 Save 交错时会丢更新——后写者带着旧
+	// 快照把前者的账号例外抹掉；更糟的是落盘顺序可能与内存发布顺序相反（磁盘停在
+	// 旧值、内存停在新值），重启后配置回退。
+	return t.mutate(func(p *Policy) (bool, error) {
+		want := NormalizeOverride(ModelLimit{Realm: realm, Model: model})
+		for i := range p.Overrides {
+			if !sameScope(p.Overrides[i], want) {
 				continue
 			}
-			out = append(out, ov)
+			cur := p.Overrides[i]
+			out := make([]AccountOverride, 0, len(cur.AccountOverrides)+1)
+			replaced := false
+			for _, ov := range cur.AccountOverrides {
+				if strings.EqualFold(strings.TrimSpace(ov.UID), uid) {
+					if quota > 0 {
+						ov.Token = quota
+						out = append(out, ov)
+					}
+					replaced = true
+					continue
+				}
+				out = append(out, ov)
+			}
+			if quota > 0 && !replaced {
+				out = append(out, AccountOverride{UID: uid, Token: quota})
+			}
+			p.Overrides[i].AccountOverrides = out
+			return true, nil
 		}
-		if quota > 0 && !replaced {
-			out = append(out, AccountOverride{UID: uid, Token: quota})
+		if quota <= 0 {
+			return false, nil
 		}
-		p.Overrides[i].AccountOverrides = out
-		return t.Save(p)
-	}
-	if quota <= 0 {
-		return p, nil
-	}
-	p.Overrides = append(p.Overrides, NormalizeOverride(ModelLimit{
-		Realm:            realm,
-		Model:            model,
-		AccountOverrides: []AccountOverride{{UID: uid, Token: quota}},
-	}))
-	return t.Save(p)
+		p.Overrides = append(p.Overrides, NormalizeOverride(ModelLimit{
+			Realm:            realm,
+			Model:            model,
+			AccountOverrides: []AccountOverride{{UID: uid, Token: quota}},
+		}))
+		return true, nil
+	})
 }

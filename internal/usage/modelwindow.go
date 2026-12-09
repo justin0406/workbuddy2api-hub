@@ -110,3 +110,197 @@ func (r *Recorder) ModelWindow(w Window) []ModelUsage {
 	})
 	return out
 }
+
+// ---------------------------------------------------------------- 批量索引 ----
+//
+// 为什么需要它：预测层（internal/predict）每 15 秒重建一次除数快照，对**每个**
+// (账号, 模型) 事件组合各调一次 UsedFn，而 main.go 里注入的 UsedFn 是
+// 「ModelWindow(Window{From,To}) + 按 (uid, model) 过滤求和」——每次都全量扫一遍桶。
+// 复杂度 O(组合数 × 桶数)，且每次扫描都长时间持 r.mu。
+//
+// ModelIndex 把这件事拆成两段：一次扫全部桶建索引（O(桶数)），之后每个组合只做
+// 二分 + 前缀和查表（O(log 桶数)）。总复杂度 O(桶数 + 组合数 × log 桶数)。
+// 口径与 ModelWindow **逐位一致**（同一套 key 归一化、同一个「桶起点落在
+// [from,to] 内」判定、同一个脏 scope 规则），因为预测输入错一点就会改变用户
+// 看到的预测。
+
+// modelIndexTTL 索引缓存时长。桶在 Add 里随时增长，但预测快照本身 15s 才重建一次
+// （predict.divSnapshotTTL），5s 的索引新鲜度足够；且**桶没变就不重建**（见
+// ModelIndex 的 version 判定），空闲时零开销。
+const modelIndexTTL = 5 * time.Second
+
+type indexPair struct{ uid, model string }
+
+// indexSeries 是单个 (realm, uid, model) 的时间序列：ts 升序，prefix 为前缀和。
+type indexSeries struct {
+	realm string
+	// ts[i] / tokens[i]：能解析出时间的桶（脏 scope 不进这里，窗口口径下本就不计）。
+	ts     []time.Time
+	tokens []int64
+	// prefix[i] = sum(tokens[:i])，长度 len(tokens)+1。区间和 = prefix[hi]-prefix[lo]。
+	prefix []int64
+	// dirtyTokens 解析不出时间的桶的 token 合计：无窗口口径（from/to 皆零）下
+	// ModelWindow 仍会把它们计入，窗口口径下不计。
+	dirtyTokens int64
+}
+
+// sum 口径与 ModelWindow + 「按 (uid, model[, realm]) 过滤求和」逐位一致：
+// 桶起点 ts 满足 from <= ts <= to 才计入（from/to 零值 = 该侧不设界）。
+func (s *indexSeries) sum(from, to time.Time) int64 {
+	if from.IsZero() && to.IsZero() {
+		total := s.dirtyTokens
+		for _, t := range s.tokens {
+			total += t
+		}
+		return total
+	}
+	lo := 0
+	if !from.IsZero() {
+		lo = sort.Search(len(s.ts), func(i int) bool { return !s.ts[i].Before(from) })
+	}
+	hi := len(s.ts)
+	if !to.IsZero() {
+		hi = sort.Search(len(s.ts), func(i int) bool { return s.ts[i].After(to) })
+	}
+	if hi < lo {
+		return 0
+	}
+	return s.prefix[hi] - s.prefix[lo]
+}
+
+// ModelIndex 是一次扫全部桶产出的可批量查询索引（见本节开头）。
+// 零值不可用；请通过 Recorder.BuildModelIndex / Recorder.ModelIndex 获取。
+type ModelIndex struct {
+	byPair map[indexPair][]*indexSeries
+}
+
+// Sum 返回 (uid, model) 在 [from, to] 内的 token 消耗合计，realm 的过滤口径与
+// main.go 里原 UsedFn 闭包完全一致：realm 为空不过滤；行的 realm 为空（未知域）
+// 时也不过滤。
+func (ix *ModelIndex) Sum(uid, model, realm string, from, to time.Time) int64 {
+	if ix == nil {
+		return 0
+	}
+	var total int64
+	for _, s := range ix.byPair[indexPair{uid: uid, model: model}] {
+		if realm != "" && s.realm != "" && s.realm != realm {
+			continue
+		}
+		total += s.sum(from, to)
+	}
+	return total
+}
+
+// Series 返回索引里的 (uid, model, realm) 序列条数（测试/诊断用）。
+func (ix *ModelIndex) Series() int {
+	if ix == nil {
+		return 0
+	}
+	n := 0
+	for _, list := range ix.byPair {
+		n += len(list)
+	}
+	return n
+}
+
+// BuildModelIndex 立即扫一遍全部桶建索引（不读缓存）。
+//
+// 持锁只做必要的拷贝（把桶值拷进切片），排序与前缀和都在锁外完成——
+// ModelWindow 是在锁内完成整段聚合的，这里刻意反过来把持锁时间压到最短。
+func (r *Recorder) BuildModelIndex() *ModelIndex {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	bs := make([]bucket, 0, len(r.buckets))
+	for _, b := range r.buckets {
+		bs = append(bs, *b)
+	}
+	merge := r.aliasMerge
+	r.mu.Unlock()
+
+	// statsModel 的锁外等价物：aliasMerge 在锁内取一份快照，避免与 SetAliasMerge 竞争。
+	statsModel := func(realm, model string) string {
+		if merge != nil {
+			if dst := merge(realm, model); dst != "" {
+				model = dst
+			}
+		}
+		return canonicalUsageModel(model)
+	}
+
+	type acc struct {
+		series *indexSeries
+		points []indexPoint
+	}
+	groups := map[indexPair]map[string]*acc{}
+	for i := range bs {
+		b := &bs[i]
+		pair := indexPair{uid: b.UID, model: statsModel(b.Realm, b.Model)}
+		realm := strings.ToLower(strings.TrimSpace(b.Realm))
+		byRealm := groups[pair]
+		if byRealm == nil {
+			byRealm = map[string]*acc{}
+			groups[pair] = byRealm
+		}
+		a := byRealm[realm]
+		if a == nil {
+			a = &acc{series: &indexSeries{realm: realm}}
+			byRealm[realm] = a
+		}
+		if ts, ok := bucketTime(b.Scope); ok {
+			a.points = append(a.points, indexPoint{ts: ts, tokens: b.TT})
+		} else {
+			a.series.dirtyTokens += b.TT
+		}
+	}
+
+	ix := &ModelIndex{byPair: make(map[indexPair][]*indexSeries, len(groups))}
+	for pair, byRealm := range groups {
+		list := make([]*indexSeries, 0, len(byRealm))
+		for _, a := range byRealm {
+			sort.SliceStable(a.points, func(i, j int) bool { return a.points[i].ts.Before(a.points[j].ts) })
+			s := a.series
+			s.ts = make([]time.Time, len(a.points))
+			s.tokens = make([]int64, len(a.points))
+			s.prefix = make([]int64, len(a.points)+1)
+			for i, p := range a.points {
+				s.ts[i] = p.ts
+				s.tokens[i] = p.tokens
+				s.prefix[i+1] = s.prefix[i] + p.tokens
+			}
+			list = append(list, s)
+		}
+		ix.byPair[pair] = list
+	}
+	return ix
+}
+
+type indexPoint struct {
+	ts     time.Time
+	tokens int64
+}
+
+// ModelIndex 返回带缓存的索引：桶没变（version 未动）就复用，变了则在
+// modelIndexTTL 之后才重建——既不重复全量扫描，也不会让索引长期滞后于真实数据。
+//
+// 预测层在一个重建周期里会连着调几十次 UsedFn，全部命中同一份索引。
+func (r *Recorder) ModelIndex() *ModelIndex {
+	if r == nil {
+		return nil
+	}
+	r.idxMu.Lock()
+	defer r.idxMu.Unlock()
+	now := time.Now()
+	r.mu.Lock()
+	ver := r.version
+	r.mu.Unlock()
+	if r.idx != nil && (ver == r.idxVer || now.Sub(r.idxAt) < modelIndexTTL) {
+		return r.idx
+	}
+	ix := r.BuildModelIndex()
+	r.idx = ix
+	r.idxAt = now
+	r.idxVer = ver
+	return ix
+}

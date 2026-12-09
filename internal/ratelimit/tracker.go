@@ -270,10 +270,23 @@ func (t *Tracker) Err() error {
 }
 
 // Save 校验并落盘策略，成功后立即重算快照。
+//
+// 与 mutate 共用 writeMu：面板「整份策略覆盖保存」与单条 RMW（Upsert/SetAccountQuota…）
+// 必须排成一列。否则「读策略 → 改一条 → 落盘」的后写者会带着旧快照把先写者的改动
+// 抹掉，或者两者交叉落盘让磁盘停在旧值、内存停在新值。
 func (t *Tracker) Save(p Policy) (Policy, error) {
 	if t == nil {
 		return p, fmt.Errorf("模型限流映射未启用")
 	}
+	t.writeMu.Lock()
+	defer t.writeMu.Unlock()
+	return t.saveLocked(p)
+}
+
+// saveLocked 是 Save 的无锁内层：调用方**必须已持 writeMu**。
+// 持锁路径（mutate）必须调它而不是 Save——sync.Mutex 不可重入，Save 里再拿一次
+// writeMu 会自死锁。
+func (t *Tracker) saveLocked(p Policy) (Policy, error) {
 	p = NormalizePolicy(p)
 	p.UpdatedAt = time.Now().UTC()
 	if err := Validate(p); err != nil {
@@ -294,7 +307,8 @@ func (t *Tracker) Save(p Policy) (Policy, error) {
 }
 
 // mutate 串行执行一次策略改写：持 writeMu 取一份可变副本，fn 返回 false 表示
-// 无改动（不必落盘），返回错误则不落盘。落盘与发布仍交给 Save。
+// 无改动（不必落盘），返回错误则不落盘。落盘与发布走 saveLocked（调用方已持
+// writeMu，不能再进 Save）。
 func (t *Tracker) mutate(fn func(p *Policy) (bool, error)) (Policy, error) {
 	t.writeMu.Lock()
 	defer t.writeMu.Unlock()
@@ -308,7 +322,7 @@ func (t *Tracker) mutate(fn func(p *Policy) (bool, error)) (Policy, error) {
 	if !changed {
 		return clonePolicy(p), nil
 	}
-	return t.Save(p)
+	return t.saveLocked(p)
 }
 
 // Upsert 新增/替换一条覆盖项（作用域为域+模型时；全空的域与模型表示改默认项）。

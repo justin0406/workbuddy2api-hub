@@ -86,6 +86,14 @@ type Tracker struct {
 	used    UsedFn
 	enabled EnabledFn
 
+	// saveMu 串行化落盘，并把「取事件快照」也放进临界区。
+	//
+	// 此前并发 NoteCap 都往**同一个**固定 t.path+".tmp" 写：交错写入会产出
+	// 半截 JSON（rename 出去后 LoadEvents 直接解析失败，事件簿整份丢失），
+	// 而且两次 save 的快照顺序与落盘顺序可以相反——旧事件簿覆盖新事件。
+	// 锁序：saveMu → mu（NoteCap 只拿 mu，不会与本锁成环）。
+	saveMu sync.Mutex
+
 	path string // 持久化文件（空 = 仅内存，测试用）
 
 	// div 除数快照：uid\x00model → 1..4。divAt 是快照构建时刻；
@@ -414,30 +422,67 @@ type stateFile struct {
 
 const stateSchema = 1
 
-// save 原子落盘（tmp + rename）。
+// save 原子落盘（唯一临时文件 + rename）。
+//
+// 两个并发缺陷都在这里修掉：
+//   - 固定 t.path+".tmp" → 两个并发写往同一个文件里交错写，rename 出去的是半截
+//     JSON，下次 LoadEvents 解析失败 = 事件簿整份丢失（预算历史清零）。改成
+//     os.CreateTemp 同目录唯一名。
+//   - 快照在锁外取 → 后落盘的那次可能带着更旧的事件簿覆盖新的。改成在 saveMu
+//     内取快照，落盘顺序与快照顺序一致。
 func (t *Tracker) save() error {
 	if t.path == "" {
 		return nil
 	}
+	t.saveMu.Lock()
+	defer t.saveMu.Unlock()
+
 	t.mu.Lock()
 	events := make([]Event, len(t.events))
 	copy(events, t.events)
 	t.mu.Unlock()
+
 	doc := stateFile{Schema: stateSchema, Events: events}
 	raw, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		return err
 	}
-	if dir := filepath.Dir(t.path); dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return err
-		}
-	}
-	tmp := t.path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	dir := filepath.Dir(t.path)
+	if dir == "" || dir == "." {
+		dir = "."
+	} else if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	return os.Rename(tmp, t.path)
+	f, err := os.CreateTemp(dir, "."+filepath.Base(t.path)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	cleanup := func() { _ = os.Remove(tmp) }
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		cleanup()
+		return err
+	}
+	if _, err := f.Write(raw); err != nil {
+		f.Close()
+		cleanup()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		cleanup()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Rename(tmp, t.path); err != nil {
+		cleanup()
+		return err
+	}
+	return nil
 }
 
 // LoadEvents 从盘恢复事件簿（main 启动时调用）。损坏/未知 schema/超龄事件
