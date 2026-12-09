@@ -147,6 +147,33 @@ func (g *restrictionGate) remaining(realm string) time.Duration {
 	return 0
 }
 
+// release 立即解除所有域的暂停，返回被解除的域与原本剩余时长（没有暂停时为空 map）。
+//
+// streak 一并归零：人工判断「这一波过去了」就该从 30 秒基数重新退避，而不是接着
+// 上一波翻倍——否则手动解除后下一次触发立刻就是长暂停，等于白解除。
+// 没有任何自动路径调用它：这是面板按钮的唯一出口。
+func (g *restrictionGate) release() map[string]string {
+	now := time.Now()
+	out := map[string]string{}
+	g.mu.Lock()
+	for realm, st := range g.m {
+		if st == nil {
+			continue
+		}
+		if d := st.until.Sub(now); d > 0 {
+			out[realm] = d.Round(time.Second).String()
+		}
+		st.until = time.Time{}
+		st.hits = map[string]time.Time{}
+		st.streak = 0
+	}
+	g.mu.Unlock()
+	if len(out) > 0 {
+		log.Printf("WARN: [server] restriction hold released manually: %v", out)
+	}
+	return out
+}
+
 // noteRestriction 账号处置之后调用：本次失败若是 11140 账号限制（任一形态），计入所属域的
 // 连坐判定并返回 true，调用方据此停止换号——换下一个号等于把它也送进风控。
 func (h *Handler) noteRestriction(acct *auth.Auth, kind upstream.ErrKind, body string) bool {
@@ -155,6 +182,13 @@ func (h *Handler) noteRestriction(acct *auth.Auth, kind upstream.ErrKind, body s
 	}
 	h.restrict.note(acct.Realm(), acct.UID, h.cfg.RestrictionHold, h.realmHealthy(acct.Realm()))
 	return true
+}
+
+// ReleaseRestriction 立即解除所有域的 11140 连坐暂停（面板按钮的唯一入口）。
+// 返回被解除的域与原本剩余时长；没有暂停时为空 map。网关自身没有任何自动解除
+// 之外的路径——这是给操作者「我看过了，这一波过去了」的手动出口。
+func (h *Handler) ReleaseRestriction() map[string]string {
+	return h.restrict.release()
 }
 
 // realmHealthy 本域可用号数，供连坐阈值缩放；拿不到（未配池子）返回 0 = 用固定下限。

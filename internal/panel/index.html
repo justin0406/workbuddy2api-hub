@@ -24,6 +24,12 @@
   --ink: #f1f5f9;
   --ink-2: #94a3b8;
   --ink-3: #64748b;
+  /* 余额趋势的账号身份色板（8 槽，槽 0 复用 --accent）。色相与对比度口径见
+     app.js 的 BH_COLORS 注释——那里是判据，这里只管两套主题各给一份值。
+     两套缺一不可：var() 引用未定义变量会静默回落，六条曲线会画成同一个颜色，
+     控制台连报错都没有（issue #347）。 */
+  --bh-1: #f0e070; --bh-2: #a7fa70; --bh-3: #70fa93; --bh-4: #70e1fa;
+  --bh-5: #9a8cf5; --bh-6: #ee70fa; --bh-7: #fa7097;
   --accent: #60a5fa;
   --accent-ink: #081226;
   --accent-soft: rgba(96, 165, 250, .14);
@@ -53,6 +59,9 @@
   --ink: #0f172a;
   --ink-2: #475569;
   --ink-3: #64748b;
+  /* 同 :root，浅底用 700 系压明度，否则黄绿系在白底上对比度不够。 */
+  --bh-1: #7d7900; --bh-2: #368700; --bh-3: #008a23; --bh-4: #00819e;
+  --bh-5: #1600bf; --bh-6: #af00bf; --bh-7: #bf0036;
   --accent: #2563eb;
   --accent-ink: #ffffff;
   --accent-soft: rgba(37, 99, 235, .095);
@@ -2110,6 +2119,9 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
                 <span class="hint">0 = 不限（补到卡用光）。&gt;0 时每轮连登管家最多用这么多张，剩下的漏签下一轮继续——补签会改账号历史，保守部署可设 1。</span></label>
             </div>
             <div class="hr"></div>
+            <div class="switch"><span class="lb">用量报表归并模型别名</span>
+              <input type="checkbox" name="merge_aliases_in_usage"></div>
+            <div class="hint">打开后，用量页的「按模型」聚合与模型窗口额度把 <code>models.aliases</code> 的客户端名并到它指向的真实模型——同一个上游模型不再因为调用名不同分成多行。只改报表口径：桶仍按出站真实名存储，路由与出站 body 不动，关掉立即恢复原样。别名只做一跳。</div>
             <div class="switch"><span class="lb">保号任务覆盖已禁用账号</span>
               <input type="checkbox" name="include_disabled_in_tasks"></div>
             <div class="hint">禁用只关选号：打开后已禁用的账号仍会签到 / 活跃上报 / 保活 / 刷新余额（依旧不参与选号）。适合「一次只放开一个账号、用禁用做流量开关」的轮换养号用法，默认关闭。<br>若只想让<b>单个</b>账号临时退出选号但保留保号，直接用账号行的「<b>暂停选号</b>」按钮（账号级，无需打开本开关）。</div>
@@ -2153,6 +2165,14 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
                 <input name="idle_weight_per_hour" type="number" step="0.1" placeholder="0.5"></label>
               <label class="fld"><span class="lb">闲置补偿上限</span>
                 <input name="idle_weight_max" type="number" step="0.1" placeholder="5"></label>
+            </div>
+            <div class="grid3">
+              <label class="fld"><span class="lb">风控连坐暂停</span>
+                <input name="restriction_hold_seconds" type="number" min="0" placeholder="1800">
+                <span class="hint">同一域 15 分钟内多个号被 11140 限制 → 该域暂停派发这么久；0 = 只保留「命中即停手」</span></label>
+              <div class="fld"><span class="lb">连坐暂停解除</span>
+                <button class="xs" id="btnRestrictRelease">立即解除</button>
+                <span class="hint">人工判断「这一波过去了」时用；解除后连坐计数归零，下次触发从 30 秒基数重来</span></div>
             </div>
             <div class="grid3">
               <label class="fld"><span class="lb">成本探索窗口</span>
@@ -2278,6 +2298,9 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
             <div class="switch"><span class="lb">响应身份还原</span>
               <input type="checkbox" name="response_identity_restore"></div>
             <div class="hint">把响应正文和推理文本里的 <code>DeepSeekRuntime</code> 还原回 <code>DeepSeek Harness</code>（入站改写造成的新名字）。URL、域名、文件路径和标识符里的出现不动，工具参数与请求体一概不改。默认关闭：正文里正常讨论这个名字时也会被还原。</div>
+            <div class="switch"><span class="lb">图片格式兼容（BMP / ICO → PNG）</span>
+              <input type="checkbox" name="image_format_convert"></div>
+            <div class="hint">上游视觉接口只收 png / jpeg / gif / webp，客户端把 Windows 截图（BMP）或 .ico 塞进多模态消息时会得到 400 <code>Unsupported file type</code>。打开后出站前把这两种转成 PNG（纯 Go，<code>internal/upstream/imageconv.go</code>）；TIFF / SVG / AVIF / HEIC / JP2 / TGA 需要外部工具，不转，原样透传让上游如实报错。<b>默认开启</b>。</div>
             <div class="switch"><span class="lb">嵌入端点 /v1/embeddings</span>
               <input type="checkbox" name="embeddings_enabled"></div>
             <div class="hint">实验特性，默认关闭。上游嵌入模型与对话模型是两套注册表，实测只有 <code>bge-m3</code>（1024 维）可用；

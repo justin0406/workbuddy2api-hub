@@ -52,7 +52,11 @@ type Snapshot struct {
 	AllowedModels map[string]struct{}
 	// AllowlistEnabled 白名单是否启用（归一化结果非空即启用）；false = 全部放行。
 	AllowlistEnabled bool
-	ModelAliases     map[string]string // 客户端名 → 真实模型名（键已归一化小写；"cn:x"/"global:x" 前缀键只在该域生效，裸名键两域都生效）；nil = 不映射。issue #30
+	// MergeAliasesInUsage 统计层模型别名归并（models.merge_aliases_in_usage，
+	// 默认关）：用量报表与模型窗口额度把 aliases 的客户端名并到真实模型。
+	// 只改报表口径，桶与路由不动；聚合时读快照，热生效。
+	MergeAliasesInUsage bool
+	ModelAliases        map[string]string // 客户端名 → 真实模型名（键已归一化小写；"cn:x"/"global:x" 前缀键只在该域生效，裸名键两域都生效）；nil = 不映射。issue #30
 	// BareRealm 裸名域偏好（config models.bare_realm，issue #320）："" / "cn" =
 	// 裸名固定走 cn（现状）；"global" = global 有号且有这个模型才走 global，否则回 cn；
 	// "auto" = 两域目录都已知时按可接号数取多、平手回 cn。目录未知一律退回 cn。

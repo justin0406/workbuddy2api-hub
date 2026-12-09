@@ -308,6 +308,7 @@ func main() {
 	up.SanitizeFingerprints.Store(cfg.Features.SanitizeBlacklistFingerprints)
 	up.SanitizeBrandScope.Store(cfg.Features.SanitizeBrandScope)
 	up.IdentityRestore.Store(cfg.Features.ResponseIdentityRestore)
+	upstream.ImageFormatConvert.Store(cfg.Features.ImageFormatConvert)
 	up.KeepRecentRounds.Store(int64(cfg.Prompt.KeepRecentRounds))
 	// 思考档位策略（thinking 节）：启动装载，面板保存配置时经 saveConfig 热更新。
 	up.SetEffortPolicy(effortPolicyOf(cfg))
@@ -510,6 +511,8 @@ func main() {
 		ModelAliases:     livecfg.NormalizeModelAliases(cfg.Models.Aliases),
 		// 裸名域偏好（issue #320）：默认空 = 裸名固定走 cn（现状零变化）。
 		BareRealm: cfg.Models.BareRealm,
+		// 统计层模型别名归并（默认关）：开关字段本身热生效，见下面 SetAliasMerge。
+		MergeAliasesInUsage: cfg.Models.MergeAliasesInUsage,
 		// 入站 IP 黑名单（security.ip_blacklist，issue #244）：命中即在入口 403。
 		IPBlacklist: livecfg.NormalizeIPBlacklist(cfg.Security.IPBlacklist),
 		// 模型降级路由表（pool.model_fallback）：6004 限流时同账号改用等价模型。
@@ -528,6 +531,25 @@ func main() {
 	rec.Start()
 	defer rec.Stop()
 	log.Printf("[usage] 逐请求用量记录已启用: %s (%s)", usagePath, rec.Describe())
+
+	// 统计层模型别名归并（models.merge_aliases_in_usage，默认关）：聚合时才读快照，
+	// 所以开关与 aliases 的改动都热生效。只做一跳——表里 A→B、B→C 时报表显示 B
+	// （别名表本身是一跳语义，不做传递闭包，免得报表链路和路由链路口径分叉）。
+	rec.SetAliasMerge(func(realm, model string) string {
+		s := live.Load()
+		if !s.MergeAliasesInUsage || s.ModelAliases == nil {
+			return ""
+		}
+		k := strings.ToLower(strings.TrimSpace(model))
+		dst, ok := s.ModelAliases[realm+":"+k]
+		if !ok {
+			if dst, ok = s.ModelAliases[k]; !ok {
+				return ""
+			}
+		}
+		_, bare := upstream.SplitRealmPrefix(dst)
+		return bare
+	})
 
 	// 剩余配额预测降权（internal/predict，features.remaining_priority_enabled，默认关）：
 	// 6004 撞线历史反推 (账号, 模型) 的 24h 预算，选号按剩余占比降权（只降权不排除）。
@@ -610,6 +632,14 @@ func main() {
 		Tasks: taskHist,
 		// 主动配额扫描：nil 时视图降级为「未启用」，手动触发返回 501。
 		QuotaScan: quotaScan,
+		// 风控连坐暂停的人工解除入口（面板按钮）；网关自身只有自动解除。
+		// 闭包晚绑定：panel 先于 server.NewHandler 构造（707 行），此处 gw 还是 nil。
+		ReleaseRestriction: func() map[string]string {
+			if gw == nil {
+				return map[string]string{}
+			}
+			return gw.ReleaseRestriction()
+		},
 		// RunQuotaScan 手动跑一轮（面板按钮）。sch 为 nil 时返回 0，不报错——
 		// 面板只管展示「跑了 0 条」，不必区分「没调度器」和「没有到期线」。
 		RunQuotaScan: func() int {
@@ -1155,6 +1185,8 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		AllowedModels:    newAllowedModels,
 		AllowlistEnabled: newAllowlistEnabled,
 		ModelAliases:     livecfg.NormalizeModelAliases(newCfg.Models.Aliases),
+		// 统计层模型别名归并开关（聚合时读快照，保存即生效）。
+		MergeAliasesInUsage: newCfg.Models.MergeAliasesInUsage,
 		// 裸名域偏好热生效（issue #320）：面板保存即重建快照。
 		BareRealm: newCfg.Models.BareRealm,
 		// 入站 IP 黑名单（issue #244）：面板保存即热生效。
@@ -1173,6 +1205,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	}
 	up.SanitizeBrandScope.Store(newCfg.Features.SanitizeBrandScope)
 	up.IdentityRestore.Store(newCfg.Features.ResponseIdentityRestore)
+	upstream.ImageFormatConvert.Store(newCfg.Features.ImageFormatConvert)
 	up.KeepRecentRounds.Store(int64(newCfg.Prompt.KeepRecentRounds))
 	// 3D 临时凭证热生效：面板保存后整体替换手工凭证表（内容不进日志）。
 	// 自动签发开关（three_d_auto_token）只在启动时装配，面板改了它要重启才生效。

@@ -84,6 +84,10 @@ type Config struct {
 	// ApplyConfig 闭包完成热生效（池参数/排程/密钥/脱敏）。error 时配置不写盘。
 	SaveConfig func(raw []byte) (restartRequired []string, err error)
 
+	// ReleaseRestriction 立即解除 11140 风控连坐的域级暂停，返回各域原本剩余时长。
+	// nil 时面板按钮返回 501——网关自身只有自动解除，这是人工出口。
+	ReleaseRestriction func() map[string]string
+
 	// StickyCount 返回粘性会话绑定数；nil 时报告 0。
 	StickyCount func() int
 
@@ -360,6 +364,7 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/disable", p.accountDisable)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/pause", p.accountPause)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/resume", p.accountResume)
+	p.mux.HandleFunc("POST /panel/api/restriction/release", p.restrictionRelease)
 	// 账号分组标签（issue #159）：纯管理维度，落 state.json，供面板按组筛选与组内批量。
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/group", p.accountGroup)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/remark", p.accountRemark)
@@ -1314,6 +1319,18 @@ func (p *Panel) accountPause(w http.ResponseWriter, r *http.Request) {
 }
 
 // accountResume 解除暂停选号（幂等，对未暂停账号为空操作）。
+// restrictionRelease 立即解除 11140 风控连坐的域级暂停（人工判断「这一波过去了」）。
+// 幂等：没有暂停时返回空 map。回显被解除的域与原本剩余时长，前端据此提示。
+func (p *Panel) restrictionRelease(w http.ResponseWriter, r *http.Request) {
+	if p.cfg.ReleaseRestriction == nil {
+		writeErr(w, http.StatusNotImplemented, "restriction release unavailable")
+		return
+	}
+	released := p.cfg.ReleaseRestriction()
+	log.Printf("panel: 手动解除风控连坐暂停 %v", released)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "released": released})
+}
+
 func (p *Panel) accountResume(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
 	if !p.cfg.Pool.Resume(uid) {

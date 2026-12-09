@@ -160,7 +160,7 @@ func prepareBodyOpt(src []byte, sanitize, brandGlobal bool, efforts map[string][
 	normalizeToolChoice(obj)
 	normalizeToolPatterns(obj)
 	normalizeRoles(obj)
-	normalizeImageURL(obj)
+	normalizeImageURL(obj, ImageFormatConvert.Load())
 	normalizeStop(obj)
 	dropReasoningContentParts(obj)
 	// 历史裁剪先于 tool 配对：cut 落在整轮边界上，不会切出半个 tool 配对；
@@ -518,7 +518,7 @@ func normalizeRoles(obj map[string]any) {
 //
 // 这里只做形状转换：字符串转 {"url": 原值}；已有对象及其中 url/detail/mime_type
 // 原样保留；空字符串、缺失值、对象内非法 url 一律不补默认值，让上游返回真实错误。
-func normalizeImageURL(obj map[string]any) {
+func normalizeImageURL(obj map[string]any, convert bool) {
 	msgs, ok := obj["messages"].([]any)
 	if !ok {
 		return
@@ -537,11 +537,21 @@ func normalizeImageURL(obj map[string]any) {
 			if !ok || part["type"] != "image_url" {
 				continue
 			}
-			imageURL, ok := part["image_url"].(string)
-			if !ok || imageURL == "" {
+			if imageURL, ok := part["image_url"].(string); ok && imageURL != "" {
+				part["image_url"] = map[string]any{"url": imageURL}
+			}
+			if !convert {
 				continue
 			}
-			part["image_url"] = map[string]any{"url": imageURL}
+			// 格式兼容放在形状归一之后：两种写法都要转。只动 data URL 里的
+			// BMP/ICO，其余格式与远程 http(s) URL 原样透传。
+			if m, ok := part["image_url"].(map[string]any); ok {
+				if u, ok := m["url"].(string); ok && u != "" {
+					if nu, changed := ConvertImageDataURL(u); changed {
+						m["url"] = nu
+					}
+				}
+			}
 		}
 	}
 }

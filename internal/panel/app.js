@@ -1437,7 +1437,7 @@ function imageRateCell(m) {
   const shown = Number(used).toFixed(2);
   const base = m.credits ? ' <s style="color:var(--ink-3);font-size:11.5px">' + esc(m.credits) + '</s>' : '';
   const tierNote = tier ? '<div class="note">' + esc(tier) + '</div>' : '';
-  return '<span title="' + esc(tip) + '" style="cursor:help;color:var(--ink-1)">实扣 ' +
+  return '<span title="' + esc(tip) + '" style="cursor:help;color:var(--ink)">实扣 ' +
     esc(shown) + '/张' + base + tierNote + '</span>';
 }
 
@@ -2318,6 +2318,9 @@ const CFG_MAP = {
   cost_explore_interval: ['pool', 'cost_explore_interval'],
   balance_window: ['pool', 'balance_window'],
   credit_floor: ['pool', 'credit_floor'], credit_floor_max_rate: ['pool', 'credit_floor_max_rate'],
+  restriction_hold_seconds: ['upstream', 'restriction_hold_seconds'],
+  merge_aliases_in_usage: ['models', 'merge_aliases_in_usage'],
+  image_format_convert: ['features', 'image_format_convert'],
   prefer_expiring: ['pool', 'prefer_expiring'], expiring_soon: ['pool', 'expiring_soon'],
   soft_rate: ['cooldown', 'soft_rate'], soft_rate_max: ['cooldown', 'soft_rate_max'],
   breaker_cooldown: ['pool', 'breaker_cooldown'], breaker_cooldown_max: ['pool', 'breaker_cooldown_max'],
@@ -8303,4 +8306,24 @@ async function runQuotaScan() {
 /* 事件绑定放在本块末尾：前端测试会按函数边界切片跑 node 校验，
    绑定写在别人切片里会引用到尚未定义的函数（实测 packages 用例 ReferenceError）。 */
 if ($('btnQuotaScan')) $('btnQuotaScan').onclick = runQuotaScan;
+
+/* 风控连坐暂停的人工解除入口（POST /panel/api/restriction/release）。
+   幂等：没有暂停时后端返回空 map，提示「当前没有暂停」，不当错误处理。 */
+async function releaseRestriction() {
+  const btn = $('btnRestrictRelease');
+  if (btn) { btn.disabled = true; btn.textContent = '解除中…'; }
+  try {
+    const d = await api('restriction/release', { method: 'POST' });
+    const rel = (d && d.released) || {};
+    const realms = Object.keys(rel);
+    toast(realms.length
+      ? '已解除：' + realms.map(r => r + '（原剩 ' + rel[r] + '）').join('、')
+      : '当前没有连坐暂停');
+  } catch (e) {
+    toast('解除失败：' + e.message, 'bad');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '立即解除'; }
+  }
+}
+if ($('btnRestrictRelease')) $('btnRestrictRelease').onclick = releaseRestriction;
 if ($('qsQ')) $('qsQ').oninput = () => renderQuotaScan({ rows: qsRows, enabled: true });

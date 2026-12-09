@@ -934,6 +934,16 @@ type apiEnvelope struct {
 }
 
 // Client 上游 HTTP 客户端。Base 字段可覆盖便于测试。
+// ImageFormatConvert 出站图片格式兼容（features.image_format_convert，默认 true）：
+// 把客户端塞进来的 BMP / 内嵌 PNG 的 ICO 转成 PNG——上游视觉接口只收
+// png/jpeg/gif/webp，其余格式直接 400 "Unsupported file type"。纯 Go 实现，见
+// imageconv.go；main 在启动与热更新时 Store，关掉即完全按原样透传。
+//
+// 用包级变量而不是 Client 字段：转码发生在 prepareBodyOpt 这个纯解析函数里，
+// 它没有 Client 接收者（sanitize 等策略都是按参数传进来的）；再加一个参数只是为了
+// 一个布尔，不如让这条策略独立成包级开关。
+var ImageFormatConvert atomic.Bool
+
 type Client struct {
 	HTTP      *http.Client
 	ProxyPool *proxypool.Manager

@@ -391,6 +391,10 @@ type Config struct {
 		// 但正文里正常讨论这个名字时仍会被还原（见文档「已知局限」）。需要 1:1
 		// 复述原文的部署应保持关闭。
 		ResponseIdentityRestore bool `json:"response_identity_restore"`
+		// ImageFormatConvert 出站图片格式兼容（默认 true）：客户端把 BMP / ICO 塞进
+		// 多模态消息时转成 PNG——上游视觉接口只收 png/jpeg/gif/webp。纯 Go 实现，
+		// 只转 data URL 里的这两种；其余格式与远程 URL 原样透传。
+		ImageFormatConvert bool `json:"image_format_convert"`
 		// EmbeddingsEnabled 实验特性：OpenAI 兼容嵌入端点 /v1/embeddings 的总开关。
 		// 默认关闭——上游嵌入只注册了 bge-m3 一个模型（1024 维），实际可用性随账号/租户
 		// 而异，且与对话模型是两套注册表，不适合默认敞开。面板保存后经 livecfg 热生效。
@@ -495,6 +499,10 @@ type Config struct {
 		// /v1/responses 三协议共用同一入口）；显式 cn: / global: 前缀与别名目标
 		// 永远不被改写。面板保存后经 livecfg 热生效，无需重启。
 		BareRealm string `json:"bare_realm"`
+		// MergeAliasesInUsage 统计层模型别名归并（默认 false）：用量页的按模型聚合与
+		// 模型窗口额度把 models.aliases 的客户端名并到它指向的真实模型。只改报表口径，
+		// 桶仍按出站真实名存储，关掉立即恢复原样。
+		MergeAliasesInUsage bool `json:"merge_aliases_in_usage"`
 	} `json:"models"`
 
 	// Security 入站访问控制（issue #244）。
@@ -802,6 +810,9 @@ func Default() *Config {
 	c.Features.SanitizeBlacklistFingerprints = true
 	c.Features.SanitizeBrandScope = "identity"
 	c.Features.ResponseIdentityRestore = false
+	// BMP/ICO → PNG 的兼容默认开：这两种格式上游必拒（400 Unsupported file type），
+	// 转码只是把客户端本来就该给的格式补上，不改语义。
+	c.Features.ImageFormatConvert = true
 	// 6020/6021 排队等待（见 internal/server/handler.go 的 ErrUpstreamBusy 分支）：
 	// 缺省等一轮（60s 上限），避免把上游明说「40 秒后再来」的排队秒变成客户端可见失败。
 	c.Features.BusyRetry = true
