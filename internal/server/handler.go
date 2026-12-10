@@ -1266,6 +1266,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		Model  string `json:"model"`
 	}
 	_ = json.Unmarshal(body, &peek)
+	// 缓存告警的「按对话归因」需要一个跨轮可比的维度：消息条数。只多一次轻量解析
+	// （不 unmarshal 成结构体，只数 messages 数组的元素个数），失败返回 0 时仅让
+	// 「条数变少」那条归因分支失效，其余归因照常（见 logging.go 的 noteCache）。
+	msgCount := conversationMsgCount(body)
 	if strings.TrimSpace(peek.Model) == "" {
 		// OpenAI-compatible clients sometimes omit model when only one model is
 		// configured. Fall back to the upstream "auto" router instead of sending
@@ -2901,7 +2905,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 记在它名下，否则兜底模型的单价记到原模型上，选号会按错的单价挑号。
 			served := attemptModel(curModel, bareModel, peek.Model)
 			if st.hasCache {
-				cacheMissWarn.noteCacheTokens(served, st.promptTokens, int64(st.cacheHit), int64(st.cacheMiss))
+				// 带全归因维度：换模型 / 换账号 / 换会话 / 输入变少 / 条数变少
+				// 都是预期内的整段未命中，只有全都没变才是真 WARN（见 logging.go）。
+				cacheMissWarn.noteCache(cacheObs{
+					Model: served, UID: sessKey, Acct: acct.UID, ConvID: cacheKeyID, Msgs: msgCount,
+					Prompt: st.promptTokens, Hit: int64(st.cacheHit), Miss: int64(st.cacheMiss),
+				})
 			}
 			// 成本账本：末帧 usage 带 credit 与 token 总数时记录实测单价，
 			// 供下次选号把免费/便宜的号排在前面。
@@ -3048,7 +3057,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// recordAttempt 按本次观测填入）。
 		served := attemptModel(curModel, bareModel, peek.Model)
 		if st.hasCache {
-			cacheMissWarn.noteCacheTokens(served, st.promptTokens, int64(st.cacheHit), int64(st.cacheMiss))
+			// 两处出口的参数必须完全一致，否则同一会话的流式/非流式交替会互相覆盖 prev。
+			cacheMissWarn.noteCache(cacheObs{
+				Model: served, UID: sessKey, Acct: acct.UID, ConvID: cacheKeyID, Msgs: msgCount,
+				Prompt: st.promptTokens, Hit: int64(st.cacheHit), Miss: int64(st.cacheMiss),
+			})
 		}
 		// 成本账本（非流式）：从聚合响应的 usage 取 credit 与 token 总数。
 		if hasCredit {

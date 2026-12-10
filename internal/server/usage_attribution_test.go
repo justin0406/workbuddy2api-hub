@@ -13,7 +13,6 @@ package server
 import (
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/justin0406/workbuddy2api-hub/internal/auth"
 	"github.com/justin0406/workbuddy2api-hub/internal/usage"
@@ -29,7 +28,7 @@ const okChatSSECredit = `data: {"id":"c1","object":"chat.completion.chunk","crea
 // 必须记在**实际出站**的模型名下；记到请求的原模型上就是限流页超额的直接来源。
 func TestUsageAttributionFollowsServedModel(t *testing.T) {
 	oldWarn := cacheMissWarn
-	cacheMissWarn = &cacheMissSignal{everHit: map[string]bool{}, last: map[string]time.Time{}}
+	cacheMissWarn = newCacheMissSignal()
 	t.Cleanup(func() { cacheMissWarn = oldWarn })
 
 	up := &modelAwareUpstream{}
@@ -110,12 +109,14 @@ func TestUsageAttributionFollowsServedModel(t *testing.T) {
 		t.Fatalf("成本账本记在错模型：%+v（应只有 deepseek-v4-flash）", st.ModelCosts)
 	}
 
-	// 四、缓存告警信号：键是服务模型，原模型不该被当成「曾命中」。
-	if !cacheMissWarn.everHit["deepseek-v4-flash"] {
-		t.Fatal("缓存告警没按服务模型建键")
+	// 四、缓存告警归因状态：记的模型必须是服务模型，原模型不该被当成「曾命中」。
+	// （2026-12 起「曾命中」按会话落盘，取代旧的按模型 everHit 索引。）
+	var convs []*convCacheState
+	for _, v := range cacheMissWarn.conv {
+		convs = append(convs, v)
 	}
-	if cacheMissWarn.everHit["deepseek-v4.1-flash"] {
-		t.Fatal("缓存告警把请求原模型当成了服务模型")
+	if len(convs) != 1 || convs[0].model != "deepseek-v4-flash" || !convs[0].hit {
+		t.Fatalf("缓存归因状态记在错模型：%+v（应只有 deepseek-v4-flash 且已标记命中）", convs)
 	}
 }
 

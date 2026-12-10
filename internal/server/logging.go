@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/justin0406/workbuddy2api-hub/internal/jsonscan"
 	"github.com/justin0406/workbuddy2api-hub/internal/logfmt"
 	"github.com/justin0406/workbuddy2api-hub/internal/pool"
 	"github.com/justin0406/workbuddy2api-hub/internal/reqlog"
@@ -902,52 +903,307 @@ func logChatRowFull(ttfb, total time.Duration, model, mode, uid, nick string, st
 // 过命中、本次大前缀（≥1000 tok）整段未命中（命中率 <10%）时打一条 WARN，每模型
 // 10 分钟冷却。只报「本可命中却重算」的可行动信号——新模型/新会话的首请求天然
 // 全 miss，不在此列。
+//
+// 2026-12 起按**会话**归因。原来的判据只有模型维度（everHit 按模型记一个 bool），
+// 于是下面四种本来就该整段重算的情形也被报成 WARN，事件日志被噪音淹没，真问题
+// 反而看不见：
+//   - 换号：上游前缀缓存按账号隔离，同一段前缀在另一个号上是冷的；
+//   - 换会话：会话 id 一变就是新缓存槽，首个请求天然全 miss；
+//   - 客户端压缩/改写历史：输入 token、消息条数比上一轮少，前缀必然不连续；
+//   - 换模型：模型之间不共享缓存槽。
+//
+// 这四种降级成 INFO 并写明原因；WARN 只留「同一会话、同一账号、同一模型，输入
+// 没缩、条数没少，却整段未命中」这一种可行动信号。
 type cacheMissSignal struct {
-	mu      sync.Mutex
-	everHit map[string]bool
-	last    map[string]time.Time
+	mu sync.Mutex
+	// conv 会话键 → 上一次观测。主索引：判「同一会话」是否仍整段未命中。
+	conv map[string]*convCacheState
+	// byAcct 账号 uid → 该账号最近一次观测的会话键。次索引：会话键一变，主索引
+	// 里就查不到对照了，靠它才能把「换了会话」解释出来（否则只剩沉默，运维看不到
+	// 为什么这次没告警）。键数受账号数约束（几十个），不需要淘汰。
+	byAcct map[string]string
+	// last 模型 → 上次 WARN 时刻。节流语义与旧实现逐字一致：每模型 10 分钟一条，
+	// 否则真问题会随每次换号重试刷屏。
+	last map[string]time.Time
+	// infoLast 模型+原因 → 上次 INFO 时刻。为什么不与 last 共用一个槽位：共用会让
+	// 一条「预期内」的 INFO 在冷却窗口里顶掉真 WARN——这正是本次要修的「误报淹没
+	// 真问题」；而全局单槽又会让不同原因互相顶掉，运维只看到最后一条。按
+	// (模型, 原因) 各自节流，键数 ≤ 模型数 × 5，有界。
+	infoLast map[string]time.Time
 }
 
-var cacheMissWarn = &cacheMissSignal{everHit: map[string]bool{}, last: map[string]time.Time{}}
+// convCacheState 一个会话上一次缓存观测的归因快照。
+//
+// 为什么记「上一轮」而不是累计：判定要的是「这一轮相对上一轮变了没」。模型/账号/
+// 会话 id 是这一轮的**上下文**，prompt/msgs 是**规模**——规模缩小时前缀必然不连续，
+// 那是最常见的预期内整段重算（客户端压缩历史）。
+type convCacheState struct {
+	model  string // 本轮实际出站的模型（降级后 != 客户端原模型）
+	uid    string // 客户端声明的会话键（sessKey；空 = 客户端没给），只作排查线索
+	acct   string // 选中账号 uid：上游前缀缓存按账号隔离
+	convID string // 网关认的缓存槽会话键（conversation_id 优先，否则内容派生键）
+	msgs   int    // 本轮 messages 条数（0 = 数不清，不参与判定）
+	prompt int64  // 本轮输入 token
+	at     time.Time
+
+	// hit 本会话是否**曾**命中过（只置位不清零，对齐旧 everHit 的「曾命中」语义）。
+	// 这是旧的「按模型 everHit」换成按会话后的那一枚下标：别的会话命中过，不能拿来
+	// 给这个会话的首轮 miss 背书——那正是「新会话天然全 miss」被误报的机制。
+	hit bool
+}
+
+// cacheObs 一次缓存观测的归因维度（handler 在请求出口填）。
+//
+// 所有维度都按「拿不到就留空」处理：空值不会伪装成「变了」，只会让对应判据退出。
+type cacheObs struct {
+	Model  string
+	UID    string
+	Acct   string
+	ConvID string
+	Msgs   int
+	Prompt int64
+	Hit    int64
+	Miss   int64
+}
+
+var cacheMissWarn = newCacheMissSignal()
 
 // cacheMissWarnEvery 冷却间隔；变量供测试缩短。
 var cacheMissWarnEvery = 10 * time.Minute
 
-// noteCacheTokens 记录一次观测：有命中 → 标记该模型可命中；整段未命中且此前
-// 命中过 → 触发 WARN（冷却内不重复）。
+// cacheMissConvCap 会话状态条数上限；变量供测试收紧。
+// 会话键是无限的（每个对话一个新键），长跑进程必须有上限，否则 map 随对话数无界增长。
+var cacheMissConvCap = 512
+
+// cacheMissMinPrompt 大前缀判据：更短的 miss 没有告警价值（短提示词天然全 miss）。
+const cacheMissMinPrompt = 1000
+
+// 归因原因：只用于 INFO 的节流键，保证同一 (模型, 原因) 不会重复刷屏。
+const (
+	cacheMissReasonModel  = "model"
+	cacheMissReasonAcct   = "acct"
+	cacheMissReasonConv   = "conv"
+	cacheMissReasonPrompt = "prompt"
+	cacheMissReasonMsgs   = "msgs"
+)
+
+func newCacheMissSignal() *cacheMissSignal {
+	return &cacheMissSignal{
+		conv:     map[string]*convCacheState{},
+		byAcct:   map[string]string{},
+		last:     map[string]time.Time{},
+		infoLast: map[string]time.Time{},
+	}
+}
+
+// init 惰性建表：允许 &cacheMissSignal{} 零值直接使用（测试与旧调用方都会这么构造）。
+func (c *cacheMissSignal) init() {
+	if c.conv == nil {
+		c.conv = map[string]*convCacheState{}
+	}
+	if c.byAcct == nil {
+		c.byAcct = map[string]string{}
+	}
+	if c.last == nil {
+		c.last = map[string]time.Time{}
+	}
+	if c.infoLast == nil {
+		c.infoLast = map[string]time.Time{}
+	}
+}
+
+// cacheObsKey 会话状态的索引键：缓存槽会话键优先 → 客户端声明的会话键 → 模型。
+//
+// 三级回退是为了「拿不到会话维度的调用方」仍保持旧行为（键退化成模型，等于旧的
+// 每模型判据），而带会话维度的请求之间互不覆盖。前缀避免 convID 恰好叫 "model:x"
+// 时与回退键撞车。
+func cacheObsKey(obs cacheObs) string {
+	switch {
+	case obs.ConvID != "":
+		return "conv:" + obs.ConvID
+	case obs.UID != "":
+		return "sess:" + obs.UID
+	default:
+		return "model:" + obs.Model
+	}
+}
+
+// noteCacheTokens 记录一次**无归因维度**的观测（model/prompt/hit/miss 版）。
+//
+// 保留这个入口是给拿不到会话/账号的调用方：维度全空 → 索引键退化成 "model:"+model，
+// 判据与旧实现一致（同模型、曾命中、大前缀整段未命中），节流也还是每模型 10 分钟。
+// 生产侧要拿到按对话归因，调用方必须改用 noteCache(cacheObs{...})（见 handler.go 的
+// 两处出口：流式末帧 / 非流式聚合，维度取 acct.UID、sessKey、cacheKeyID、
+// jsonscan.CountMessages(body,0) 与 st.promptTokens/cacheHit/cacheMiss）。
 func (c *cacheMissSignal) noteCacheTokens(model string, prompt, hit, miss int64) {
-	if model == "" {
+	c.noteAt(time.Now(), cacheObs{Model: model, Prompt: prompt, Hit: hit, Miss: miss})
+}
+
+// noteCache 记录一次带归因的观测（handler 请求出口调用）。
+func (c *cacheMissSignal) noteCache(obs cacheObs) { c.noteAt(time.Now(), obs) }
+
+// conversationMsgCount 观测维度之一：本次请求的消息条数。
+//
+// 用 jsonscan 的零分配计数（不整包反序列化），解析失败返回 0 —— 0 在判据里表示
+// 「这一维不可比」，只跳过「条数变少」那条分支，不影响其余归因。把它放在 logging.go
+// 是为了让 handler 的接线不必新增 import。
+func conversationMsgCount(body []byte) int {
+	if n, ok := jsonscan.CountMessages(body, 0); ok {
+		return n
+	}
+	return 0
+}
+
+// noteAt 是判定的全部实现；now 显式入参，测试注入假时钟即可，不用 sleep。
+//
+// 判定顺序（任一命中即降级为 INFO，全不命中才 WARN）：
+//  1. model 变了           —— 模型之间不共享缓存槽；
+//  2. acct 变了            —— 前缀缓存按账号隔离，换号必然整段重算；
+//  3. convID 变了          —— 换了会话，新会话首个请求天然全 miss；
+//  4. prompt 比上一轮少    —— 客户端压缩/改写了历史，前缀必然不连续；
+//  5. msgs 比上一轮少      —— 同上（token 数可能没变多少，但条数少了也是改写）；
+//  6. 全都没变             —— 真问题：WARN，并带「距上一轮」。
+func (c *cacheMissSignal) noteAt(now time.Time, obs cacheObs) {
+	if obs.Model == "" || obs.Prompt <= 0 {
+		// 没有 prompt 就没有「前缀有多大」的判据，也无法给下一轮当对照；不记录状态，
+		// 否则会把下一轮的 prev.prompt 写成 0，让「输入变少」这条判据永久失效。
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if hit > 0 {
-		c.everHit[model] = true
-		return
+	c.init()
+
+	key := cacheObsKey(obs)
+	prev, exact := c.conv[key], true
+	if prev == nil && obs.Acct != "" {
+		// 主索引没有对照 → 这个会话键以前没见过。同一账号上若还有上一条观测，那只能
+		// 是「换了会话」：会话键变了，前缀缓存槽也跟着换了。只借它归因，不借它判
+		// WARN——不同会话的 prompt/条数本来就不可比。
+		if k, ok := c.byAcct[obs.Acct]; ok && k != key {
+			if st := c.conv[k]; st != nil {
+				prev, exact = st, false
+			}
+		}
 	}
-	// hit==0 才可能是整段重算。小前缀（<1000 tok）的 miss 无告警价值；上游未回
-	// miss 字段时按 prompt 全量视为未命中。
-	if prompt < 1000 {
-		return
-	}
+
+	// 本轮是否「本来是告警」：同会话此前曾命中（证明它能命中）+ 大前缀 + 重算占比
+	// 过半（<10% 命中率）。旧实现的第三项用模型级 everHit，换成会话级 hit 后，别的
+	// 会话命中过不会再把这个会话的首轮 miss 报成 WARN。
+	miss := obs.Miss
 	if miss <= 0 {
-		miss = prompt
+		miss = obs.Prompt // 上游未回 miss 字段时按 prompt 全量视为未命中
 	}
-	// 判据是「重算占比」而非「hit 为 0」：上游会只报极小的重算量（实测 miss=3 /
-	// prompt=52703，命中率 99.99%），此时 hit=0 只说明本帧没有命中的 token，不代表
-	// 大前缀被整段重算（issue #170 假阳性，会淹没真告警）。
-	if miss*2 < prompt {
+	alertable := prev != nil && prev.hit && obs.Hit == 0 &&
+		obs.Prompt >= cacheMissMinPrompt && miss*2 >= obs.Prompt
+
+	switch {
+	case alertable && !exact:
+		c.info(now, obs, miss, cacheMissReasonConv,
+			fmt.Sprintf("会话 id 变了（%s → %s），新会话的首个请求天然全 miss",
+				shortCacheKey(prev.convID), shortCacheKey(obs.ConvID)))
+	case alertable:
+		switch {
+		case prev.model != obs.Model:
+			c.info(now, obs, miss, cacheMissReasonModel,
+				fmt.Sprintf("换了模型（%s → %s），模型之间不共享前缀缓存槽", prev.model, obs.Model))
+		case prev.acct != obs.Acct:
+			c.info(now, obs, miss, cacheMissReasonAcct,
+				fmt.Sprintf("换了账号（%s → %s），上游前缀缓存按账号隔离，同一段前缀在新号上是冷的",
+					uidPrefix(prev.acct), uidPrefix(obs.Acct)))
+		case prev.convID != obs.ConvID:
+			c.info(now, obs, miss, cacheMissReasonConv,
+				fmt.Sprintf("会话 id 变了（%s → %s），新会话的首个请求天然全 miss",
+					shortCacheKey(prev.convID), shortCacheKey(obs.ConvID)))
+		case obs.Prompt < prev.prompt:
+			c.info(now, obs, miss, cacheMissReasonPrompt,
+				fmt.Sprintf("输入 token 比上一轮少（%d → %d），客户端压缩或改写了历史，缓存前缀必然不连续",
+					prev.prompt, obs.Prompt))
+		case obs.Msgs > 0 && prev.msgs > obs.Msgs:
+			c.info(now, obs, miss, cacheMissReasonMsgs,
+				fmt.Sprintf("消息条数比上一轮少（%d → %d），客户端压缩或改写了历史，缓存前缀必然不连续",
+					prev.msgs, obs.Msgs))
+		default:
+			c.warn(now, obs, miss, prev)
+		}
+	}
+	// 状态写回必须在判定之后：先写回会让「上一轮」恒等于本轮，四条比较判据全失效。
+	c.store(key, obs, now)
+}
+
+// info 打一条「预期内」的归因日志；(模型, 原因) 各自 10 分钟冷却。
+//
+// 判据/顺序见 noteAt。文案里一律写清「为什么属预期」，运维一眼能判断这次 miss
+// 不需要排查；原因也用短枚举进节流键，避免同一模型的五种原因互相顶掉。
+func (c *cacheMissSignal) info(now time.Time, obs cacheObs, miss int64, reason, detail string) {
+	k := obs.Model + "\x00" + reason
+	if t, ok := c.infoLast[k]; ok && now.Sub(t) < cacheMissWarnEvery {
 		return
 	}
-	if !c.everHit[model] {
+	c.infoLast[k] = now
+	log.Printf("INFO: [server] cache miss: model=%s %s，本轮整段未命中属预期（prompt=%d miss=%d）",
+		obs.Model, detail, obs.Prompt, miss)
+}
+
+// warn 打真问题：同会话、同账号、同模型，前缀没缩、条数没少，却整段未命中。
+// 节流沿用旧语义（每模型 cacheMissWarnEvery 一条），否则换号重试链上每一跳都会刷一行。
+func (c *cacheMissSignal) warn(now time.Time, obs cacheObs, miss int64, prev *convCacheState) {
+	if t, ok := c.last[obs.Model]; ok && now.Sub(t) < cacheMissWarnEvery {
 		return
 	}
-	now := time.Now()
-	if t, ok := c.last[model]; ok && now.Sub(t) < cacheMissWarnEvery {
+	c.last[obs.Model] = now
+	log.Printf("WARN: [server] cache miss: model=%s acct=%s 同一会话大前缀整段未命中（prompt=%d miss=%d，距上一轮 %.1fs）；上游前缀缓存重算，费用会显著升高",
+		obs.Model, uidPrefix(obs.Acct), obs.Prompt, miss, now.Sub(prev.at).Seconds())
+}
+
+// store 写回本轮观测（判定之后再调用）。
+func (c *cacheMissSignal) store(key string, obs cacheObs, now time.Time) {
+	st := c.conv[key]
+	if st == nil {
+		if len(c.conv) >= cacheMissConvCap {
+			c.evictOldest()
+		}
+		st = &convCacheState{}
+		c.conv[key] = st
+	}
+	if obs.Hit > 0 {
+		st.hit = true // 只置位不清零：与旧 everHit 的「曾命中」语义一致
+	}
+	st.model, st.uid, st.acct, st.convID = obs.Model, obs.UID, obs.Acct, obs.ConvID
+	st.msgs, st.prompt, st.at = obs.Msgs, obs.Prompt, now
+	if obs.Acct != "" {
+		c.byAcct[obs.Acct] = key
+	}
+}
+
+// evictOldest 淘汰「最后一次观测最早」的会话，把 map 压回上限以内。
+//
+// 判据用 at（最后一次观测时刻）而不是插入顺序：还在用的对话每轮都会刷新 at，必须
+// 留下——否则正在跑的会话每被淘汰一次就丢一次对照，真 WARN 会被漏掉；一次性的会话
+// （at 不再更新）才是该走的。n ≤ cacheMissConvCap，O(n) 扫描的确定性比 LRU 链表
+// 省下的常数更值钱：每次观测都要刷新 at，链表得同时维护顺序且要防重复插入。
+func (c *cacheMissSignal) evictOldest() {
+	var oldestKey string
+	var oldest time.Time
+	for k, v := range c.conv {
+		if oldestKey == "" || v.at.Before(oldest) {
+			oldestKey, oldest = k, v.at
+		}
+	}
+	if oldestKey == "" {
 		return
 	}
-	c.last[model] = now
-	log.Printf("WARN: [server] cache miss: model=%s 本次大前缀未命中（prompt=%d miss=%d，此前观测到过命中）；上游前缀缓存重算，费用会显著升高", model, prompt, miss)
+	if st := c.conv[oldestKey]; st != nil && st.acct != "" && c.byAcct[st.acct] == oldestKey {
+		delete(c.byAcct, st.acct) // 次索引不能继续指向已淘汰的会话
+	}
+	delete(c.conv, oldestKey)
+}
+
+// shortCacheKey 日志里截断会话键：是客户端可控的自由文本，不原样铺进日志行。
+func shortCacheKey(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "-"
+	}
+	return logfmt.Truncate(s, 24)
 }
 
 func deriveExecutorType(ua string) string {

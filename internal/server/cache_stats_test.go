@@ -43,45 +43,63 @@ func TestStatsReaderCacheTokens(t *testing.T) {
 	}
 }
 
-// WARN 信号状态机：先命中、再大前缀整段未命中 → 触发一次；冷却内重复未命中
-// 不再触发；从未命中的模型（首请求天然全 miss）与小前缀不触发。
+// WARN 信号状态机（issue #92 同步）：先命中、再大前缀整段未命中 → 触发一次；
+// 冷却内重复未命中不再触发；从未命中的会话（首请求天然全 miss）与小前缀不触发。
+//
+// 2026-12 起判据按会话归因（见 cacheMissSignal）：这里的观测统一带同一会话键，
+// 才能命中「同会话退化」这条路；跨会话的误报由 cache_attribution_test.go 钉住。
 func TestCacheMissSignal(t *testing.T) {
 	old := cacheMissWarnEvery
 	cacheMissWarnEvery = time.Hour // 拉长冷却，验证「冷却内不重复」
 	t.Cleanup(func() {
 		cacheMissWarnEvery = old
-		cacheMissWarn = &cacheMissSignal{everHit: map[string]bool{}, last: map[string]time.Time{}}
+		cacheMissWarn = newCacheMissSignal()
 	})
-	cacheMissWarn = &cacheMissSignal{everHit: map[string]bool{}, last: map[string]time.Time{}}
+	buf := withCacheLog(t)
+	cacheMissWarn = newCacheMissSignal()
+	at := time.Unix(1000, 0)
+	obs := func(model, conv string, prompt, hit, miss int64) cacheObs {
+		return cacheObs{Model: model, ConvID: conv, Acct: "acct-1", Msgs: 8, Prompt: prompt, Hit: hit, Miss: miss}
+	}
 
-	cacheMissWarn.noteCacheTokens("glm-5.3", 8500, 8000, 500) // 命中 → 标记可命中
+	cacheMissWarn.noteAt(at, obs("glm-5.3", "conv-1", 8500, 8000, 500)) // 命中 → 标记该会话可命中
 	if cacheMissWarn.last["glm-5.3"] != (time.Time{}) {
 		t.Fatal("命中不应触发 WARN")
 	}
-	cacheMissWarn.noteCacheTokens("glm-5.3", 8500, 0, 8500) // 整段未命中 → 触发
+	cacheMissWarn.noteAt(at.Add(time.Minute), obs("glm-5.3", "conv-1", 8500, 0, 8500)) // 整段未命中 → 触发
 	if cacheMissWarn.last["glm-5.3"].IsZero() {
-		t.Fatal("曾命中的模型整段未命中应触发 WARN 记录")
+		t.Fatal("曾命中的会话整段未命中应触发 WARN 记录")
 	}
 	first := cacheMissWarn.last["glm-5.3"]
-	cacheMissWarn.noteCacheTokens("glm-5.3", 8500, 0, 8500) // 冷却内 → 不重复
+	cacheMissWarn.noteAt(at.Add(2*time.Minute), obs("glm-5.3", "conv-1", 8500, 0, 8500)) // 冷却内 → 不重复
 	if !cacheMissWarn.last["glm-5.3"].Equal(first) {
 		t.Fatal("冷却期内不应重复触发")
 	}
 
-	// 从未命中的模型（新模型首请求天然全 miss）不触发。
-	cacheMissWarn.noteCacheTokens("new-model", 5000, 0, 5000)
+	// 从未命中的会话（新会话首请求天然全 miss）不触发：旧实现会拿同模型别的会话的
+	// everHit 给它背书，那正是「新会话」被误报的机制。
+	fresh := obs("new-model", "conv-new", 5000, 0, 5000)
+	fresh.Acct = "acct-new" // 连账号都是新的：查不到任何可对照的上一轮
+	cacheMissWarn.noteAt(at.Add(3*time.Minute), fresh)
 	if !cacheMissWarn.last["new-model"].IsZero() {
-		t.Fatal("从未命中的模型不应触发")
+		t.Fatal("从未命中过的会话不应触发")
 	}
 	// 小前缀不触发。
-	cacheMissWarn.noteCacheTokens("glm-5.3", 500, 0, 500)
-	// miss 缺失（上游只回 hit=0、无 miss、无 prompt）不触发。
-	cacheMissWarn.noteCacheTokens("glm-5.3", 0, 0, 0)
+	cacheMissWarn.noteAt(at.Add(4*time.Minute), obs("glm-5.3", "conv-1", 500, 0, 500))
+	// prompt 缺失（上游只回 hit=0、无 miss、无 prompt）不触发、也不该写脏状态。
+	before := *cacheMissWarn.conv["conv:conv-1"]
+	cacheMissWarn.noteAt(at.Add(5*time.Minute), obs("glm-5.3", "conv-1", 0, 0, 0))
+	if got := cacheMissWarn.conv["conv:conv-1"]; got == nil || *got != before {
+		t.Fatalf("prompt 缺失不应覆盖上一轮状态：%+v（want %+v）", got, before)
+	}
 	// issue #170：显式 miss 极小（3/52703 = 99.99% 命中）不算「整段未命中」。
 	// 此前判据只看 hit>0，这组自相矛盾的字段（hit 缺席/为 0）会打出假告警。
-	cacheMissWarn.noteCacheTokens("gpt-6-luna", 52703, 52700, 3) // 先建立 everHit
-	cacheMissWarn.noteCacheTokens("gpt-6-luna", 52703, 0, 3)
+	cacheMissWarn.noteAt(at.Add(6*time.Minute), obs("gpt-6-luna", "conv-2", 52703, 52700, 3)) // 先建立命中
+	cacheMissWarn.noteAt(at.Add(7*time.Minute), obs("gpt-6-luna", "conv-2", 52703, 0, 3))
 	if !cacheMissWarn.last["gpt-6-luna"].IsZero() {
 		t.Fatal("显式 miss 极小（3/52703）不应触发整段未命中告警")
+	}
+	if got := len(cacheLogLines(buf)); got != 1 {
+		t.Fatalf("只应有第一条 WARN，实际 %d 行：%v", got, cacheLogLines(buf))
 	}
 }
