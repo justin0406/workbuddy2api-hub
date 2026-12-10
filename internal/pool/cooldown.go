@@ -209,6 +209,11 @@ func (p *Pool) Cooldown(uid string, kind CoolKind, d time.Duration, reason strin
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
+		// no_cooldown 只豁免软冷却：CoolHard 是「积分耗尽」这种确定性状态，
+		// 豁免它只会让每个请求都撞 402（见 entry.noCooldown 注释）。
+		if e.noCooldown && kind == CoolSoft {
+			return
+		}
 		now := time.Now()
 		// 软冷却不得缩短仍在生效的硬冷却（余额耗尽 → 次日 04:00）。与
 		// CooldownSoftRate 同一口径：硬冷却只能由新的硬冷却（更晚的重置时刻）或
@@ -246,6 +251,9 @@ func (p *Pool) CooldownSoftForModel(uid string, base time.Duration, resetAt time
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
+		if e.noCooldown {
+			return
+		}
 		now := time.Now()
 		if !resetAt.IsZero() {
 			// 有上游重置时间：模型级冷却**完整对齐上游墙钟**，不用 softRateMax 截断——
@@ -335,6 +343,9 @@ func (p *Pool) CooldownModelBusy(uid, model, reason string) {
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
 	if !ok {
+		return
+	}
+	if e.noCooldown {
 		return
 	}
 	now := time.Now()
@@ -567,6 +578,9 @@ func (p *Pool) CooldownSoftRate(uid string, base time.Duration, resetAt time.Tim
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
+		if e.noCooldown {
+			return
+		}
 		now := time.Now()
 		// 硬冷却优先：余额耗尽（CoolHard，通常到次日 04:00）是确定性损失，软限流
 		// （429）只是临时拥塞。并发请求里「先 402 后 429」的顺序很常见，若无条件

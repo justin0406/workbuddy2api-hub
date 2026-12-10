@@ -678,12 +678,18 @@ function renderAccounts(list) {
     // 「清冷却」只在真有冷却时出现：放在冷却文案正下方，运维看到「还要等 12m」
     // 的同时就能判断「这是误判」并一键清掉。不占动作列的固定槽位（那里是 7 列
     // grid，多一个按钮整列会错位）。账号级与模型级分两个入口，语义见 pool.ClearCooldown。
+    // 「免冷却」是常驻开关（不只在冷却时出现）：它的用途是**预防**——小池/单号部署下
+    // 一次抖动就会把所有号一起冷掉。开着时画成 primary，一眼能看出这号不参与冷却惩罚。
     const coolClear = (cool > 0
       ? '<button class="xs ghost" data-a="clear_cool" data-u="' + esc(s.uid) + '" title="清账号级冷却（含软退避计数与模型级独立冷却），不动禁用/暂停/熔断/降权">清冷却</button>'
       : '') +
       ((s.rate_limited_models || []).some(r => r && r.model)
       ? '<button class="xs ghost" data-a="clear_model_cool" data-u="' + esc(s.uid) + '" title="只清模型级独立冷却（6004 限流 / 11102 无此模型），账号级冷却保留">清模型冷却</button>'
-      : '');
+      : '') +
+      '<button class="xs ' + (s.no_cooldown ? 'primary' : 'ghost') + '" data-a="toggle_no_cool" data-u="' + esc(s.uid) + '" title="' +
+        (s.no_cooldown ? '已豁免软冷却（限流 / 模型繁忙）：失败照常记录但不再冷却。点击恢复。'
+                       : '豁免软冷却：失败照常记录但不再写冷却。小池/单号部署可避免一次抖动冻住整个池。硬冷却（积分耗尽）不受影响。') +
+        '">' + (s.no_cooldown ? '免冷却✓' : '免冷却') + '</button>';
     // 不可续期（issue #296）：上游已判死 refresh token，access token 一到期就再没有
     // 自动续期路径。与冷却/限流不同，它等不回来——必须在那天之前手工重登，所以要把
     // 到期倒计时直接写在行里，而不是让人自己去翻 auths 里的 JWT。
@@ -1217,6 +1223,12 @@ $('accBody').addEventListener('click', async ev => {
       if (!confirm('清除该账号的冷却（含软退避计数与模型级独立冷却）？\n不会解除禁用/暂停/熔断/连败降权——这些请用「解冻」或「恢复选号」。')) return;
       const r = await api('accounts/' + encodeURIComponent(u) + '/clear_cooldown', { method: 'POST' });
       toast(r.cleared ? '已清除冷却' : '本来就没有冷却', r.cleared ? 'ok' : 'warn');
+    } else if (a === 'toggle_no_cool') {
+      // 目标状态从按钮当前样式反推（primary = 已开）：这里拿不到账号 Status 对象，
+      // 而按钮本身就是渲染时按 s.no_cooldown 画出来的，读它比再取一份状态更省且不会错位。
+      const on = !b.classList.contains('primary');
+      await api('accounts/' + encodeURIComponent(u) + '/no_cooldown', { method: 'POST', body: JSON.stringify({ on }) });
+      toast(on ? '已开启免冷却（软冷却不再生效）' : '已关闭免冷却', 'ok');
     } else if (a === 'clear_model_cool') {
       const r = await api('accounts/' + encodeURIComponent(u) + '/clear_model_cooldowns', { method: 'POST' });
       toast(r.cleared > 0 ? '已清除 ' + r.cleared + ' 条模型级冷却' : '没有模型级冷却', r.cleared > 0 ? 'ok' : 'warn');

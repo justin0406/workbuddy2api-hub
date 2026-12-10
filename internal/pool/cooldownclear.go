@@ -78,3 +78,42 @@ func (p *Pool) ClearModelCooldowns(uid string) (bool, int) {
 	p.dirty.Store(true)
 	return true, n
 }
+
+// SetNoCooldown 设置账号是否豁免软冷却（限流 / 模型繁忙 / 不可用）。
+//
+// 打开时顺手清掉已生效的冷却：开关的语义是「这个号不该被时机判断挡住」，留着旧冷却
+// 等于「开了还是要等」。这与 cli2api 的 no_cooldown 同一取向，也是本仓
+// 「clear_cooldown 之后为什么还会冷」这类困惑的来源。
+//
+// 关闭时**不动**当前冷却（不主动补罚，也不清）：运维改回默认策略后，下一次真实失败
+// 照常写冷却；此刻若刚好在冷却中，那是它本来就该在的状态。
+//
+// 返回 (存在, 是否真的清掉了冷却)。硬冷却（积分耗尽）**不在本开关的清理范围**内——
+// 它不是时机判断，清了只会让请求反复撞 402（见 entry.noCooldown 注释）。
+func (p *Pool) SetNoCooldown(uid string, on bool) (bool, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byUID[uid]
+	if !ok {
+		return false, false
+	}
+	if e.noCooldown == on {
+		return true, false
+	}
+	e.noCooldown = on
+	cleared := false
+	if on && e.coolKind != CoolHard {
+		if !e.until.IsZero() || e.softStreak != 0 || len(e.modelCooldowns) > 0 {
+			cleared = true
+		}
+		e.until = time.Time{}
+		e.coolKind = 0
+		e.softStreak = 0
+		e.modelCooldowns = nil
+		if !e.disabled {
+			e.reason = ""
+		}
+	}
+	p.dirty.Store(true)
+	return true, cleared
+}

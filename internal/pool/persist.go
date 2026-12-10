@@ -219,6 +219,7 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 			disabledAt:               s.DisabledAt,
 			until:                    s.Until,
 			coolKind:                 s.CoolKind,
+			noCooldown:               s.NoCooldown,
 			successCount:             s.SuccessCount,
 			errTotal:                 errTotal,
 			lastErr:                  s.LastErr,
@@ -438,6 +439,7 @@ func stateOf(e *entry, now time.Time) stateAccount {
 		CreditsEarliestRemaining: e.creditsEarliestRemaining,
 		CreditsExpiryBuckets:     append([]ExpiryBucket(nil), e.expiryBuckets...),
 		ModelRules:               append([]string(nil), e.ruleIDs...),
+		NoCooldown:               e.noCooldown,
 	}
 	// 账号级冷却字段：仅禁用或仍在冷却时限内落盘（与熔断/降权同款惰性清洗）。
 	// 软冷却按墙钟到期、字段本身不清理，无条件落盘会让过期 reason 在 state.json 里

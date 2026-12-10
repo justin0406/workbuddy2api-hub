@@ -937,6 +937,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		Priority:             p.priorityOf(uid),
 		Share:                p.shareOf(uid),
 		Cooling:              now.Before(e.until) || now.Before(e.breakerUntil),
+		NoCooldown:           e.noCooldown,
 		SessionDeadFails:     e.sessionDeadFails,
 		RenewDead:            e.renewDead,
 		RenewDeadKind:        e.renewDeadKind,

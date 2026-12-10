@@ -130,9 +130,11 @@ type Status struct {
 	CreditsExpiryBuckets []ExpiryBucket `json:"credits_expiry_buckets,omitempty"`
 	// Priority / Share 账号级路由偏好（issue #62，config 里的 account_priority /
 	// account_share），0 = 未配置。透出来是为了让配置能自证生效：uid 打错时这里恒 0。
-	Priority      int       `json:"priority,omitempty"`
-	Share         float64   `json:"share,omitempty"`
-	Cooling       bool      `json:"cooling"`
+	Priority int     `json:"priority,omitempty"`
+	Share    float64 `json:"share,omitempty"`
+	Cooling  bool    `json:"cooling"`
+	// NoCooldown 该账号豁免软冷却（见 entry.noCooldown）。面板据此把开关画成「已开」。
+	NoCooldown    bool      `json:"no_cooldown,omitempty"`
 	CoolKind      string    `json:"cool_kind,omitempty"`
 	CoolRemaining int64     `json:"cool_remaining_sec,omitempty"`
 	Until         time.Time `json:"until,omitempty"`
@@ -295,9 +297,20 @@ type entry struct {
 	// 幂等拒绝（"今天已签到"）都算；statusOf 据此输出 CheckinDone 供面板按钮显示
 	// 签到/已签。持久化：跨重启不丢当日状态。
 	lastCheckinDay string
-	coolKind       CoolKind
-	until          time.Time // 冷却截止（即时冷却：CoolSoft 429 / CoolHard 余额耗尽）
-	disabled       bool
+	// noCooldown 该账号豁免**软**冷却（限流 / 模型繁忙 / 不可用）。
+	//
+	// 为什么需要它：小池 / 单号部署下，一次上游抖动触发的 15s 冷却会被
+	// softDurationLocked 抬到 30s 下限，于是「一次抖动」在客户端侧变成「一串
+	// 所有账号都在冷却」。打开本开关后这类失败照常记录、照常进台账，只是不再写冷却。
+	//
+	// 边界（刻意收窄）：**硬冷却不豁免**。CoolHard 是「积分耗尽」这种确定性状态，
+	// 不是对时机的判断——不冷却只会让每个请求都撞 402，还把健康度看坏。auth 类失败
+	// （12153 session dead / renew_dead）本来就不是冷却，走 Disable / MarkRenewDead，
+	// 与本开关无关。
+	noCooldown bool
+	coolKind   CoolKind
+	until      time.Time // 冷却截止（即时冷却：CoolSoft 429 / CoolHard 余额耗尽）
+	disabled   bool
 	// paused 暂停选号：与 disabled 正交。置位后退出选号候选（healthy 判否），
 	// 但保号任务遍历只按 Disabled 过滤，故 paused 号天然继续参与签到 / 活跃上报 /
 	// 保活 / 余额刷新。持久化（state.json），跨重启不丢。
@@ -631,8 +644,11 @@ type stateAccount struct {
 	CreditsTotal     int64   `json:"credits_total,omitempty"`
 	Disabled         bool    `json:"disabled"`
 	Paused           bool    `json:"paused,omitempty"`
-	Group            string  `json:"group,omitempty"`
-	Remark           string  `json:"remark,omitempty"`
+	// NoCooldown 该账号是否豁免软冷却（见 entry.noCooldown）。持久化：这是运维的
+	// 决策，重启后不该失忆——否则重启一次就悄悄恢复冷却，事故形态会诡异地复现。
+	NoCooldown bool   `json:"no_cooldown,omitempty"`
+	Group      string `json:"group,omitempty"`
+	Remark     string `json:"remark,omitempty"`
 	// ModelRules 该账号挂的模型规则 id（持久化；规则本体在 stateFile.ModelRules）。
 	ModelRules   []string  `json:"model_rules,omitempty"`
 	Reason       string    `json:"reason,omitempty"`

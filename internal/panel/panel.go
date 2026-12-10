@@ -366,6 +366,7 @@ func (p *Panel) routes() {
 	// pause+resume 或过重的 revive 绕开。
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/clear_cooldown", p.accountClearCooldown)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/clear_model_cooldowns", p.accountClearModelCooldowns)
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/no_cooldown", p.accountNoCooldown)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/disable", p.accountDisable)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/pause", p.accountPause)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/resume", p.accountResume)
@@ -1316,6 +1317,28 @@ func (p *Panel) accountClearModelCooldowns(w http.ResponseWriter, r *http.Reques
 		log.Printf("panel: clear_model_cooldowns uid=%s（清掉 %d 条模型级冷却）", uid, n)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "cleared": n})
+}
+
+// accountNoCooldown 开关该账号的「豁免软冷却」。
+//
+// 请求体 {"on": true|false}。打开时顺手清掉已生效的软冷却（语义见 pool.SetNoCooldown）：
+// 「开了还是要等」会让运维以为开关没生效。
+func (p *Panel) accountNoCooldown(w http.ResponseWriter, r *http.Request) {
+	uid := r.PathValue("uid")
+	var req struct {
+		On bool `json:"on"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json: 需要 {\"on\": true|false}")
+		return
+	}
+	exists, cleared := p.cfg.Pool.SetNoCooldown(uid, req.On)
+	if !exists {
+		writeErr(w, http.StatusNotFound, "account not found")
+		return
+	}
+	log.Printf("panel: no_cooldown uid=%s on=%v cleared=%v", uid, req.On, cleared)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "no_cooldown": req.On, "cleared": cleared})
 }
 
 // accountDisable 人工禁用（不再参与选号，需面板 revive 或重登恢复）。
