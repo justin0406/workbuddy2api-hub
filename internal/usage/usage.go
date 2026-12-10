@@ -238,6 +238,13 @@ func (r *Recorder) Add(now time.Time, realm, uid, model string, d Delta, ok bool
 	if model == "" {
 		model = "(unknown)"
 	}
+	// 入桶前归一到本地时区：读侧（Rollup / 查询 / 日志回读）一律用
+	// time.ParseInLocation(..., time.Local) 还原，写侧若带着别的时区的时间戳，
+	// 同一个物理时刻会落进不同的小时键——跨日边界上表现为「昨天的桶里出现今天的量」
+	// 或两份本该合并的记录被拆开。
+	// 当前 4 个调用点都传 time.Now()，所以这是防御性加固而非在修活跃缺陷；
+	// 但入参是公开 API 的一部分，交给调用方决定时区迟早会被误用。
+	now = now.Local()
 	scope := "h:" + now.Format(hourLayout)
 	key := scope + "|" + realm + "|" + uid + "|" + model + "|" + d.ModelRate
 
