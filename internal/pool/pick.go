@@ -48,8 +48,8 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 	defer p.mu.Unlock()
 	now := time.Now()
 	realmOK := func(e *entry) bool { return realm == "" || e.a.Realm() == realm }
-	// 不健康 / 在途占满 / 保留积分停牌：都不接单（判据统一在 Pool.selectable；
-	// reqModel 非空时用 healthyForModel 口径）。
+	// 不健康 / 在途占满 / TPM 到上限 / 保留积分停牌：都不接单（判据统一在
+	// Pool.selectable，含 TPM 滑动窗口；reqModel 非空时用 healthyForModel 口径）。
 	selectableOf := func(e *entry) bool { return realmOK(e) && p.selectable(e, now, reqModel) }
 	// floorBlocked 积分保底拦截判定（实现在 floorBlockedForRealmModel，与粘性路径共用）：
 	// 触底 + 收费（本地实测台账 或 上游目录倍率）即拦；免费/未知倍率不受限。
@@ -412,6 +412,9 @@ func (p *Pool) pickEarliestExpiryLocked(tried map[string]bool, now time.Time, re
 		}
 		if p.inFlightFull(e) {
 			continue
+		}
+		if p.tpmFull(e, now) {
+			continue // TPM 到上限：与在途占满同等判「号忙」，兜底路径也不许把它捞回来
 		}
 		exp := e.expiry(now)
 		if exp.IsZero() {

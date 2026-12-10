@@ -568,8 +568,14 @@ type Config struct {
 	} `json:"upstash"`
 
 	Pool struct {
-		MaxInFlight        int    `json:"max_in_flight"`        // 单账号最大在途请求数，0 = 不限
-		MaxInFlightGlobal  int    `json:"max_in_flight_global"` // global 域单账号在途上限（WAF 风控紧域压低并发），0 = 回落默认 2
+		MaxInFlight       int `json:"max_in_flight"`        // 单账号最大在途请求数，0 = 不限
+		MaxInFlightGlobal int `json:"max_in_flight_global"` // global 域单账号在途上限（WAF 风控紧域压低并发），0 = 回落默认 2
+		// MaxTPM / MaxTPMGlobal 单账号每分钟 Token 数上限（最近 60 秒滑动窗口，事后按
+		// 上游返回的真实 token 数记账，见 internal/pool/tpm.go）；0 = 不限（默认）。
+		// 两档各管各的域、**不互相回落**：国际版显式写 0 就是「不限」，回落国内档会把
+		// 没设限悄悄变成设限。运行态、不持久化：重启后从零记起。
+		MaxTPM             int64  `json:"max_tpm"`              // 国内版单账号每分钟 Token 上限，0 = 不限
+		MaxTPMGlobal       int64  `json:"max_tpm_global"`       // 国际版单账号每分钟 Token 上限，0 = 不限
 		BreakerThreshold   int    `json:"breaker_threshold"`    // 连续失败次数触发熔断，默认 3
 		BreakerCooldown    string `json:"breaker_cooldown"`     // 基础熔断时长，默认 "30m"
 		BreakerCooldownMax string `json:"breaker_cooldown_max"` // 指数退避封顶，默认 "6h"
@@ -1520,6 +1526,14 @@ func (c *Config) normalize() error {
 	// global 在途分档：0/负数视为未设置回落默认 2（WAF 403 修复 P1-1）。
 	if c.Pool.MaxInFlightGlobal <= 0 {
 		c.Pool.MaxInFlightGlobal = 2
+	}
+	// TPM 上限：负值非法归零（0 = 不限是合法值，不能像 max_in_flight_global 那样回落
+	// 默认——「没配」必须等于「不限」，否则新部署会被凭空限流）。
+	if c.Pool.MaxTPM < 0 {
+		c.Pool.MaxTPM = 0
+	}
+	if c.Pool.MaxTPMGlobal < 0 {
+		c.Pool.MaxTPMGlobal = 0
 	}
 	if c.Pool.IdleWeightPerHour <= 0 {
 		c.Pool.IdleWeightPerHour = 0.5

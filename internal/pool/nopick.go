@@ -19,7 +19,7 @@ type NoPick struct {
 	Disabled     int // 已禁用
 	Cooling      int // 账号级冷却（模型级冷却走 model_blocked，不在此处）
 	RulesBlocked int // 被 model_rules 挡住（人工规则，不自愈，不是冷却）
-	InFlightFull int // 在途名额占满（pool.max_in_flight）
+	InFlightFull int // 在途名额占满（pool.max_in_flight）或每分钟 Token 到上限（pool.max_tpm）
 	Reserve      int // 保留积分停牌（pool.reserve_credits，默认 10）
 	Floor        int // 积分保底（pool.credit_floor，默认 0 = 关闭）
 	Tried        int // 本次请求已试过（MaxRotate 轮转）
@@ -57,7 +57,9 @@ func (p *Pool) NoPickForRealm(model, realm string, tried map[string]bool) NoPick
 			n.Disabled++
 		case e.paused:
 			n.Paused++
-		case p.inFlightFull(e):
+		case p.inFlightFull(e) || p.tpmFull(e, now):
+			// TPM 到上限与在途占满归同一类：两者对调用方都是「号忙，等一会就好」
+			// （窗口会自己滑出），不该混进需要人工处置的额度见底/封禁分支。
 			n.InFlightFull++
 		case p.reserveBlocked(e, p.modelFreeOf(e, model)):
 			n.Reserve++

@@ -2142,6 +2142,14 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
                 <input name="breaker_threshold" type="number" min="1" placeholder="3"></label>
             </div>
             <div class="grid3">
+              <label class="fld"><span class="lb">单账号每分钟 Token 上限</span>
+                <input name="max_tpm" type="number" min="0" placeholder="0">
+                <span class="hint">国内版；最近 60 秒滑动窗口，0 = 不限</span></label>
+              <label class="fld"><span class="lb">国际版每分钟 Token 上限</span>
+                <input name="max_tpm_global" type="number" min="0" placeholder="0">
+                <span class="hint">global 域；与国内档各管各的，不互相回落</span></label>
+            </div>
+            <div class="grid3">
               <label class="fld"><span class="lb">软限流冷却基数</span>
                 <input name="soft_rate" placeholder="600s"></label>
               <label class="fld"><span class="lb">软冷却退避上限</span>

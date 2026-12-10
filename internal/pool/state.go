@@ -451,6 +451,9 @@ func (p *Pool) RecordTokenUsage(uid string, delta TokenUsageDelta) {
 	usage := &e.tokenUsage
 	usage.RequestCount++
 	usage.LastUsedAt = time.Now()
+	// TPM 滑动窗口记账（tpm.go）：用上游返回的真实 token 数事后记账，失败请求无观测
+	// 不虚扣；上限关闭（0 = 不限）时 noteTPM 内部直接返回，零分配。
+	p.noteTPM(e, delta)
 	if delta.Model != "" {
 		usage.LastModel = delta.Model
 	}
@@ -504,8 +507,10 @@ func (p *Pool) AuthByUID(uid string) *auth.Auth {
 	return nil
 }
 
-// AvailableUIDs 返回当前 healthy 且未占满在途名额的账号 UID 列表（按 UID 排序，稳定输出）。
-// 供会话粘性路由（internal/session）做快路径命中校验 + 双段分配；无可用返回空切片。
+// AvailableUIDs 返回当前 healthy、未占满在途名额且未达每分钟 Token 上限的账号 UID 列表
+// （按 UID 排序，稳定输出）。TPM 与「在途占满」同口径：不列入的号，Pick 也一定选不到
+// （否则粘性会绑上一个必然选不中的号）。供会话粘性路由（internal/session）做快路径命中
+// 校验 + 双段分配；无可用返回空切片。
 func (p *Pool) AvailableUIDs() []string {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -515,7 +520,7 @@ func (p *Pool) AvailableUIDs() []string {
 		if !e.healthy(now) {
 			continue
 		}
-		if p.inFlightFull(e) {
+		if p.inFlightFull(e) || p.tpmFull(e, now) {
 			continue
 		}
 		uids = append(uids, uid)
@@ -536,7 +541,7 @@ func (p *Pool) AvailableUIDsForModel(model string) []string {
 		if !e.healthyForModel(now, model) {
 			continue
 		}
-		if p.inFlightFull(e) {
+		if p.inFlightFull(e) || p.tpmFull(e, now) {
 			continue
 		}
 		uids = append(uids, uid)
@@ -695,7 +700,9 @@ func (p *Pool) RealmHealth(realm string) RealmHealth {
 			h.Cooling++
 		default:
 			h.Healthy++
-			if p.inFlightFull(e) {
+			// 满载口径：在途占满 **或** 每分钟 Token 到上限（TPM）——两者对选号是同一条
+			// 「号忙」判据，观测面必须同口径，否则 /status 会显示「还有可用号」而 chat 503。
+			if p.inFlightFull(e) || p.tpmFull(e, now) {
 				h.InFlightFull++
 			}
 		}
@@ -807,10 +814,13 @@ func (p *Pool) sharePoolLocked(cands []*entry) []*entry {
 }
 
 // selectable 选号判据（调用方须持锁）：健康（model 非空走 6004 模型豁免口径）+
-// 未占满在途 + 未因保留积分停牌（免费档豁免，见 modelFreeOf）。选号入口统一走这里，
-// 「不可选」的 policy 只此一处。
+// 未占满在途 + 未达每分钟 Token 上限（TPM 滑动窗口，tpm.go）+ 未因保留积分停牌
+// （免费档豁免，见 modelFreeOf）。选号入口统一走这里，「不可选」的 policy 只此一处。
+//
+// 变异判据：把 `p.tpmFull(e, now)` 从下面这行删掉 → TestTPMSelectionPaths 里
+// 「正常 pick / 粘性 PickByUIDForModel 都必须跳过 TPM 到上限的号」两条断言必红。
 func (p *Pool) selectable(e *entry, now time.Time, model string) bool {
-	if p.inFlightFull(e) || p.reserveBlocked(e, p.modelFreeOf(e, model)) {
+	if p.inFlightFull(e) || p.tpmFull(e, now) || p.reserveBlocked(e, p.modelFreeOf(e, model)) {
 		return false
 	}
 	if model != "" {
@@ -827,9 +837,11 @@ func (p *Pool) ServableNow() bool {
 	return p.ServableForRealm("")
 }
 
-// ServableForRealm 报告某 realm 是否可服务：存在至少一个该 realm 的 healthy 且未占满在途名额的账号。
-// 与 ServableNow 同口径（healthy 或模型豁免、排除 inFlightFull），仅叠加 Realm()==realm 谓词。
-// realm=="" 退化为 ServableNow（现状语义）。供 /healthz 按 realm 暴露 CN/global 各自可达性。
+// ServableForRealm 报告某 realm 是否可服务：存在至少一个该 realm 的 healthy、未占满在途
+// 名额且未达每分钟 Token 上限（TPM）的账号。
+// 与 ServableNow 同口径（healthy 或模型豁免、排除 inFlightFull 与 tpmFull），仅叠加
+// Realm()==realm 谓词。realm=="" 退化为 ServableNow（现状语义）。供 /healthz 按 realm
+// 暴露 CN/global 各自可达性。
 func (p *Pool) ServableForRealm(realm string) bool {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -838,7 +850,8 @@ func (p *Pool) ServableForRealm(realm string) bool {
 		if realm != "" && e.a.Realm() != realm {
 			continue
 		}
-		if p.inFlightFull(e) {
+		// TPM 与在途占满同口径：漏了它就会出现「healthz 报 200、chat 却 503」的裂缝。
+		if p.inFlightFull(e) || p.tpmFull(e, now) {
 			continue
 		}
 		if p.reserveBlocked(e, false) {
@@ -854,14 +867,15 @@ func (p *Pool) ServableForRealm(realm string) bool {
 	return false
 }
 
-// SlotWaitForRealm 报告「此刻选不到号**只是**因为号都在途占满」：本域存在对该模型
-// 健康（未冷却/未停牌/未手动关闭）的账号，只是名额已满。这与「号在冷却」不同——
-// 后者要等到已知的解封时刻，前者只要有一个在途请求收尾就好，通常几十毫秒到几秒。
-// 调用方据此决定「等一个名额」还是直接 503（issue #117：两号池里一号撞 6004 锁模型后
-// 只剩 3 个名额，第 4 个并发请求必然 503，而它只差几百毫秒就有名额）。
+// SlotWaitForRealm 报告「此刻选不到号**只是**因为号都忙（在途占满或每分钟 Token 到上限）」：
+// 本域存在对该模型健康（未冷却/未停牌/未手动关闭）的账号，只是名额已满或 TPM 窗口已满。
+// 这与「号在冷却」不同——后者要等到已知的解封时刻，前者只要有一个在途请求收尾、或窗口
+// 里最早的样本滑出 60 秒就好。调用方据此决定「等一个名额」还是直接 503（issue #117：
+// 两号池里一号撞 6004 锁模型后只剩 3 个名额，第 4 个并发请求必然 503，而它只差几百毫秒）。
 //
-// 只看 in-flight：health 成立与否由 healthyForModel 判（已含 disabled/paused/手动停牌/
-// 模型冷却）。积分保底/保留积分挡住的号返回 false —— 等下去不会变好，不该让请求干耗。
+// 只看 in-flight 与 TPM：health 成立与否由 healthyForModel 判（已含 disabled/paused/
+// 手动停牌/模型冷却）。积分保底/保留积分挡住的号返回 false —— 等下去不会变好，不该让
+// 请求干耗。TPM 与在途同口径：漏了它，满 TPM 的号会让请求直接 503 而不是排队等窗口滑出。
 func (p *Pool) SlotWaitForRealm(model, realm string) bool {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -873,7 +887,7 @@ func (p *Pool) SlotWaitForRealm(model, realm string) bool {
 		if !e.healthyForModel(now, model) {
 			continue
 		}
-		if p.inFlightFull(e) && !p.reserveBlocked(e, p.modelFreeOf(e, model)) {
+		if (p.inFlightFull(e) || p.tpmFull(e, now)) && !p.reserveBlocked(e, p.modelFreeOf(e, model)) {
 			return true
 		}
 	}

@@ -110,7 +110,9 @@ func (p *Pool) ModelLockView() []ModelLockRow {
 			if e.a.Realm() != realm {
 				continue
 			}
-			if e.healthyForModel(now, model) && !p.inFlightFull(e) {
+			// TPM 与在途占满同口径：模型锁池视图的「可用数」必须等于真正选得到的号数，
+			// 否则面板显示 partial 而 chat 实际 503。
+			if e.healthyForModel(now, model) && !p.inFlightFull(e) && !p.tpmFull(e, now) {
 				row.Servable++
 			}
 		}

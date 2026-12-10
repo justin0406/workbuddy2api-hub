@@ -50,7 +50,7 @@ func (p *Pool) AvailableUIDsForRealm(realm string) []string {
 		if !e.healthy(now) {
 			continue
 		}
-		if p.inFlightFull(e) {
+		if p.inFlightFull(e) || p.tpmFull(e, now) {
 			continue
 		}
 		uids = append(uids, uid)
@@ -79,7 +79,7 @@ func (p *Pool) WeightedAvailableUIDsForModelRealm(model, realm string) []string 
 		if !e.healthyForModel(now, model) {
 			continue
 		}
-		if p.inFlightFull(e) {
+		if p.inFlightFull(e) || p.tpmFull(e, now) {
 			continue
 		}
 		uids = append(uids, uid)
@@ -115,7 +115,7 @@ func (p *Pool) AvailableUIDsForModelRealm(model, realm string) []string {
 		if !e.healthyForModel(now, model) {
 			continue
 		}
-		if p.inFlightFull(e) {
+		if p.inFlightFull(e) || p.tpmFull(e, now) {
 			continue
 		}
 		uids = append(uids, uid)

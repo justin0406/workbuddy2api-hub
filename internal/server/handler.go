@@ -3248,10 +3248,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 「过载，稍后重试」语义，客户端会照着头退避而不是盲目 4 连击。
 	// shortcut: Retry-After 固定 5s，不按实际在途时长估算；持续撞满说明并发上限偏小，
 	// 该调 pool.max_in_flight，而不是等这一秒。
+	//
+	// noPick.InFlightFull 现在同时承载「在途占满」与「每分钟 Token 到上限（TPM）」
+	// （见 internal/pool/nopick.go 的 case 注释）——两者对调用方是同一类「号忙，等一会
+	// 就好」，所以文案必须同时点名两个 knob，否则运维照着 hint 只调 max_in_flight
+	// 会发现毫无作用。
 	if code == "no_healthy_account" && onlyInFlightFull(noPick) {
 		status, code = http.StatusTooManyRequests, "pool_busy"
-		msg = "all accounts are busy with in-flight requests; retry after a short wait"
-		hint = fmt.Sprintf("pool_busy: %d account(s) at max in-flight (pool.max_in_flight); the accounts themselves are fine", noPick.InFlightFull)
+		msg = "all accounts are busy (in-flight slots or per-minute token limit); retry after a short wait"
+		hint = fmt.Sprintf("pool_busy: %d account(s) busy — at max in-flight (pool.max_in_flight) or at per-minute token limit (pool.max_tpm); the accounts themselves are fine", noPick.InFlightFull)
 		retryAfterSec = poolBusyRetryAfterSec
 		quota, quotaCode = false, 0
 	}

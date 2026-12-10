@@ -113,6 +113,14 @@ type Pool struct {
 	// modelQuotaSkipPercent 上游 usage.quota 的「已用百分比」阈值（#305，0 = 关闭）。
 	// 达到阈值就把该 (账号, 模型) 停车到窗口重置时刻——比等 6004 撞墙早一步。
 	modelQuotaSkipPercent int
+	// maxTPM / maxTPMGlobal 单账号每分钟 Token 数上限（滑动窗口，见 tpm.go）；
+	// 0 = 不限。国内版与国际版**各管各的域、不互相回落**（与 maxInFlightGlobal 的
+	// 回落语义相反，理由见 tpmLimit）。运行态、不持久化：重启后从零记起。
+	maxTPM       int64
+	maxTPMGlobal int64
+	// tpm 各账号最近 60 秒的 token 样本表（uid → 计数器，懒建）。
+	// 只在开着上限时写入；账号移出池后由 noteTPM 惰性清扫。运行态，不持久化。
+	tpm map[string]*tpmCounter
 	// accountPriority 账号优先级（uid → 正整数，小 = 先消耗；SetAccountPriority 注入）。
 	// issue #62：配了的账号构成「先烧层」——层内有号可用时未配置的号一律不接单，
 	// 等价于「先把这批号的余额烧完，再换下一批」。硬过滤而非排序：排序只改抽签次序，
@@ -436,6 +444,26 @@ func (p *Pool) SetMaxInFlightGlobal(n int) {
 	defer p.mu.Unlock()
 	if n >= 0 {
 		p.maxInFlightGlobal = n
+	}
+}
+
+// SetMaxTPM 注入国内版单账号每分钟 Token 数上限（config pool.max_tpm）；0 = 不限。
+// 负值保留原值（与 SetMaxInFlight 同风格：非法值不该把正在生效的上限清掉）。
+func (p *Pool) SetMaxTPM(n int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if n >= 0 {
+		p.maxTPM = n
+	}
+}
+
+// SetMaxTPMGlobal 注入国际版单账号每分钟 Token 数上限（config pool.max_tpm_global）；
+// 0 = 不限。负值保留原值。两档各管各的域，不互相回落（见 tpmLimit）。
+func (p *Pool) SetMaxTPMGlobal(n int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if n >= 0 {
+		p.maxTPMGlobal = n
 	}
 }
 

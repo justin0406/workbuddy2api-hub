@@ -58,6 +58,27 @@ func TestConfigExampleIsValid(t *testing.T) {
 	if !c.Features.LoginBindProxy {
 		t.Error("features.login_bind_proxy 示例值应为 true（默认开启）")
 	}
+	// pool.max_tpm / max_tpm_global（单账号每分钟 Token 上限）：示例必须可见且为 0
+	// （= 不限，零变化）。键缺失时用户无从发现这个闸门；而示例值若非 0，cp 出来的
+	// 新部署会被凭空限流。
+	if c.Pool.MaxTPM != 0 || c.Pool.MaxTPMGlobal != 0 {
+		t.Errorf("pool.max_tpm / max_tpm_global 示例值应均为 0（不限），得到 %d / %d",
+			c.Pool.MaxTPM, c.Pool.MaxTPMGlobal)
+	}
+	// 上面按值判不出「键缺失」与「显式写 0」的区别（两者解析后都是 0），所以再查一次
+	// 原始 JSON 的键存在性——这个闸门对用户不可见的话，运维遇到「号一直选不到」时
+	// 根本想不到还有 TPM 这条路。
+	var rawObj struct {
+		Pool map[string]json.RawMessage `json:"pool"`
+	}
+	if err := json.Unmarshal(raw, &rawObj); err != nil {
+		t.Fatalf("解析原始 JSON 的 pool 段: %v", err)
+	}
+	for _, k := range []string{"max_tpm", "max_tpm_global"} {
+		if _, ok := rawObj.Pool[k]; !ok {
+			t.Errorf("config.example.json 的 pool 段缺 %q 键——用户无从发现这个闸门", k)
+		}
+	}
 	// features.three_d_enabled / three_d_temp_tokens / three_d_auto_token：3D 默认关闭，
 	// 凭证表必须可见（空对象即可），否则用户既不知道有开关、也不知道凭证配在哪；
 	// 自动签发默认 true，示例必须显式体现（缺省行为要让用户看得到）。
