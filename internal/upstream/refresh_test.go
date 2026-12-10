@@ -269,3 +269,70 @@ func TestRefreshPanicReleasesWaiters(t *testing.T) {
 		t.Fatal("waiter hung after leader panic")
 	}
 }
+
+// 上游 200 但把旧凭据原样吐回 ⇒ 必须判失败，不能当成功写回。
+//
+// 现场：假成功会让调用方拿已失效的 token 继续撞 401，连吃几轮后把好号误判成需要
+// 重登；而且 finish() 只在 res.err == nil 时写 c.renewed，假成功还会把 60s 宽限
+// 缓存污染成「刚刷新成功」。
+//
+// 变异判据：删掉 doRefresh 里的 refresh_not_advanced 判据，本用例红。
+func TestRefreshNotAdvancedIsFailure(t *testing.T) {
+	withRefreshGrace(t, 60*time.Second)
+
+	var calls atomic.Int32
+	c := testClient(func(r *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		// 上游原样吐回：AT 就是发出去的那个，RT 不带（= 保持旧值）。
+		return jsonResp(200, `{"code":0,"msg":"ok","data":{"accessToken":"at","expiresIn":3600}}`), nil
+	})
+
+	a := refreshAuth("u1", "r1", time.Minute) // AccessToken 恒为 "at"
+	err := c.RefreshToken(a)
+	if err == nil {
+		t.Fatal("假成功必须报错，不能当成功")
+	}
+	if !strings.Contains(err.Error(), "refresh_not_advanced") {
+		t.Fatalf("err=%v want refresh_not_advanced", err)
+	}
+	// 凭据不能被「写回」成任何东西（本来也没变，但断言 ExpiresAt 没被推进）。
+	if a.AccessToken != "at" || a.RefreshToken != "r1" {
+		t.Fatalf("凭据被改动：%q/%q", a.AccessToken, a.RefreshToken)
+	}
+	// 假成功不得进 60s 宽限缓存：否则下一次按需刷新会复用这个「成功」结果。
+	if _, ok := c.renewed[refreshKey(a, "r1")]; ok {
+		t.Fatal("假成功不该进宽限缓存")
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("upstream refresh calls=%d want 1", got)
+	}
+}
+
+// 反例：AT 换了（哪怕 RT 没换）就是真成功，必须正常写回。
+// 只看 AT 不动就判失败是过严的——协议不保证每次都换 RT。
+func TestRefreshAdvancedWithSameRTIsSuccess(t *testing.T) {
+	c := testClient(func(r *http.Request) (*http.Response, error) {
+		return jsonResp(200, `{"code":0,"msg":"ok","data":{"accessToken":"newat","refreshToken":"r1","expiresIn":3600}}`), nil
+	})
+	a := refreshAuth("u1", "r1", time.Minute)
+	if err := c.RefreshToken(a); err != nil {
+		t.Fatalf("AT 已换应算成功：%v", err)
+	}
+	if a.AccessToken != "newat" || a.RefreshToken != "r1" {
+		t.Fatalf("tokens=%q/%q want newat/r1", a.AccessToken, a.RefreshToken)
+	}
+}
+
+// 反例：AT 相同但 RT 换了也算换发（上游保留 AT 只轮换 RT 的形态），必须当成功。
+func TestRefreshAdvancedWithNewRTIsSuccess(t *testing.T) {
+	c := testClient(func(r *http.Request) (*http.Response, error) {
+		return jsonResp(200, `{"code":0,"msg":"ok","data":{"accessToken":"at","refreshToken":"newrt","expiresIn":3600}}`), nil
+	})
+	a := refreshAuth("u1", "r1", time.Minute)
+	if err := c.RefreshToken(a); err != nil {
+		t.Fatalf("RT 已换应算成功：%v", err)
+	}
+	if a.AccessToken != "at" || a.RefreshToken != "newrt" {
+		t.Fatalf("tokens=%q/%q want at/newrt", a.AccessToken, a.RefreshToken)
+	}
+}

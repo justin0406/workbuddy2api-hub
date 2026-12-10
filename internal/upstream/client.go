@@ -1783,6 +1783,28 @@ func (c *Client) doRefresh(a *auth.Auth, rtSnapshot string) *refreshResult {
 			at:  time.Now(),
 		}
 	}
+	// 假成功判据：上游 200 但把**旧凭据原样吐回**（AT 与发出去的一致、RT 也没换）。
+	// 这种响应不能当成功——写回后凭据一字未变，调用方会拿已失效的 token 继续撞 401，
+	// 连吃几轮后把好号误判成需要重登。上面 1697-1699 的注释只堵了「强制刷新吃 60s
+	// 宽限」这条路（缓存命中），这里堵的是「真的问了上游、上游却没换发」这条路。
+	//
+	// 判据取「AT 与 RT 都没动」而不是「AT 没动」：上游换发时 RT 也可能保持不变
+	// （实测 R-D 响应恒带新 RT，但协议上不保证），只看 AT 会把「AT 未轮换但 RT 已换」
+	// 的合法响应误判成假成功。
+	//
+	// 刻意**不**包装成 *Error{Kind: ErrSessionDead}：假成功只是「RT 链路没被证明复活」，
+	// 不等于「上游判死」。按 ErrSessionDead 走会进 keepalive 的 MarkRenewDead /
+	// NoteSessionDead 分支，把可能只是上游缓存层的抖动变成面板上的「不可续期」甚至禁用。
+	// 返回普通 error 的后果是：keepalive 打 WARN、不清 session-dead 计数、不进 60s
+	// 宽限缓存（finish 只在 res.err == nil 时写 c.renewed）——旧 AT 继续用，真失效时
+	// 由 chat 侧 401 那条正常路径判死。
+	if tok.AccessToken == hdrSnapshot.AccessToken &&
+		(tok.RefreshToken == "" || tok.RefreshToken == rtSnapshot) {
+		return &refreshResult{
+			err: fmt.Errorf("refresh_not_advanced: upstream returned the same credentials — refresh token not proven alive"),
+			at:  time.Now(),
+		}
+	}
 	res := &refreshResult{
 		accessToken:  tok.AccessToken,
 		refreshToken: tok.RefreshToken,
