@@ -53,9 +53,13 @@ func (h *Handler) responses(w http.ResponseWriter, r *http.Request) {
 	// 的积分闸之前：闸要提前到这里，否则到顶后仍会白出一张图，对话那一步才被拒、图丢了。
 	ctx := r.Context()
 	if meta.imageTool {
-		if !h.admitBudget(rw) {
+		t, ok := h.admitBudget(rw)
+		if !ok {
 			return
 		}
+		// 出图这一步的预留挂到整个请求结束（defer 在本函数返回时才跑，对话就在本函数里）：
+		// 真正的 credit 由对话收口处的 chatStat.done() 走 add 记账，这里只负责退还预留。
+		defer h.budget.settle(t, 0, false)
 		// 已经放行：出图会把累计推高，对话一步不能再按新累计把整个请求拒掉（见 budgetAdmittedKey）。
 		ctx = context.WithValue(ctx, budgetAdmittedKey{}, true)
 	}

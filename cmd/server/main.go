@@ -790,6 +790,10 @@ func main() {
 		BusyRetry:   cfg.Features.BusyRetry,
 		BusyWaitMax: time.Duration(cfg.Features.BusyWaitSeconds) * time.Second,
 	})
+	// 当日积分闸落盘：状态与主 state 同目录（生产上 quota_scan.json / balance_history.json
+	// 都这么落，不新增配置项）。恢复失败只记日志、按无历史继续，不阻塞启动；
+	// 后台 1s 节流 flush，关停路径再强制落一次（见 budget_persist.go）。
+	gw.SetBudgetState(stateSibling(cfg.StateFile, "budget.json"))
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -909,7 +913,8 @@ func main() {
 	go func() {
 		defer close(shutdownDone)
 		<-ctx.Done()
-		p.Flush() // 信号触发：先落盘再做优雅停机
+		p.Flush()        // 信号触发：先落盘再做优雅停机
+		gw.FlushBudget() // 积分闸同理：在途请求还会结算，先把此刻的当日累计写下去
 		// 在途请求排干窗口可配（server.shutdown_timeout，缺省 30s）：长流式 SSE
 		// 合法时长可达分钟级，固定 5s 必然把在途请求掐成连接重置；超时不再静默。
 		shutdownTimeout := cfg.ShutdownTimeoutDur
@@ -921,6 +926,8 @@ func main() {
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			log.Printf("WARN: 优雅关停未在 %s 内完成，在途请求被放弃: %v", shutdownTimeout, err)
 		}
+		// 排干之后再写一次并停掉后台 flush：在排干窗口里结算的 credit 不会丢。
+		gw.CloseBudget()
 	}()
 
 	if warn := insecureKeyWarning(cfg.Listen, cfg.APIKey); warn != "" {
@@ -928,7 +935,8 @@ func main() {
 	}
 	log.Print(listenBanner(cfg.Listen, loadedFrom, cfg.APIKey))
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		p.Flush() // 监听失败时信号路径不会跑：这里同样兜底落盘再退
+		p.Flush()        // 监听失败时信号路径不会跑：这里同样兜底落盘再退
+		gw.CloseBudget() // 积分闸同上：停后台 flush 并写最后一次
 		log.Fatalf("http: %v", err)
 	}
 	if ctx.Err() != nil {

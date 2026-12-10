@@ -1194,22 +1194,30 @@ func cachedModelsSnapshot() []upstream.ModelInfo {
 	return dynamicModelsCache.ids
 }
 
-// admitBudget 过积分闸，拒绝时已写出错误响应并返回 false。chatCompletions 与「出图先于
-// 对话」的 Responses 入口共用，两处的拒绝形状必须一致。
-func (h *Handler) admitBudget(w http.ResponseWriter) bool {
-	ok, why := h.budget.admit()
+// admitBudget 过积分闸并预留额度，拒绝时已写出错误响应并返回 false。chatCompletions
+// 与「出图先于对话」的 Responses 入口共用，两处的拒绝形状必须一致。
+//
+// 放行时返回的 ticket **必须**由调用方无条件释放（defer settle(t,0,false)）：
+// 真正的 credit 到请求结束才由 chatStat.done() 走 add 记账，这里只负责把预留退掉；
+// 漏掉任何一条返回路径，pending 就永远占着额度，闸会自己锁死自己。
+func (h *Handler) admitBudget(w http.ResponseWriter) (*budgetTicket, bool) {
+	t, ok, why := h.budget.admit()
 	if ok {
-		return true
+		return t, true
 	}
 	used, limit, _, _ := h.budget.snapshot()
+	// 带在途预留：预留也算额度，只报 used 会出现「used 80.00 of 100.00 却被拒」的
+	// 假故障——那 20 分正被并发中的请求占着。
+	pending, _ := h.budget.budgetInflight()
 	code, msg := "daily_budget_exceeded", fmt.Sprintf(
-		"daily credit budget exhausted (used %.2f of %.2f, resets at 00:00 CST)", used, limit)
+		"daily credit budget exhausted (used %.2f of %.2f, %.2f reserved in flight, resets at 00:00 CST)",
+		used, limit, pending)
 	if why != "" {
 		// 快速闸的拒因自带可读说明，别和「当日用光」混成一句话
 		code, msg = "credit_guard_tripped", why
 	}
 	writeOpenAIError(w, http.StatusTooManyRequests, code, msg)
-	return false
+	return nil, false
 }
 
 // budgetAdmittedKey 上游入口（/v1/responses 的托管出图）已经过了积分闸：同一请求后面的对话环节不再判。
@@ -1223,8 +1231,16 @@ type budgetAdmittedKey struct{}
 // 模型锁、请求记录里本来就另有各存的字段，不属于 model_eff 的职责。
 
 func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
-	if admitted, _ := r.Context().Value(budgetAdmittedKey{}).(bool); !admitted && !h.admitBudget(w) {
-		return
+	// 已 admitted 的请求不再预留第二次（上游入口为出图已经放过一次，见 budgetAdmittedKey）：
+	// 同一请求预留两份，等于凭空吃掉一个并发坑位。
+	if admitted, _ := r.Context().Value(budgetAdmittedKey{}).(bool); !admitted {
+		t, ok := h.admitBudget(w)
+		if !ok {
+			return
+		}
+		// 兜底释放预留：credit 由 chatStat.done() 的 add 记账，这里只保证任何返回
+		// 路径（早退、写响应失败、panic 展开）都不会把 ticket 漏还。
+		defer h.budget.settle(t, 0, false)
 	}
 	// 客户端 IP 提取（按请求传递到 ChatStream，不透传时 upstream 侧忽略）；
 	// 消除早年共享字段方案的并发交叉污染（issue：ClientIP 竞态）。

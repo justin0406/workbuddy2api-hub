@@ -1,5 +1,6 @@
 // budget.go 积分闸：当日累计上限 + 突发积分 + 连续低缓存率。
-// 只加观测到的 usage.credit（缺失≠0）。按 CST 自然日惰性归零，进程内不落盘。
+// 只加观测到的 usage.credit（缺失≠0）。按 CST 自然日惰性归零；当日累计落盘
+// （见 budget_persist.go），重启后接着算，不让「重启一次」变成一份新额度。
 package server
 
 import (
@@ -20,6 +21,13 @@ const (
 	budgetBurstWindow = 5 * time.Minute
 	budgetCacheStreak = 5
 	budgetCacheCool   = 60 * time.Second
+
+	// budgetReserveKeep 预留额 EWMA 的旧值权重。0.8 => 约 5 轮跟到新量级：
+	// 够快，又不至于被单次异常扣费带飞。
+	budgetReserveKeep = 0.8
+	// budgetReserveDiv 冷启动预留额 = limit/budgetReserveDiv。上限 100 时按
+	// 单请求 10 分预留，正好容纳 10 个并发大请求；有观测后交给 EWMA 逼近真实值。
+	budgetReserveDiv = 10
 )
 
 // budgetSample 一次已观测扣费，供突发窗口求和。
@@ -28,12 +36,36 @@ type budgetSample struct {
 	credit float64
 }
 
+// budgetTicket 一次 admit 的预留凭据。
+//
+// amount 是放行时按 reserve 预留的积分；day 是放行时的日键——跨日结算时这张票
+// 属于昨天，而 rollLocked 已经把 pending 清零，settle 必须按 day 跳过退款，
+// 否则 pending 会被扣成负数、把后面的预留额度凭空放大。
+//
+// once 保证同一张票只退一次：调用方用 defer settle(t,0,false) 兜底，正常路径
+// 也可能结算一次，重复 settle 不能把 pending 扣两次。
+type budgetTicket struct {
+	amount float64
+	day    string
+	once   sync.Once
+}
+
 type dailyBudget struct {
 	mu       sync.Mutex
 	limit    float64
 	day      string
 	used     float64
 	rejected int64
+
+	// pending 已放行但未结算的预留额之和；reserve 单次请求的预留额（自学习 EWMA）。
+	//
+	// 为什么需要：used 只在请求结束时由 chatStat.done() 记账，N 个并发大上下文
+	// 请求会同时看见 used<limit 而全部放行，结算时把当日上限打穿（单请求 20+
+	// 积分、上限 100 时 10 个并发就到 200）。admit 在同一把锁内把「判 used+pending」
+	// 与「pending += reserve」做成一步，放行额度从此是硬的；精度只影响「卡得准不准」，
+	// 不再影响「会不会打穿」。
+	pending float64
+	reserve float64
 
 	// 突发积分闸：budgetBurstWindow 内累计 credit 达到 burstLimit 即拒（0=关）。
 	burstLimit float64
@@ -45,6 +77,15 @@ type dailyBudget struct {
 	cacheCoolTill time.Time
 
 	lastReject string // "burst" / "cache"，仅用于错误信息与面板诊断
+
+	// 落盘状态（budget_persist.go）：statePath 为空 = 纯内存（测试/裸用）。
+	// dirty 只在真正改了持久化字段时置位；flush 走 1s 节流的后台 goroutine。
+	flushMu    sync.Mutex // 串行化「快照+清 dirty+写盘」，避免慢写覆盖新快照
+	statePath  string
+	dirtyState bool
+	stopFlush  chan struct{}
+	flushDone  chan struct{}
+	stopOnce   sync.Once
 }
 
 func newDailyBudget(limit float64) *dailyBudget {
@@ -57,6 +98,13 @@ func (b *dailyBudget) setLimit(limit float64) {
 	}
 	b.mu.Lock()
 	b.limit = limit
+	// 防呆：上限调小后旧 reserve 可能比 limit 还大，会让每个请求必然被拒；
+	// 关闸（limit<=0）时 reserve 归零，重新开闸再从冷启动基线学起。
+	if limit <= 0 {
+		b.reserve = 0
+	} else if b.reserve > limit {
+		b.reserve = limit
+	}
 	b.mu.Unlock()
 }
 
@@ -71,19 +119,35 @@ func (b *dailyBudget) setGuards(burstLimit, cacheLowRate float64) {
 	b.mu.Unlock()
 }
 
-// admit 严格小于才放行。返回拒绝原因（空串=放行），到顶的拒绝单独计数。
-func (b *dailyBudget) admit() (bool, string) {
+// admit 过闸并预留额度：同一把锁内判 used+pending+reserve 是否超限，未超限才
+// pending += reserve 并发出 ticket。返回 (ticket, 放行, 拒因)。
+//
+// 为什么判的是 used+pending+reserve 而不是 used+pending >= limit：只判「余量用满」
+// 会放过「余量 5、预留 10」的请求，pending 一次性冲出 limit 一整个 reserve；
+// 按「这次预留也得塞得下」判，任意时刻 used+pending <= limit 恒成立，
+// 「放行数 × reserve」就有了硬上界。
+//
+// 代价是保守：used 只剩 5 而 reserve 学到 20 时，即便真实请求只要 1 分也会被拒。
+// 这是有意的——积分闸宁可少放行，也不能让并发把上限打穿。
+//
+// 调用方**必须**无条件 settle(t,...)：ticket 不回退，pending 永不归零，
+// 闸会在没有任何在途请求的情况下把自己锁死。
+func (b *dailyBudget) admit() (*budgetTicket, bool, string) {
 	if b == nil {
-		return true, ""
+		return nil, true, ""
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.rollLocked()
 	now := time.Now()
-	if b.limit > 0 && b.used >= b.limit {
-		b.rejected++
-		b.lastReject = "daily"
-		return false, ""
+	if b.limit > 0 {
+		r := b.reserveLocked()
+		if b.used+b.pending+r > b.limit {
+			b.rejected++
+			b.lastReject = "daily"
+			b.dirtyState = true
+			return nil, false, ""
+		}
 	}
 	if b.burstLimit > 0 {
 		b.trimBurstLocked(now)
@@ -94,7 +158,8 @@ func (b *dailyBudget) admit() (bool, string) {
 		if sum >= b.burstLimit {
 			b.rejected++
 			b.lastReject = "burst"
-			return false, fmt.Sprintf(
+			b.dirtyState = true
+			return nil, false, fmt.Sprintf(
 				"credit burst guard: %.2f credits within %s (limit %.2f); 该模型近期单位时间耗分过高，稍后再试",
 				sum, budgetBurstWindow, b.burstLimit)
 		}
@@ -102,28 +167,109 @@ func (b *dailyBudget) admit() (bool, string) {
 	if b.cacheLowRate > 0 && b.cacheStreak >= budgetCacheStreak && now.Before(b.cacheCoolTill) {
 		b.rejected++
 		b.lastReject = "cache"
-		return false, fmt.Sprintf(
+		b.dirtyState = true
+		return nil, false, fmt.Sprintf(
 			"cache hit rate below %.1f%% for %d consecutive rounds; 前缀缓存未命中导致按全量计费，冷却 %s 后自动放行",
 			b.cacheLowRate, b.cacheStreak, time.Until(b.cacheCoolTill).Truncate(time.Second))
 	}
-	return true, ""
+	// 闸关（limit<=0）时不发 ticket、不累加 pending：关着就该零开销。
+	if b.limit <= 0 {
+		return nil, true, ""
+	}
+	t := &budgetTicket{amount: b.reserveLocked(), day: b.day}
+	b.pending += t.amount
+	return t, true, ""
 }
 
-func (b *dailyBudget) add(credit float64, observed bool) {
+// settle 结算一次请求：先退预留（按 ticket 幂等），再把观测到的 credit 记进 used，
+// 并按 EWMA 更新 reserve。credit 只在 observed && credit > 0 时记账（缺失≠0）。
+//
+// t == nil 表示这次放行没有预留（add 兼容入口、闸关时放行、以及调用方兜底释放）：
+// 只记账不退款。
+//
+// 同一 ticket 二次结算整次忽略：只跳过退款而照样记账的话，重复 settle(t,credit,true)
+// 会把积分记两遍；兜底的 defer settle(t,0,false) 恰好是 0/false 看不出来，按票幂等最省心。
+func (b *dailyBudget) settle(t *budgetTicket, credit float64, observed bool) {
 	if b == nil {
 		return
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.rollLocked()
-	if observed && credit > 0 {
-		b.used += credit
-		if b.burstLimit > 0 {
-			now := time.Now()
-			b.trimBurstLocked(now)
-			b.burst = append(b.burst, budgetSample{at: now, credit: credit})
+	if t != nil {
+		fresh := false
+		t.once.Do(func() { fresh = true })
+		if !fresh {
+			return
 		}
+		b.releaseLocked(t)
 	}
+	b.recordLocked(credit, observed)
+}
+
+// releaseLocked 退回一张票的预留。票属于昨天时什么都不做：rollLocked 已经把
+// pending 清零，再减一次会把它压成负数。
+func (b *dailyBudget) releaseLocked(t *budgetTicket) {
+	if t.day != b.day {
+		return
+	}
+	b.pending -= t.amount
+	if b.pending < 0 {
+		b.pending = 0
+	}
+}
+
+// recordLocked 记一次结算：used + 突发窗口 + reserve 自学习。三件事必须同锁内完成，
+// 否则 reserve 会按「已经进过 used 的 credit」再学一遍，学得快慢取决于调度。
+func (b *dailyBudget) recordLocked(credit float64, observed bool) {
+	if !observed || credit <= 0 {
+		return
+	}
+	b.used += credit
+	b.learnReserveLocked(credit)
+	if b.burstLimit > 0 {
+		now := time.Now()
+		b.trimBurstLocked(now)
+		b.burst = append(b.burst, budgetSample{at: now, credit: credit})
+	}
+	b.dirtyState = true
+}
+
+// reserveLocked 当前生效的单次预留额。冷启动（还没观测到任何 credit）用
+// limit/budgetReserveDiv 兜底；limit<=0（闸关）恒 0。
+func (b *dailyBudget) reserveLocked() float64 {
+	if b.limit <= 0 {
+		return 0
+	}
+	if b.reserve <= 0 {
+		return b.limit / budgetReserveDiv
+	}
+	if b.reserve > b.limit {
+		return b.limit
+	}
+	return b.reserve
+}
+
+// learnReserveLocked reserve = 0.8*reserve + 0.2*credit。
+// 防呆：上限钳到 limit——某次异常大的扣费若把 reserve 抬过 limit，
+// 之后每个请求都必然被拒，闸就变成永久关闭了。
+func (b *dailyBudget) learnReserveLocked(credit float64) {
+	if b.limit <= 0 {
+		b.reserve = 0
+		return
+	}
+	cur := b.reserveLocked()
+	next := budgetReserveKeep*cur + (1-budgetReserveKeep)*credit
+	if next > b.limit {
+		next = b.limit
+	}
+	b.reserve = next
+}
+
+// add 兼容入口：只记账、不退款。logging.go 的 chatStat.done() 仍在调它
+// （真正的 credit 在请求结束时才知道，预留由调用方的 defer settle 释放）。
+func (b *dailyBudget) add(credit float64, observed bool) {
+	b.settle(nil, credit, observed)
 }
 
 // observeCache 记一轮缓存率。has=false（上游没给缓存字段）不参与判定，避免把
@@ -143,9 +289,13 @@ func (b *dailyBudget) observeCache(hit, miss int64, has bool) {
 		if b.cacheStreak >= budgetCacheStreak {
 			b.cacheCoolTill = time.Now().Add(budgetCacheCool)
 		}
+		b.dirtyState = true
 		return
 	}
-	b.cacheStreak = 0
+	if b.cacheStreak != 0 {
+		b.cacheStreak = 0
+		b.dirtyState = true
+	}
 }
 
 func (b *dailyBudget) snapshot() (used, limit float64, rejected int64, lastReject string) {
@@ -156,6 +306,18 @@ func (b *dailyBudget) snapshot() (used, limit float64, rejected int64, lastRejec
 	defer b.mu.Unlock()
 	b.rollLocked()
 	return b.used, b.limit, b.rejected, b.lastReject
+}
+
+// budgetInflight 诊断读数：已放行未结算的预留额与当前单请求预留额。
+// （只给测试与排查用：/status 与面板仍只看 used，见 handler.go 的 snapshot 调用。）
+func (b *dailyBudget) budgetInflight() (pending, reserve float64) {
+	if b == nil {
+		return 0, 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.rollLocked()
+	return b.pending, b.reserveLocked()
 }
 
 // SetBudgetLimit 热改当日上限。<=0 关闭闸，已累计的 used 保留。
@@ -189,10 +351,15 @@ func (b *dailyBudget) rollLocked() {
 	if today := cstDay(time.Now()); today != b.day {
 		b.day = today
 		b.used = 0
+		// 昨天的预留票在新的一天里不再有意义（票上的 day 会让 settle 跳过退款），
+		// 这里直接清零，避免昨天的在途请求把今天的额度长期占住。
+		b.pending = 0
 		b.rejected = 0
 		b.burst = nil
 		b.cacheStreak = 0
 		b.cacheCoolTill = time.Time{}
 		b.lastReject = ""
+		// 跨日必须重写文件：让盘上的 day 跟着走，下次重启才不会拿着昨天的 used 比对。
+		b.dirtyState = true
 	}
 }
