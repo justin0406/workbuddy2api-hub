@@ -92,6 +92,8 @@
     "conn_pool_per_credential": true,
     "conn_pool_max_identities": 512,
     "conn_pool_idle_seconds": 300,
+    "_comment_max_conns_per_origin": "同一 origin（scheme+host+port）跨全部凭据池的出站连接并发上限；0 = 不限，负值归零。默认 512 是安全上限（正常流量「每号在途 3 条 × 号数」远不及），撞到说明连接泄漏或重试风暴。别随手调小：ResponseHeaderTimeout 从请求发出就开始计时（含这里排队的时间），而且空闲待复用的连接也占名额（要等 IdleConnTimeout 才归还），上限太低会把「排队」伪装成「上游超时/账号故障」并触发换号。热生效。",
+    "max_conns_per_origin": 512,
     "user_agent": "",
     "client_version": "",
     "cli_version": "",

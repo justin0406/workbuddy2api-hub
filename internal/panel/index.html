@@ -2251,6 +2251,9 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
               <label class="fld"><span class="lb">流空闲超时</span>
                 <input name="idle_timeout_seconds" type="number" min="1" placeholder="300">
                 <span class="hint">需重启</span></label>
+              <label class="fld"><span class="lb">每域名连接上限</span>
+                <input name="max_conns_per_origin" type="number" min="0" placeholder="512">
+                <span class="hint">同一 scheme+host+port 跨全部账号连接池的总并发；0 = 不限，保存即热生效</span></label>
             </div>
             <div class="hr"></div>
             <div class="grid2">

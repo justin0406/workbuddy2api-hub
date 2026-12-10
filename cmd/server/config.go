@@ -320,6 +320,18 @@ type Config struct {
 		ConnPoolMaxIdentities int `json:"conn_pool_max_identities"`
 		// ConnPoolIdleSeconds 派生池空转淘汰秒数，0 = 不按时间淘汰。
 		ConnPoolIdleSeconds int `json:"conn_pool_idle_seconds"`
+		// MaxConnsPerOrigin 同一 origin（scheme+host+port）**跨全部凭据 Transport**
+		// 的出站连接并发上限；0 = 不限，负值归零；缺省 512（见 Default）。
+		// 为什么按凭据分池之后还需要它：http.Transport.MaxConnsPerHost 只约束单个
+		// 实例，N 个凭据池打到同一 origin 时总连接数 = N × MaxConnsPerHost，结构上
+		// 无界（见 internal/upstream/conncap.go）。闸门挂在拨号层，由连接池管理器
+		// 持有唯一实例，基座与全部派生池共用。
+		// 取值纪律：ResponseHeaderTimeout 从请求 dispatch 就开始计时（含闸门排队），
+		// 设太小会把「排队」伪装成「上游超时/账号故障」；而且空闲待复用的连接也占
+		// 名额（同 MaxConnsPerHost 口径），名额要等 IdleConnTimeout 过期才归还。
+		// 所以默认取很宽的 512（远高于「正常并发 + 正常空闲池规模」）。
+		// 热生效：面板保存后下一次拨号即按新值排队（调大立刻唤醒排队者）。
+		MaxConnsPerOrigin int `json:"max_conns_per_origin"`
 		// UserAgent 出站 User-Agent 显式覆盖（非空时全路径生效，优先于默认三段式）。
 		// 全部出站请求生效：chat/refresh/checkin/balance/report/travel/FetchModels。
 		// 默认值已对齐官方 WorkBuddy 桌面形态（三段式），用户仍可配完全自定义值改写。
@@ -877,6 +889,10 @@ func Default() *Config {
 	c.Upstream.ConnPoolPerCredential = &connPoolOn
 	c.Upstream.ConnPoolMaxIdentities = 512
 	c.Upstream.ConnPoolIdleSeconds = 300
+	// 每 origin 出站连接上限默认 512：正常流量是「每号在途 3 条 × 号数」（几十号
+	// ≈ 100 条），512 留了 5 倍以上余量 —— 这个闸门高于正常流量才有意义，否则
+	// 排队时间会被 ResponseHeaderTimeout 记成「账号故障/上游超时」。
+	c.Upstream.MaxConnsPerOrigin = 512
 	c.SessionSticky.MaxMessages = 0
 	c.Admin.AuditFile = "./data/admin_audit.log"
 	c.Alerting.IntervalSeconds = 30
@@ -1584,6 +1600,12 @@ func (c *Config) normalize() error {
 	}
 	if c.Upstream.IdleTimeoutSeconds <= 0 {
 		c.Upstream.IdleTimeoutSeconds = 300
+	}
+	// 每 origin 出站连接上限：0 = 不限（显式关闭），负值归零（负数没有意义，
+	// 别让它变成「-1 个名额」这种没人能读懂的状态）。缺省值由 Default() 落 512，
+	// 这里只兜「显式写了负数」，不把 0 改写成默认 —— 0 是用户明确要求的「不限」。
+	if c.Upstream.MaxConnsPerOrigin < 0 {
+		c.Upstream.MaxConnsPerOrigin = 0
 	}
 	if len(c.Upstream.ModelHeaderTimeoutSeconds) > 0 {
 		clean := make(map[string]int, len(c.Upstream.ModelHeaderTimeoutSeconds))

@@ -237,8 +237,12 @@ func (c *Client) rebuildTLSDialer() {
 		}
 		if t != nil && t.DialTLSContext != nil {
 			// 拨号统一过 DNS 兜底（hosts.go）：SetDNSDialer 换了解析器也不能把回退弄丢。
-			t.DialContext = c.dnsFallbackDial(d.DialContext)
-			t.DialTLSContext = newTLSDialer(c.dnsFallbackDial(d.DialContext), nil, c.TLSFingerprint)
+			// 两条路都要重新包 per-origin 上限（conncap.go）：这里装的是**全新的**拨号
+			// 闭包，不包就等于改了 DNS/指纹之后上限静默消失。包在最外层 ——
+			// DialTLSContext 的返回值已经带 headOrderConn，上限包装要在它外面。
+			t.DialContext = c.capDial(connCapDialSchemeTCP, c.dnsFallbackDial(d.DialContext))
+			t.DialTLSContext = c.capDial(connCapDialSchemeHTTPS,
+				newTLSDialer(c.dnsFallbackDial(d.DialContext), nil, c.TLSFingerprint))
 		}
 	}
 	// 派生池是从基座 Clone 出来的，仍指着旧拨号闭包——必须重建，
@@ -272,6 +276,11 @@ func (c *Client) SetTLSFingerprint(fp string) error {
 //     完成后无 h2 协议可用，连接退回 HTTP/1.1）。
 //   - TCP 层：DialContext 10s 建连上限 + 15s keepalive 探测，半开连接在建立期
 //     和复用期都能被快速识别（见 dialTimeout/dialKeepAlive 注释）。
+//
+// 注意：本函数返回的是**未包 per-origin 上限**的裸拨号器。上限（conncap.go）由
+// newCredPools 在拿到最终拨号闭包之后包上去 —— New() 之后还会用 dnsFallbackDial
+// 覆盖这两个字段，在这里包会被覆盖掉。直接调用本函数的测试拿到的是不带闸门的
+// Transport（正是它们要的：只测超时/指纹本身）。
 func newTransport() *http.Transport {
 	dialer := newDialer()
 	return &http.Transport{

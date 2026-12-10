@@ -62,6 +62,10 @@ type credPoolEntry struct {
 // 派生池由 base.Clone() 得到：Clone 会复制 DialContext / DialTLSContext /
 // MaxIdleConns 等全部配置，后续 SetDNSDialer / SetTLSFingerprint 改基座后调用
 // closeAll() 让池按新配置重建。
+//
+// cap 是 per-origin 出站连接上限（conncap.go），**由本结构持有、跨全部池唯一**：
+// 分池解决身份隔离，但分池会把「同一 origin 的总连接数」拆成 N 份互不知情的额度
+// （MaxConnsPerHost 只数自己那一个 Transport），所以上限必须挂在拨号层、实例共享。
 type credPools struct {
 	mu      sync.Mutex
 	base    *http.Transport
@@ -69,6 +73,7 @@ type credPools struct {
 	enabled bool
 	max     int           // 0 = 不限；超限按最久未用淘汰
 	idle    time.Duration // 池级空转淘汰；0 = 不淘汰（连接本身仍由 IdleConnTimeout 回收）
+	cap     *connCap      // 跨池共享的 per-origin 上限（拨号层闸门）
 }
 
 // 派生池的空闲预算（见 transport() 里的说明）。
@@ -82,7 +87,30 @@ func newCredPools(base *http.Transport) *credPools {
 	// 由 cmd/server 按配置调 ConfigureConnPool 显式开启。默认开会让任何
 	// 「替换 Transport 注入假上游」的用法被静默绕过（派生池 Clone 的是
 	// New() 的基座，不认外部替换）。
-	return &credPools{base: base, entries: map[string]*credPoolEntry{}, enabled: false}
+	p := &credPools{
+		base:    base,
+		entries: map[string]*credPoolEntry{},
+		enabled: false,
+		// per-origin 上限与「按凭据分池」是两个正交开关：分池关掉（回落单池）时
+		// 上限照样要生效（单池一样能被一场风暴打到数百连接）。
+		cap: newConnCap(connCapDefault),
+	}
+	p.wrapDialers(base)
+	return p
+}
+
+// wrapDialers 给一个 Transport 的两条拨号路包上 per-origin 上限。
+//
+// 调用点只有两处，且都是「刚装好原始拨号闭包」的瞬间（构造基座、rebuildTLSDialer
+// 重装），保证每个闭包只被包一次 —— 包两次会让一条连接吃两个名额（上限 1 时直接
+// 自锁死）。SetBase 刻意不包：它只换基座引用，闭包由调用方负责（见 transport.go
+// 的 rebuildTLSDialer）。
+func (p *credPools) wrapDialers(tr *http.Transport) {
+	if p == nil || p.cap == nil || tr == nil {
+		return
+	}
+	tr.DialContext = p.cap.wrapDial(connCapDialSchemeTCP, tr.DialContext)
+	tr.DialTLSContext = p.cap.wrapDial(connCapDialSchemeHTTPS, tr.DialTLSContext)
 }
 
 // SetEnabled 热切换开关。关闭时清空并回收全部派生池（在途请求不受影响——
@@ -285,4 +313,27 @@ func (c *Client) ConnPoolSize() int {
 		return 0
 	}
 	return c.connPools.size()
+}
+
+// ConfigureConnCap 应用 per-origin 出站连接上限（0 = 不限，负值归零）。
+//
+// 与 ConfigureConnPool 分开而不是加参数：两者正交 —— 分池关掉（回落单池）时上限
+// 仍要生效，反之亦然；分成两个入口也能让现有三参调用方（测试、嵌入式用法）原样
+// 编译，不必为了一个新闸门改遍调用点。
+//
+// 热生效：connCap 的 limit 是 atomic，拨号闭包每次拨号现读，改完下一次拨号即按新值
+// 排队/放行（调大还会立刻唤醒已在排队的拨号者）。
+func (c *Client) ConfigureConnCap(maxConnsPerOrigin int) {
+	if c.connPools == nil || c.connPools.cap == nil {
+		return
+	}
+	c.connPools.cap.SetLimit(maxConnsPerOrigin)
+}
+
+// ConnCapLimit 返回当前 per-origin 上限（0 = 不限；供 /status 与测试断言）。
+func (c *Client) ConnCapLimit() int {
+	if c.connPools == nil || c.connPools.cap == nil {
+		return 0
+	}
+	return c.connPools.cap.Limit()
 }

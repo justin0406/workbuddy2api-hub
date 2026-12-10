@@ -301,6 +301,14 @@ func main() {
 	// 连接池按凭据隔离：默认开（nil = 开）。关掉即回落单池，见 upstream.connPool。
 	connPoolOn := cfg.Upstream.ConnPoolPerCredential == nil || *cfg.Upstream.ConnPoolPerCredential
 	up.ConfigureConnPool(connPoolOn, cfg.Upstream.ConnPoolMaxIdentities, cfg.Upstream.ConnPoolIdleSeconds)
+	// 每 origin 出站连接上限（跨全部凭据池共享一份额度，见 upstream/conncap.go）。
+	// 与上面的分池开关正交：分池关了（回落单池）单池一样会被一场风暴打穿。
+	up.ConfigureConnCap(cfg.Upstream.MaxConnsPerOrigin)
+	if n := up.ConnCapLimit(); n > 0 {
+		log.Printf("出站连接上限：每 origin %d 条（跨全部凭据池）", n)
+	} else {
+		log.Printf("出站连接上限：不限（upstream.max_conns_per_origin=0）")
+	}
 	proxies, err := proxypool.New(stateSibling(cfg.StateFile, "proxy-pool.json"),
 		upRT.Next().(*http.Transport), upstream.NewDNSDialer(cfg.DNSServers))
 	if err != nil {
@@ -1217,6 +1225,9 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	up.SetEffortPolicy(effortPolicyOf(newCfg))
 	newConnPoolOn := newCfg.Upstream.ConnPoolPerCredential == nil || *newCfg.Upstream.ConnPoolPerCredential
 	up.ConfigureConnPool(newConnPoolOn, newCfg.Upstream.ConnPoolMaxIdentities, newCfg.Upstream.ConnPoolIdleSeconds)
+	// 每 origin 连接上限热生效：拨号闭包每次现读 limit，下一次拨号即按新值排队，
+	// 调大还会立刻唤醒已经在等的拨号者（见 upstream/conncap.go 的 SetLimit）。
+	up.ConfigureConnCap(newCfg.Upstream.MaxConnsPerOrigin)
 	p.SetBreaker(newCfg.Pool.BreakerThreshold, newCfg.BreakerCooldownDur, newCfg.BreakerCooldownMaxD)
 	p.SetMaxInFlight(newCfg.Pool.MaxInFlight)
 	p.SetMaxInFlightGlobal(newCfg.Pool.MaxInFlightGlobal)
