@@ -95,8 +95,12 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 	cands = p.prioritizeLocked(cands)
 	// top5 短名单按权重降序截断（而非 credits 单纯降序）：否则闲置补偿根本进不了
 	// 短名单决策，低 credits 但久置的账号会永远排不进 top5。
-	// maxCredits 统一用**全集口径**（tier 过滤前的全部 healthy 候选）：截断排序与
-	// 抽签权重共享同一基准，两个阶段权重可比。
+	// 这里的 maxCredits 用**全集口径**（tier 过滤前的全部 healthy 候选），latRef 同理
+	// 用 latEntries 全集——只服务于本阶段的截断排序。
+	// 注意抽签阶段（pickWeighted）用的是**另一个基准**：那里的 cands 是 eligible 子集
+	// （top5 ∩ 防撞号窗口），maxCredits/latRef 都按子集重算，两个阶段的权重不可直接
+	// 互相比较。实测子集口径定点权重和与全集口径相差数倍，200 个 frac 里约三分之一
+	// 会抽中不同候选——这是现行行为，改基准等于改抽签分布，需要产品侧确认。
 	maxCredits := secondCredits(cands)
 	// 成本分层（reqModel 非空时）：按该模型的实测扣费把候选分层，只保留最优层。
 	//   0 = 已实测免费（限免期/夜间免费的号，最强偏好）
