@@ -21,6 +21,10 @@
 //
 // 存储：规则本身与「账号 → 规则 id」都进 state.json（永久语义，重启不丢），
 // 运行期把规则展开成账号上的两个 map（ruleDeny / ruleAllow）供 pick 快查。
+//
+// 通配：规则里的模型名可含单个 '*'（'hy4*' 覆盖 hy4 / hy4-preview / hy4-preview-1
+// 这整个族）。展开时**原样保留**带 '*' 的条目，判定时才用 glob.Match 匹配；
+// 不含 '*' 的条目仍走原来的精确比较路径，判定结果与加通配之前逐字相同。
 package pool
 
 import (
@@ -30,6 +34,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/justin0406/workbuddy2api-hub/internal/glob"
 )
 
 // 规则模式。
@@ -39,6 +45,9 @@ const (
 )
 
 // ModelRule 一条模型规则。
+//
+// Models 里的模型名可含单个 '*'（'hy4*' 一次覆盖 hy4 / hy4-preview / hy4-preview-1
+// 整个族，不必逐条列；不带 '*' 的条目仍走精确名匹配，见 ruleSetHas）。
 type ModelRule struct {
 	ID     string   `json:"id"`
 	Name   string   `json:"name"`
@@ -83,15 +92,62 @@ func splitRealmModel(m string) (string, string) {
 // ruleSetHas 判断一组规则模型名里是否命中 model。
 // 集合里存的**一律是裸名**（展开时已按账号 realm 过滤并剥前缀）：运行期选号拿到的
 // 是裸模型名（见 handler 的 curModel），带前缀存会永远匹配不上。
+//
+// 单星号通配：集合里含 '*' 的条目按 internal/glob 匹配，用来一次覆盖整个模型族
+// （hy4* → hy4 / hy4-preview / hy4-preview-1）。口径与精确比较**对齐**：
+//   - 大小写不敏感。规则串在 normalizeRuleModel 里已 lower、入参在 blockedByRules 里
+//     也 lower，所以「精确匹配」本来就不区分大小写；glob.Match 跟着这条口径走
+//     （见该包注释），通配没有比精确更严——否则会出现「逐条列能拦住、换成 hy4* 反而
+//     拦不住」这种最难排查的不一致。
+//   - 不含 '*' 的条目**仍然只走下面两次 map 查表**，完全不经过 glob。零行为变化是硬
+//     要求：老规则的判定结果与代码路径都不变（测试见 TestModelRuleGlobExactUnchanged）。
 func ruleSetHas(set map[string]struct{}, model string) bool {
 	if _, ok := set[model]; ok {
 		return true
 	}
+	bare := model
 	if i := strings.Index(model, ":"); i >= 0 {
-		_, ok := set[model[i+1:]]
-		return ok
+		bare = model[i+1:]
+		if _, ok := set[bare]; ok {
+			return true
+		}
+	}
+	// 精确两次查表都没命中，才扫一遍含 '*' 的条目。集合里没有通配时这圈是纯否定，
+	// 结果与改造前逐字相同（只是多扫了几个短字符串）。
+	if rulePatternHas(set, model) {
+		return true
+	}
+	return bare != model && rulePatternHas(set, bare)
+}
+
+// rulePatternHas 用通配口径判断 set 里含 '*' 的条目是否命中 model。
+// 只挑含 '*' 的键：不含 '*' 的条目由调用方的精确查表负责，这里再比一次没有意义，
+// 也会让「精确」与「通配」两条路径的语义悄悄合并（正是零行为变化要避免的）。
+func rulePatternHas(set map[string]struct{}, model string) bool {
+	for pat := range set {
+		if strings.ContainsRune(pat, '*') && glob.Match(pat, model) {
+			return true
+		}
 	}
 	return false
+}
+
+// ruleMinCreditsFor 返回积分线表里对 model 生效的那条线（ok=false = 这条规则没管这个模型）。
+//
+// 精确键优先（老路径：一次 map 查表，零行为变化）；含 '*' 的键再按通配匹配，
+// 多条线取**最高**：与 recomputeRulesLocked 里「同一模型多条线取最高」同一口径——
+// 每条线都要求「低于它才拦」，只有取高线才是这些规则的并集。
+func ruleMinCreditsFor(table map[string]int64, model string) (int64, bool) {
+	line, ok := table[model]
+	for pat, l := range table {
+		if !strings.ContainsRune(pat, '*') || !glob.Match(pat, model) {
+			continue
+		}
+		if !ok || l > line {
+			line, ok = l, true
+		}
+	}
+	return line, ok
 }
 
 // normalizeRule 校验并归一化一条规则（写入口统一走这里）。
@@ -399,6 +455,9 @@ func (p *Pool) recomputeRulesLocked() {
 					}
 					continue
 				}
+				// 带 '*' 的条目原样入集合：展开这一层不做匹配，只按域过滤，
+				// 通配留给判定时的 rulePatternHas（展开是每个账号一次的写路径，
+				// 逐模型匹配是每次选号都要跑的读路径，两边不混）。
 				e.ruleDeny[bare] = struct{}{}
 			}
 		}
@@ -424,7 +483,8 @@ func (e *entry) blockedByRules(model string) bool {
 	}
 	// 积分线：余额低于线才拦，高积分的号不受影响。余额未知（新号还没跑过余额刷新）
 	// 按 0 算，也就是照拦——宁可暂时少用个还没摸清余额的号，也别让它去跑贵模型。
-	if line, ok := e.ruleDenyLow[model]; ok && e.credits < line {
+	// 线本身也可能是通配条目（'hy4*'），多条线取最高；精确键仍走一次 map 查表。
+	if line, ok := ruleMinCreditsFor(e.ruleDenyLow, model); ok && e.credits < line {
 		return true
 	}
 	return false
