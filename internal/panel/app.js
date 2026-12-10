@@ -675,6 +675,15 @@ function renderAccounts(list) {
         '<div style="margin-top:2px;opacity:.85">' + esc(s.reason) + '</div></div>'
       : '';
     const rateLimits = rateLimitRowsHtml(s.rate_limited_models, Date.now(), s.realm);
+    // 「清冷却」只在真有冷却时出现：放在冷却文案正下方，运维看到「还要等 12m」
+    // 的同时就能判断「这是误判」并一键清掉。不占动作列的固定槽位（那里是 7 列
+    // grid，多一个按钮整列会错位）。账号级与模型级分两个入口，语义见 pool.ClearCooldown。
+    const coolClear = (cool > 0
+      ? '<button class="xs ghost" data-a="clear_cool" data-u="' + esc(s.uid) + '" title="清账号级冷却（含软退避计数与模型级独立冷却），不动禁用/暂停/熔断/降权">清冷却</button>'
+      : '') +
+      ((s.rate_limited_models || []).some(r => r && r.model)
+      ? '<button class="xs ghost" data-a="clear_model_cool" data-u="' + esc(s.uid) + '" title="只清模型级独立冷却（6004 限流 / 11102 无此模型），账号级冷却保留">清模型冷却</button>'
+      : '');
     // 不可续期（issue #296）：上游已判死 refresh token，access token 一到期就再没有
     // 自动续期路径。与冷却/限流不同，它等不回来——必须在那天之前手工重登，所以要把
     // 到期倒计时直接写在行里，而不是让人自己去翻 auths 里的 JWT。
@@ -732,7 +741,7 @@ function renderAccounts(list) {
     return '<tr class="' + cls + '" title="uid: ' + esc(s.uid) + '">' +
       '<td class="mark" aria-hidden="true"><i></i></td>' +
       '<td class="who"><div class="nm"><span class="nm-name" title="' + esc(rawWho) + '">' + nameHtml + '</span>' + tags + '</div><div class="id" title="uid: ' + esc(s.uid) + '">' + esc(short) + '</div>' + accountProxyHTML(s.uid) + '</td>' +
-      '<td>' + tag + note + rateLimits + renewNote + '</td>' +
+      '<td>' + tag + note + rateLimits + coolClear + renewNote + '</td>' +
       '<td class="cred" title="' + esc(credTip) + '"><div class="n">' + cred + '</div></td>' +
       '<td class="num">' + (s.success_count || 0) + ' <span style="color:var(--ink-3)">/</span> <span style="color:var(--bad)">' + (s.err_total || 0) + '</span></td>' +
       '<td class="num">' + (s.in_flight || 0) + '</td>' +
@@ -1204,6 +1213,13 @@ $('accBody').addEventListener('click', async ev => {
     } else if (a === 'revive') {
       await api('accounts/' + encodeURIComponent(u) + '/revive', { method: 'POST' });
       toast('已解冻', 'ok');
+    } else if (a === 'clear_cool') {
+      if (!confirm('清除该账号的冷却（含软退避计数与模型级独立冷却）？\n不会解除禁用/暂停/熔断/连败降权——这些请用「解冻」或「恢复选号」。')) return;
+      const r = await api('accounts/' + encodeURIComponent(u) + '/clear_cooldown', { method: 'POST' });
+      toast(r.cleared ? '已清除冷却' : '本来就没有冷却', r.cleared ? 'ok' : 'warn');
+    } else if (a === 'clear_model_cool') {
+      const r = await api('accounts/' + encodeURIComponent(u) + '/clear_model_cooldowns', { method: 'POST' });
+      toast(r.cleared > 0 ? '已清除 ' + r.cleared + ' 条模型级冷却' : '没有模型级冷却', r.cleared > 0 ? 'ok' : 'warn');
     } else if (a === 'disable') {
       await api('accounts/' + encodeURIComponent(u) + '/disable', { method: 'POST' });
       toast('已禁用', 'ok');

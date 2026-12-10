@@ -361,6 +361,11 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/api/accounts/export", p.accountsExport)
 	p.mux.HandleFunc("POST /panel/api/accounts/add_apikey", p.addAPIKey)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/revive", p.accountRevive)
+	// 只清冷却域（不动禁用/暂停/熔断/降权）：与 revive「无条件恢复」是两个粒度。
+	// 冷却的误判来源很多（上游把抖动报成 429、6004 墙钟给得很远），此前只能靠
+	// pause+resume 或过重的 revive 绕开。
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/clear_cooldown", p.accountClearCooldown)
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/clear_model_cooldowns", p.accountClearModelCooldowns)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/disable", p.accountDisable)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/pause", p.accountPause)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/resume", p.accountResume)
@@ -1278,6 +1283,39 @@ func (p *Panel) accountRevive(w http.ResponseWriter, r *http.Request) {
 	p.cfg.Pool.Revive(uid)
 	log.Printf("panel: revive uid=%s（人工清除禁用/冷却/熔断）", uid)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// accountClearCooldown 清账号级冷却（含软退避计数与模型级独立冷却）。
+//
+// 与 revive 的分界见 pool.ClearCooldown 注释：这里不动 disabled / paused / 熔断 /
+// 降权——号若仍被禁用，清完冷却照样不可用。响应里的 cleared 让前端能区分「已清除」
+// 与「本来就没冷却」，比统一回「成功」诚实。
+func (p *Panel) accountClearCooldown(w http.ResponseWriter, r *http.Request) {
+	uid := r.PathValue("uid")
+	exists, cleared := p.cfg.Pool.ClearCooldown(uid)
+	if !exists {
+		writeErr(w, http.StatusNotFound, "account not found")
+		return
+	}
+	if cleared {
+		log.Printf("panel: clear_cooldown uid=%s（人工清除账号级/模型级冷却）", uid)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "cleared": cleared})
+}
+
+// accountClearModelCooldowns 只清模型级独立冷却（6004 限流 / 11102 负缓存）。
+// 用于「账号本身健康，只是某个模型被判了很远的墙钟」——清账号级会是过度操作。
+func (p *Panel) accountClearModelCooldowns(w http.ResponseWriter, r *http.Request) {
+	uid := r.PathValue("uid")
+	exists, n := p.cfg.Pool.ClearModelCooldowns(uid)
+	if !exists {
+		writeErr(w, http.StatusNotFound, "account not found")
+		return
+	}
+	if n > 0 {
+		log.Printf("panel: clear_model_cooldowns uid=%s（清掉 %d 条模型级冷却）", uid, n)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "cleared": n})
 }
 
 // accountDisable 人工禁用（不再参与选号，需面板 revive 或重登恢复）。
