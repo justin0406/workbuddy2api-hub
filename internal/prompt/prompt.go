@@ -193,7 +193,13 @@ func splitSentences(text string) []string {
 // 换号结果一致、system 原文搬进首条 user 即通过），所以这不是绕过审核，是换通道。
 //
 // 保守放弃的四种情况：没有 system/developer 文本、system 内容不是纯文本、找不到 user
-// 消息、首条 user 不是纯文本（多模态 parts 里插文本会打乱顺序）。
+// 消息、首条 user 的 content 既不是字符串也不是数组（nil / 数字等，不猜结构）。
+//
+// 首条 user 是 content parts 数组**不算**放弃条件：Codex / 多模态客户端的 user content
+// 就是 `[{type:"text"...},{type:"image_url"...}]`，以前这里 `.(string)` 失败就整条放弃，
+// 于是 11-128 的请求级抢救对这些请求从来不生效，只能把 400 原样透给客户端。现在把
+// system 文本作为**第一个 text part** 插到数组最前，其余 part（含图片）逐字不动、
+// 相对顺序不变——「插文本会打乱顺序」这个顾虑在「插到最前」方案下不成立。
 func MoveSystemToUser(body []byte, neutral string) ([]byte, bool) {
 	if len(body) == 0 || neutral == "" {
 		return body, false
@@ -227,11 +233,19 @@ func MoveSystemToUser(body []byte, neutral string) ([]byte, bool) {
 		if role, _ := mm["role"].(string); role != "user" {
 			continue
 		}
-		txt, ok := mm["content"].(string)
-		if !ok {
-			return body, false // 多模态 parts：插文本会打乱 part 顺序
+		// system 文本放前、user 原有内容放后：语义顺序不变（设定先于用户输入）。
+		// 两种 content 形态都支持；其它类型（nil / 数字等）保守放弃，不猜结构。
+		switch content := mm["content"].(type) {
+		case string:
+			mm["content"] = sysText + "\n\n" + content
+		case []any:
+			parts := make([]any, 0, len(content)+1)
+			parts = append(parts, map[string]any{"type": "text", "text": sysText})
+			parts = append(parts, content...)
+			mm["content"] = parts
+		default:
+			return body, false
 		}
-		mm["content"] = sysText + "\n\n" + txt
 		first["role"] = "system"
 		first["content"] = neutral
 		out, err := json.Marshal(obj)

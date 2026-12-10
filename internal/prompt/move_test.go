@@ -63,14 +63,17 @@ func TestMoveSystemToUserDeveloper(t *testing.T) {
 // 结构不安全的四种情况一律不动，交给调用方按原错误处理。
 func TestMoveSystemToUserBails(t *testing.T) {
 	cases := map[string]string{
-		"空 body":             ``,
-		"无 messages":         `{"model":"m"}`,
-		"没有 system 文本":       `{"messages":[{"role":"user","content":"u"}]}`,
-		"system 内容为空":        `{"messages":[{"role":"system","content":"  "},{"role":"user","content":"u"}]}`,
-		"system 不是纯文本":       `{"messages":[{"role":"system","content":[{"type":"text","text":"x"}]},{"role":"user","content":"u"}]}`,
-		"没有 user 消息":         `{"messages":[{"role":"system","content":"s"},{"role":"assistant","content":"a"}]}`,
-		"首条 user 是多模态 parts": `{"messages":[{"role":"system","content":"s"},{"role":"user","content":[{"type":"text","text":"u"}]}]}`,
-		"首条不是 system":        `{"messages":[{"role":"assistant","content":"s"},{"role":"user","content":"u"}]}`,
+		"空 body":       ``,
+		"无 messages":   `{"model":"m"}`,
+		"没有 system 文本": `{"messages":[{"role":"user","content":"u"}]}`,
+		"system 内容为空":  `{"messages":[{"role":"system","content":"  "},{"role":"user","content":"u"}]}`,
+		"system 不是纯文本": `{"messages":[{"role":"system","content":[{"type":"text","text":"x"}]},{"role":"user","content":"u"}]}`,
+		"没有 user 消息":   `{"messages":[{"role":"system","content":"s"},{"role":"assistant","content":"a"}]}`,
+		// 数组 content 不再算放弃条件（改由 TestMoveSystemToUserSupportsContentParts 覆盖）；
+		// 这里保留的是「既不是字符串也不是数组」的形态。
+		"首条 user content 为 null": `{"messages":[{"role":"system","content":"s"},{"role":"user","content":null}]}`,
+		"首条 user content 为数字":    `{"messages":[{"role":"system","content":"s"},{"role":"user","content":42}]}`,
+		"首条不是 system":            `{"messages":[{"role":"assistant","content":"s"},{"role":"user","content":"u"}]}`,
 	}
 	for name, in := range cases {
 		out, ok := MoveSystemToUser([]byte(in), "N")
@@ -88,5 +91,64 @@ func TestMoveSystemToUserNeedsNeutral(t *testing.T) {
 	in := `{"messages":[{"role":"system","content":"s"},{"role":"user","content":"u"}]}`
 	if _, ok := MoveSystemToUser([]byte(in), ""); ok {
 		t.Error("neutral 为空时不该应用")
+	}
+}
+
+// 数组 content（Codex / 多模态客户端）也必须能完成 system→user 搬运。
+//
+// 现场：旧实现对 user content 做 `.(string)` 断言，Codex 那套
+// `[{type:"text"},{type:"image_url"}]` 一律失败 → 11-128 的请求级抢救对这些请求
+// 从来不生效，只能把 400 原样透给客户端。
+//
+// 变异判据：把 `case []any:` 分支删掉（或改回 default 放弃），本用例红。
+func TestMoveSystemToUserSupportsContentParts(t *testing.T) {
+	body := []byte(`{"model":"m","messages":[` +
+		`{"role":"system","content":"PERSONA-A"},` +
+		`{"role":"user","content":[` +
+		`{"type":"text","text":"hello"},` +
+		`{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]},` +
+		`{"role":"assistant","content":"hi"}]}`)
+	out, ok := MoveSystemToUser(body, "NEUTRAL")
+	if !ok {
+		t.Fatal("数组 content 也应能完成 system→user 搬运")
+	}
+	var req struct {
+		Messages []struct {
+			Role    string `json:"role"`
+			Content any    `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(out, &req); err != nil {
+		t.Fatalf("输出不是合法 JSON: %v", err)
+	}
+	if len(req.Messages) != 3 {
+		t.Fatalf("system 应原地换成中性提示词，消息条数不变，got %d 条", len(req.Messages))
+	}
+	if req.Messages[0].Role != "system" || req.Messages[0].Content != "NEUTRAL" {
+		t.Fatalf("首条应换成中性提示词，got %+v", req.Messages[0])
+	}
+	parts, ok := req.Messages[1].Content.([]any)
+	if !ok {
+		t.Fatalf("user content 应保持数组形态，got %T", req.Messages[1].Content)
+	}
+	if len(parts) != 3 {
+		t.Fatalf("应插入 1 个 text part（原 2 个 part 保留），got %d", len(parts))
+	}
+	first, _ := parts[0].(map[string]any)
+	if first["type"] != "text" || first["text"] != "PERSONA-A" {
+		t.Fatalf("第一个 part 应是携带 system 原文的 text part，got %+v", parts[0])
+	}
+	second, _ := parts[1].(map[string]any)
+	if second["type"] != "text" || second["text"] != "hello" {
+		t.Fatalf("原有 text part 应逐字保留，got %+v", parts[1])
+	}
+	third, _ := parts[2].(map[string]any)
+	img, _ := third["image_url"].(map[string]any)
+	if third["type"] != "image_url" || img["url"] != "data:image/png;base64,AAAA" {
+		t.Fatalf("图片 part 应逐字保留，got %+v", parts[2])
+	}
+	// 后续消息不受影响。
+	if req.Messages[2].Role != "assistant" || req.Messages[2].Content != "hi" {
+		t.Fatalf("后续消息应原样保留，got %+v", req.Messages[2])
 	}
 }
