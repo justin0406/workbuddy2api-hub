@@ -50,7 +50,7 @@ func TestHealthzAuthReflectsDebt(t *testing.T) {
 func TestHealthzAuthRenewDeadIsNotFailure(t *testing.T) {
 	p := pool.New("")
 	p.Add(&auth.Auth{UID: "rd", ExpiresAt: 9999999999})
-	p.MarkRenewDead("rd")
+	p.MarkRenewDead("rd", "revoked")
 	h := NewHandler(Config{Pool: p})
 	code, body := doHealthz(t, h, "/healthz/auth")
 	if code != http.StatusOK {

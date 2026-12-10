@@ -63,12 +63,14 @@ func (p *Pool) NoteSessionDeadWith(uid, reason string) bool {
 //
 // 只做标记，不改选号/罚号口径：这种号 chat 仍 200，禁用它等于自己先断服（issue #83）；
 // 但面板必须能把它和「冷却/限流」分开——前者等一等会自己好，后者等不到，只能在那天
-// 之前重新登录（issue #296）。清零点与 sessionDeadFails 相同：refresh 成功或人工复活。
-func (p *Pool) MarkRenewDead(uid string) {
+// 之前重新登录（issue #296）。清零点与 sessionDeadFails 相同：refresh 成功、人工复活、
+// 或热重载/重登换上新凭证（issue #370）。kind 来自 upstream.RefreshDeadKind，供面板区分死法。
+func (p *Pool) MarkRenewDead(uid, kind string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e, ok := p.byUID[uid]; ok && !e.renewDead {
+	if e, ok := p.byUID[uid]; ok {
 		e.renewDead = true
+		e.renewDeadKind = kind
 	}
 }
 
@@ -95,7 +97,8 @@ func (p *Pool) NoteSessionAlive(uid string) {
 }
 
 // ClearSessionDead 清连续 12153 计数——账号被证明未死的任何时刻调用：
-// refresh 成功（RunKeepaliveNow）、chat 成功（NoteSuccess）、手工复活（ReviveDisabled）。
+// refresh 成功（RunKeepaliveNow）、chat 成功（NoteSuccess）、手工复活（ReviveDisabled）、
+// 以及重登/热重载换上新凭证（saveLoginAuth、Reconcile，issue #370）。
 func (p *Pool) ClearSessionDead(uid string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -104,8 +107,11 @@ func (p *Pool) ClearSessionDead(uid string) {
 			e.sessionDeadFails = 0
 			p.dirty.Store(true) // 同上：清零不落盘的话，重启后旧计数会把下次失败直接推到阈值
 		}
-		// 走到这里说明 refresh 刚刚成功 ⇒ 续期链路又通了，「不可续期」标记必须撤掉。
+		// 走到这里说明 refresh 刚刚成功（或换上了新凭证）⇒ 续期链路又通了，
+		// 「不可续期」标记必须撤掉。kind 同步清空，否则面板会显示「不可续期 · revoked」
+		// 而标记本身已经没了。
 		e.renewDead = false
+		e.renewDeadKind = ""
 	}
 }
 
@@ -919,6 +925,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		Cooling:              now.Before(e.until) || now.Before(e.breakerUntil),
 		SessionDeadFails:     e.sessionDeadFails,
 		RenewDead:            e.renewDead,
+		RenewDeadKind:        e.renewDeadKind,
 		AccessExpires:        accessExpiry(e),
 		Disabled:             e.disabled,
 		DisabledAt:           disabledAtRFC3339(e),
