@@ -779,6 +779,7 @@ func main() {
 		Tasks:            sch,
 		Audit:            auditLog,
 		BudgetLimit:      cfg.Budget.DailyCreditLimit,
+		BudgetShadow:     cfg.Budget.Shadow,
 		BurstCreditLimit: cfg.Budget.BurstCreditLimit,
 		CacheLowRate:     cfg.Budget.CacheLowRate,
 		// 入站请求体 OOM 护栏 + 11140 连坐暂停（两处都只在启动时读，改完需重启）。
@@ -1293,6 +1294,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	if gw != nil {
 		gw.SetBudgetLimit(newCfg.Budget.DailyCreditLimit)
 		gw.SetBudgetGuards(newCfg.Budget.BurstCreditLimit, newCfg.Budget.CacheLowRate)
+		gw.SetBudgetShadow(newCfg.Budget.Shadow)
 	}
 
 	return restartRequiredFields(baseline, newCfg), nil

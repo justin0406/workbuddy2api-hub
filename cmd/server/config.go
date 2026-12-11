@@ -739,6 +739,9 @@ type Config struct {
 		BurstCreditLimit float64 `json:"burst_credit_limit"`
 		// CacheLowRate 连续 5 轮缓存命中率低于此百分比即冷却 60s（0 = 关闭）。
 		CacheLowRate float64 `json:"cache_low_rate"`
+		// Shadow 试运行：三道闸照常判定并记「本应拒绝」，但一律放行。
+		// 用在调阈值之前——先跑一段确认量级，再关掉它转强制。
+		Shadow bool `json:"shadow"`
 	} `json:"budget"`
 
 	// 解析后
@@ -1274,6 +1277,7 @@ func (c *Config) EnvironmentManagedFields() []string {
 		{"WB2A_ADMIN_AUDIT_FILE", "admin.audit_file", ""},
 		{"WB2A_METRICS_ENABLED", "metrics.enabled", "bool"},
 		{"WB2A_BUDGET_DAILY_CREDIT_LIMIT", "budget.daily_credit_limit", "float"},
+		{"WB2A_BUDGET_SHADOW", "budget.shadow", "bool"},
 		{"WB2A_ALERTING_ENABLED", "alerting.enabled", "bool"}, {"WB2A_ALERTING_WEBHOOK_URL", "alerting.webhook_url", ""},
 	}
 	var out []string

@@ -5,6 +5,7 @@ package server
 
 import (
 	"fmt"
+	"log"
 	"sync"
 	"time"
 
@@ -78,6 +79,19 @@ type dailyBudget struct {
 
 	lastReject string // "burst" / "cache"，仅用于错误信息与面板诊断
 
+	// shadow 试运行模式：闸门照常判定、照常记「本应拒绝」，但**不拦**。
+	//
+	// 为什么需要它：本仓三道闸（日累计 / 突发 / 缓存率）全是硬拦截，阈值又写死在配置里。
+	// 调一个没验证过的阈值，唯一的反馈渠道是「用户被 429」——太贵。shadow 让运维先跑一段
+	// 观察期：把会拦掉多少、拦的是哪道闸记进 /status 与日志，确认量级合理再转强制。
+	//
+	// rejected 与 shadowRejected 是两套计数，**不合并**：前者是「真被拒的请求数」（运维
+	// 对账用），后者是「如果开强制本会被拒的数量」（调阈值用）。混在一起会让两边都失去意义。
+	shadow         bool
+	shadowRejected int64
+	lastShadow     string
+	lastShadowLog  time.Time
+
 	// 落盘状态（budget_persist.go）：statePath 为空 = 纯内存（测试/裸用）。
 	// dirty 只在真正改了持久化字段时置位；flush 走 1s 节流的后台 goroutine。
 	flushMu    sync.Mutex // 串行化「快照+清 dirty+写盘」，避免慢写覆盖新快照
@@ -119,6 +133,55 @@ func (b *dailyBudget) setGuards(burstLimit, cacheLowRate float64) {
 	b.mu.Unlock()
 }
 
+// withShadow 构造期设置试运行开关（启动走这条；运行中改走 SetBudgetShadow）。
+func (b *dailyBudget) withShadow(on bool) *dailyBudget {
+	if b != nil {
+		b.shadow = on
+	}
+	return b
+}
+
+// setShadow 热切换试运行模式。切换不清任何计数。
+func (b *dailyBudget) setShadow(on bool) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.shadow = on
+	b.mu.Unlock()
+}
+
+// shouldRejectLocked 记录一次闸门命中，返回「调用方是否应当真的拒绝」。
+//
+// shadow 模式下返回 false（放行），但照样记 shadowRejected / lastShadow 并打日志——
+// 试运行的价值全在这条记录上，不记录等于没开。
+// 日志走 30s 节流：shadow 期间命中是常态，逐条打会把日志刷爆，反而看不见。
+func (b *dailyBudget) shouldRejectLocked(reason, msg string) bool {
+	b.dirtyState = true
+	if !b.shadow {
+		b.rejected++
+		b.lastReject = reason
+		return true
+	}
+	b.shadowRejected++
+	b.lastShadow = reason
+	if now := time.Now(); now.Sub(b.lastShadowLog) >= 30*time.Second {
+		b.lastShadowLog = now
+		log.Printf("budget shadow: 本应拒绝（%s）%s；累计 %d 次", reason, msg, b.shadowRejected)
+	}
+	return false
+}
+
+// shadowSnapshot 试运行观测：本应拒绝的累计次数 + 最近一次命中的闸门。
+func (b *dailyBudget) shadowSnapshot() (on bool, hits int64, last string) {
+	if b == nil {
+		return false, 0, ""
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.shadow, b.shadowRejected, b.lastShadow
+}
+
 // admit 过闸并预留额度：同一把锁内判 used+pending+reserve 是否超限，未超限才
 // pending += reserve 并发出 ticket。返回 (ticket, 放行, 拒因)。
 //
@@ -143,10 +206,10 @@ func (b *dailyBudget) admit() (*budgetTicket, bool, string) {
 	if b.limit > 0 {
 		r := b.reserveLocked()
 		if b.used+b.pending+r > b.limit {
-			b.rejected++
-			b.lastReject = "daily"
-			b.dirtyState = true
-			return nil, false, ""
+			if b.shouldRejectLocked("daily", fmt.Sprintf(
+				"used %.2f + pending %.2f + reserve %.2f > limit %.2f", b.used, b.pending, r, b.limit)) {
+				return nil, false, ""
+			}
 		}
 	}
 	if b.burstLimit > 0 {
@@ -156,21 +219,21 @@ func (b *dailyBudget) admit() (*budgetTicket, bool, string) {
 			sum += s.credit
 		}
 		if sum >= b.burstLimit {
-			b.rejected++
-			b.lastReject = "burst"
-			b.dirtyState = true
-			return nil, false, fmt.Sprintf(
+			msg := fmt.Sprintf(
 				"credit burst guard: %.2f credits within %s (limit %.2f); 该模型近期单位时间耗分过高，稍后再试",
 				sum, budgetBurstWindow, b.burstLimit)
+			if b.shouldRejectLocked("burst", msg) {
+				return nil, false, msg
+			}
 		}
 	}
 	if b.cacheLowRate > 0 && b.cacheStreak >= budgetCacheStreak && now.Before(b.cacheCoolTill) {
-		b.rejected++
-		b.lastReject = "cache"
-		b.dirtyState = true
-		return nil, false, fmt.Sprintf(
+		msg := fmt.Sprintf(
 			"cache hit rate below %.1f%% for %d consecutive rounds; 前缀缓存未命中导致按全量计费，冷却 %s 后自动放行",
 			b.cacheLowRate, b.cacheStreak, time.Until(b.cacheCoolTill).Truncate(time.Second))
+		if b.shouldRejectLocked("cache", msg) {
+			return nil, false, msg
+		}
 	}
 	// 闸关（limit<=0）时不发 ticket、不累加 pending：关着就该零开销。
 	if b.limit <= 0 {
@@ -326,6 +389,15 @@ func (h *Handler) SetBudgetLimit(limit float64) {
 		return
 	}
 	h.budget.setLimit(limit)
+}
+
+// SetBudgetShadow 热切换试运行模式：闸门照常判定并记「本应拒绝」，但不拦。
+// 切换不清已累计的计数（观察期要能跨重启前的读数对比，切来切去也说得清）。
+func (h *Handler) SetBudgetShadow(on bool) {
+	if h == nil || h.budget == nil {
+		return
+	}
+	h.budget.setShadow(on)
 }
 
 // SetBudgetGuards 热改突发/缓存闸。<=0 关闭对应闸。

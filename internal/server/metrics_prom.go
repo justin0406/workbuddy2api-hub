@@ -246,7 +246,7 @@ func promPoolStateValue(h pool.RealmHealth, state string) int {
 	return 0
 }
 
-func writePromMetrics(snap MetricsSnapshot, health []promRealmHealth, sticky int, explore int64, wafActive bool) string {
+func writePromMetrics(snap MetricsSnapshot, health []promRealmHealth, sticky int, explore int64, wafActive bool, shadowOn bool, shadowRejected int64, shadowLast string) string {
 	w := newPromWriter()
 	w.family("wb2api_pool_accounts_total", "Accounts in the pool.", "gauge")
 	for _, rh := range health {
@@ -264,6 +264,21 @@ func writePromMetrics(snap MetricsSnapshot, health []promRealmHealth, sticky int
 	}
 	w.family("wb2api_sticky_sessions", "Sticky sessions.", "gauge")
 	w.sample("wb2api_sticky_sessions", float64(sticky))
+	// shadow 试运行（M4）：闸门本应拒绝的次数。带 reason 标签才能回答「哪道闸最紧」。
+	// shadow_active 用 gauge 而不是只靠有没有这个指标：抓不到 = 没开，和抓到 0 = 开了没命中
+	// 是两种完全不同的状态，运维调阈值时看错的代价很高。
+	w.family("wb2api_budget_shadow_active", "1 when budget gates run in shadow (evaluate only, never reject).", "gauge")
+	if shadowOn {
+		w.sample("wb2api_budget_shadow_active", 1)
+	} else {
+		w.sample("wb2api_budget_shadow_active", 0)
+	}
+	w.family("wb2api_budget_shadow_rejected_total", "Budget gate hits that enforcement would have rejected.", "counter")
+	reason := shadowLast
+	if reason == "" {
+		reason = "none"
+	}
+	w.sample("wb2api_budget_shadow_rejected_total", float64(shadowRejected), "reason", reason)
 	w.family("wb2api_cost_explore_events_total", "costTier explore events.", "counter")
 	w.sample("wb2api_cost_explore_events_total", float64(explore))
 	w.family("wb2api_waf_ip_block_active", "1 when IP-level WAF block is active.", "gauge")
@@ -334,7 +349,8 @@ func (h *Handler) promMetrics(w http.ResponseWriter, r *http.Request) {
 		sticky = h.cfg.StickyCount()
 	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-	_, _ = w.Write([]byte(writePromMetrics(snap, health, sticky, explore, h.wafIP.active())))
+	shadowOn, shadowRejected, shadowLast := h.budget.shadowSnapshot()
+	_, _ = w.Write([]byte(writePromMetrics(snap, health, sticky, explore, h.wafIP.active(), shadowOn, shadowRejected, shadowLast)))
 }
 
 func (h *Handler) WAFActive() bool { return h.wafIP.active() }

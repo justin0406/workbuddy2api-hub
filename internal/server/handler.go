@@ -114,6 +114,8 @@ type Config struct {
 	Audit *AuditLog
 	// BudgetLimit <=0 不拦。按 CST 日累计观测到的 credit。
 	BudgetLimit float64
+	// BudgetShadow 启动时的试运行开关（运行中可热改，见 SetBudgetShadow）。
+	BudgetShadow bool
 	// BurstCreditLimit <=0 不拦：5 分钟窗口内累计 credit 达此值即拒（issue #229）。
 	BurstCreditLimit float64
 	// CacheLowRate <=0 不拦：连续 5 轮命中率低于此百分比即冷却 60s（issue #229）。
@@ -322,7 +324,7 @@ func NewHandler(cfg Config) *Handler {
 		videoProbe:   newTaskProber(videoProbeConfig),
 		threeDLedger: newThreeDTaskStore(),
 		threeDProbe:  newTaskProber(threeDProbeConfig),
-		budget:       newDailyBudget(cfg.BudgetLimit),
+		budget:       newDailyBudget(cfg.BudgetLimit).withShadow(cfg.BudgetShadow),
 	}
 	h.budget.setGuards(cfg.BurstCreditLimit, cfg.CacheLowRate)
 	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletions))
@@ -592,6 +594,7 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 	// 行对照即可读出「探索→毕业」全链路（单一事实来源，不做双表示）。零回归只增键。
 	exploreEvents, exploreLast := h.cfg.Pool.CostExploreStatus()
 	budgetUsed, budgetLimit, budgetRejected, budgetLastReject := h.budget.snapshot()
+	budgetShadowOn, budgetShadowHits, budgetShadowLast := h.budget.shadowSnapshot()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"accounts":       h.cfg.Pool.List(),
 		"total":          total,
@@ -662,6 +665,11 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 			"rejected":    budgetRejected,
 			"last_reject": budgetLastReject,
 			"day":         cstDay(time.Now()),
+			// shadow 试运行：本应拒绝的累计与最近命中的闸门。字段名带 shadow 前缀，
+			// 不与上面四个同名——面板/告警照旧读 rejected，不会把「试运行命中」看成真拒绝。
+			"shadow":          budgetShadowOn,
+			"shadow_rejected": budgetShadowHits,
+			"shadow_last":     budgetShadowLast,
 		},
 	})
 }
