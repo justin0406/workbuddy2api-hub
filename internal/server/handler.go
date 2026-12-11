@@ -116,6 +116,8 @@ type Config struct {
 	BudgetLimit float64
 	// BudgetShadow 启动时的试运行开关（运行中可热改，见 SetBudgetShadow）。
 	BudgetShadow bool
+	// Callers 具名调用方（多 key）；空表时鉴权只认 APIKey，行为与未加这一层前相同。
+	Callers []CallerLimit
 	// BurstCreditLimit <=0 不拦：5 分钟窗口内累计 credit 达此值即拒（issue #229）。
 	BurstCreditLimit float64
 	// CacheLowRate <=0 不拦：连续 5 轮命中率低于此百分比即冷却 60s（issue #229）。
@@ -300,6 +302,7 @@ type Handler struct {
 	threeDLedger *threeDTaskStore
 	threeDProbe  taskProber
 	budget       *dailyBudget
+	callers      *callerGates
 }
 
 // NewHandler 构建 handler。
@@ -325,6 +328,7 @@ func NewHandler(cfg Config) *Handler {
 		threeDLedger: newThreeDTaskStore(),
 		threeDProbe:  newTaskProber(threeDProbeConfig),
 		budget:       newDailyBudget(cfg.BudgetLimit).withShadow(cfg.BudgetShadow),
+		callers:      newCallerGates(cfg.Callers),
 	}
 	h.budget.setGuards(cfg.BurstCreditLimit, cfg.CacheLowRate)
 	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletions))
@@ -461,12 +465,32 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !httpauth.VerifyBearer(r, h.loadLive().APIKey) {
+		// 具名调用方优先：配了 callers 的部署里，每个 key 有自己的 name 与限流。
+		// 认不出具名身份时回落到全局 APIKey——全局 key 不受任何 per-caller 限流，
+		// 它是运维自己的钥匙，给它加限流只会在排障时反咬。
+		name, named := h.callers.identify(r)
+		if named {
+			release, err := h.callers.admit(name)
+			if err != nil {
+				w.Header().Set("Retry-After", "1")
+				writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_exceeded", err.Error())
+				return
+			}
+			defer release()
+		} else if !httpauth.VerifyBearer(r, h.loadLive().APIKey) {
 			writeOpenAIError(w, http.StatusUnauthorized, "invalid_api_key", "missing or invalid API key")
 			return
 		}
 		next(w, r)
 	}
+}
+
+// SetCallers 热重载具名调用方。同名条目保留运行态计数（见 callerGates.replace）。
+func (h *Handler) SetCallers(limits []CallerLimit) {
+	if h == nil || h.callers == nil {
+		return
+	}
+	h.callers.replace(limits)
 }
 
 func (h *Handler) healthz(w http.ResponseWriter, r *http.Request) {
@@ -659,6 +683,7 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 			"events_total": exploreEvents,
 			"per_model":    exploreLast,
 		},
+		"callers": h.callers.stats(),
 		"daily_budget": map[string]any{
 			"used":        budgetUsed,
 			"limit":       budgetLimit,

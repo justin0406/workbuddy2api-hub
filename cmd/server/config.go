@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/justin0406/workbuddy2api-hub/internal/prompt"
+	"github.com/justin0406/workbuddy2api-hub/internal/server"
 	"github.com/justin0406/workbuddy2api-hub/internal/safefile"
 	"github.com/justin0406/workbuddy2api-hub/internal/upstream"
 )
@@ -751,6 +752,10 @@ type Config struct {
 		// 用在调阈值之前——先跑一段确认量级，再关掉它转强制。
 		Shadow bool `json:"shadow"`
 	} `json:"budget"`
+
+	// Callers 具名调用方：每项自带 key 与两条限流。空表时 /v1/* 只认 api_key，
+	// 行为与未加这一层前逐字相同。改动即时生效（无需重启）。
+	Callers []server.CallerLimit `json:"callers"`
 
 	// 解析后
 	SoftRateDur            time.Duration `json:"-"`
@@ -1686,6 +1691,32 @@ func (c *Config) normalize() error {
 	}
 	if c.Budget.CacheLowRate < 0 || c.Budget.CacheLowRate > 100 {
 		return fmt.Errorf("budget.cache_low_rate: %v 须在 0-100 之间（百分比）；0 = 关闭", c.Budget.CacheLowRate)
+	}
+	// 具名调用方：重名/重复 key 都是静默丢配置——后一条在 map 里覆盖前一条，运维会看到
+	// 「配了三个 key 只有两个能用」却没有任何报错。这里直接拒，宁可起不来。
+	seenName := map[string]bool{}
+	seenKey := map[string]bool{}
+	for i, cl := range c.Callers {
+		if strings.TrimSpace(cl.Name) == "" {
+			return fmt.Errorf("callers[%d]: name 不能为空（无名条目无法在 /status 对账）", i)
+		}
+		if seenName[cl.Name] {
+			return fmt.Errorf("callers[%d]: name %q 重复", i, cl.Name)
+		}
+		seenName[cl.Name] = true
+		if cl.Key == "" {
+			return fmt.Errorf("callers[%d] (%s): key 不能为空", i, cl.Name)
+		}
+		if seenKey[cl.Key] {
+			return fmt.Errorf("callers[%d] (%s): key 与前面的调用方重复", i, cl.Name)
+		}
+		seenKey[cl.Key] = true
+		if cl.RPM < 0 || cl.MaxInFlight < 0 {
+			return fmt.Errorf("callers[%d] (%s): rpm / max_in_flight 不得为负；0 = 不限", i, cl.Name)
+		}
+		if cl.Key == c.APIKey {
+			return fmt.Errorf("callers[%d] (%s): key 与全局 api_key 相同；全局 key 不受 per-caller 限流，两者必须是不同的钥匙", i, cl.Name)
+		}
 	}
 	if c.Admin.Enabled && strings.TrimSpace(c.APIKey) == "" {
 		return fmt.Errorf("admin.enabled=true 但 api_key 为空")
