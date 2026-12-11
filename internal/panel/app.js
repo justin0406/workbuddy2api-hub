@@ -2374,6 +2374,7 @@ const CFG_MAP = {
   sanitize_brand_scope: ['features', 'sanitize_brand_scope'],
   response_identity_restore: ['features', 'response_identity_restore'],
   embeddings_enabled: ['features', 'embeddings_enabled'],
+  embeddings_cache: ['features', 'embeddings_cache'],
   three_d_enabled: ['features', 'three_d_enabled'],
   session_sticky_enabled: ['session_sticky', 'enabled'],
   request_client_info: ['logging', 'request_client_info'],

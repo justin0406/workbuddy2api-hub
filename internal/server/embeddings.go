@@ -127,7 +127,10 @@ func normalizeEmbeddingsResponse(raw []byte, want int) ([]byte, error) {
 }
 
 func (h *Handler) embeddings(w http.ResponseWriter, r *http.Request) {
-	if !h.loadLive().EmbeddingsEnabled {
+	// 一次取快照，两处读它（端点开关 + 响应缓存开关）：Live 为 nil 时 loadLive 会
+	// 现造快照（白名单还要归一化一次），每请求调两次纯属白花。
+	live := h.loadLive()
+	if !live.EmbeddingsEnabled {
 		writeOpenAIError(w, http.StatusForbidden, "embeddings_disabled",
 			"嵌入端点未开启：请在面板配置里打开 features.embeddings_enabled（默认关闭）")
 		return
@@ -176,6 +179,28 @@ func (h *Handler) embeddings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 确定性响应缓存（features.embeddings_cache，默认关闭）：同一 (域, 模型, 输入序列)
+	// 只可能是同一组向量，命中直接回缓存字节，不打上游、不烧号。
+	//
+	// 查必须在**打上游之前**：缓存的全部意义就是省掉这次上游调用，放在归一化之后
+	// 意味着先把上游烧完再「命中」，那等于没有缓存。写回点则在归一化成功之后（见下），
+	// 两处合起来才满足「只有 200 且归一化成功才进缓存」。
+	//
+	// 开关关闭时 cacheKey 保持空串：不算 key、不查、不写、不序列化输入，
+	// 请求路径与未加缓存前逐字相同。
+	var cacheKey string
+	if live.EmbeddingsCache {
+		cacheKey = embedCacheKey(realm, bare, inputs)
+		if cached, ok := embeddingsCache.get(cacheKey); ok {
+			st := embeddingsCache.stat()
+			log.Printf("embeddings cache hit realm=%s model=%s inputs=%d bytes=%d entries=%d hits=%d misses=%d",
+				realm, bare, len(inputs), len(cached), st.Entries, st.Hits, st.Misses)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(cached)
+			return
+		}
+	}
+
 	tried := map[string]bool{}
 	var lastErr error
 	for attempt := 0; attempt < embeddingsAttempts; attempt++ {
@@ -192,6 +217,12 @@ func (h *Handler) embeddings(w http.ResponseWriter, r *http.Request) {
 				log.Printf("embeddings %s: 响应形状异常: %v", logfmt.Label(a.UID, a.Nickname), nerr)
 				writeOpenAIError(w, http.StatusBadGateway, "upstream_error", nerr.Error())
 				return
+			}
+			if cacheKey != "" {
+				// 只到这里才写缓存：走到这一行意味着上游回了 200 且归一化成功
+				// （形状异常在上面已经 502 返回）。缓存的是 out 而不是 data——上游
+				// 原文的形状（缺 object/index）不该被钉住。
+				embeddingsCache.put(cacheKey, out)
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write(out)

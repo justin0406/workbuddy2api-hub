@@ -23,6 +23,9 @@ type Snapshot struct {
 	// EmbeddingsEnabled 实验特性 /v1/embeddings 总开关（features.embeddings_enabled）；
 	// 默认 false，面板保存后热生效。
 	EmbeddingsEnabled bool // 嵌入端点开关
+	// EmbeddingsCache /v1/embeddings 的确定性响应缓存开关（features.embeddings_cache）；
+	// 默认 false，面板保存后热生效。关闭时请求路径与未加缓存前逐字相同。
+	EmbeddingsCache bool // 嵌入响应缓存开关
 	// RemainingPriority 剩余配额预测降权开关（features.remaining_priority_enabled）；
 	// predict.Tracker 的 Enabled 闭包读它，面板保存后热生效。默认 false。
 	RemainingPriority bool

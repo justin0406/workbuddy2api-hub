@@ -413,6 +413,14 @@ type Config struct {
 		// 关闭时端点仍在，但回 403 embeddings_disabled（而不是 404：让调用方看得出
 		// 「功能存在、只是没开」，不用去猜路径拼错）。
 		EmbeddingsEnabled bool `json:"embeddings_enabled"`
+		// EmbeddingsCache 实验特性：/v1/embeddings 的确定性响应缓存（默认关闭）。
+		// 打开后同一 (域, 模型, 输入序列) 的重复请求直接命回进程内缓存，不打上游、
+		// 不烧积分——RAG 客户端在会话开始/重连时经常原样重发同一条 embedding 请求。
+		// 只缓存「200 且归一化成功」的响应（坏的 502 不会被钉住），TTL 10 分钟 /
+		// 512 条 / 32 MiB，淘汰按最久未用（见 internal/server/embedcache.go）。
+		// 关闭时请求路径与未加缓存前逐字相同：不算键、不查、不写、不多一次序列化。
+		// 面板保存后经 livecfg 热生效。
+		EmbeddingsCache bool `json:"embeddings_cache"`
 
 		// RemainingPriority 剩余配额预测降权（internal/predict）的总开关，缺省 false。
 		// 开启后：撞线（6004）历史反推每个 (账号, 模型) 的 24h 预算，剩余占比

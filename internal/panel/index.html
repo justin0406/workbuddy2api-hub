@@ -2316,6 +2316,11 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
               <input type="checkbox" name="embeddings_enabled"></div>
             <div class="hint">实验特性，默认关闭。上游嵌入模型与对话模型是两套注册表，实测只有 <code>bge-m3</code>（1024 维）可用；
               关闭时端点仍在但回 403 <code>embeddings_disabled</code>。改动即时生效。</div>
+            <div class="switch"><span class="lb">嵌入响应缓存</span>
+              <input type="checkbox" name="embeddings_cache"></div>
+            <div class="hint">默认关闭。打开后同一（域, 模型, 输入序列）的重复请求直接命回进程内缓存，不打上游、不烧积分——
+              RAG 客户端在会话开始/重连时常原样重发同一条请求。只缓存「200 且归一化成功」的响应（坏的 502 不会被钉住），
+              10 分钟过期 / 512 条 / 32 MiB 上限，按最久未用淘汰。命中会在日志留一行。改动即时生效。</div>
             <div class="switch"><span class="lb">混元 3D 生成 /v1/3d/*</span>
               <input type="checkbox" name="three_d_enabled"></div>
             <div class="hint">实验特性，默认关闭。关闭时端点回 403 <code>three_d_disabled</code>，MCP 的
