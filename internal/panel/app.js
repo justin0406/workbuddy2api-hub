@@ -3792,12 +3792,14 @@ function renderUsageDim() {
   $('usDimBody').innerHTML = rows.map(x => {
     const isAcct = usDim === 'account';
     const key = isAcct ? String(x.key || '').slice(0, 8) : x.key;
+    // 账号行：主文本「备注 / 昵称 / uid8」三档回落，另挂 uid8 虚体保证能定位；
+    // 副行只在有备注时放昵称——没备注时主文本已经是昵称，副行再写一遍是同一句话重复。
     return usRow(key,
-      isAcct ? (x.extra || '') : '',
+      isAcct ? (remarkOf(x.key) ? (x.extra || '') : '') : '',
       x,
       isAcct ? '<td class="num">' + esc(x.realm || '') + '</td>' : '',
       m.withPerf,
-      isAcct ? remarkName(x.key, esc(key)) : '');
+      isAcct ? remarkNameWithUID(x.key, esc(key)) : '');
   }).join('') || '<tr><td colspan="' + m.span + '" class="empty">暂无数据</td></tr>';
   $('usDimNote').textContent = rows.length + ' 行 · 请求数含失败尝试';
 }
@@ -5159,22 +5161,50 @@ async function autoMigrateRemarks() {
     await reloadRemarkViews();
   }
 }
+// 账号记录（服务端 overview 快照里的一条），按完整 uid 精确匹配；查不到返回 null。
+function accountOf(uid) {
+  const u = String(uid == null ? '' : uid);
+  if (!u) return null;
+  return ((overviewData && overviewData.accounts) || []).find(s => String(s.uid || '') === u) || null;
+}
+// 服务端昵称；没有记录/昵称为空白返回空串。
+// 必须 trim：上游偶尔回 "   "，非空判断会放过它，界面上就变成一片空白。
+function nicknameOf(uid) {
+  const a = accountOf(uid);
+  const n = a && a.nickname != null ? String(a.nickname).trim() : '';
+  return n;
+}
 // 备注值取自服务端下发的 overviewData.accounts[].remark（完整 uid）。
 function remarkOf(uid) {
-  const u = String(uid == null ? '' : uid);
-  if (!u) return '';
-  const acc = ((overviewData && overviewData.accounts) || []).find(s => s.uid === u);
-  return acc ? String(acc.remark || '') : '';
+  const a = accountOf(uid);
+  return a ? String(a.remark || '') : '';
 }
-/* nameHtml 必须是已转义的 HTML；有备注时返回「备注 + 原标识（浅色虚体）」 */
+/* nameHtml 必须是已转义的 HTML。回落链「备注 → 服务端昵称 → 调用点自己拼的兜底」：
+   显示名的判定必须收在这里。此前没备注时原样返回 nameHtml，而三十多个调用点各自拼的
+   兜底值不同（uid8 / uid12 / 昵称/未命名 / 昵称||uid），同一个账号在五个页面能显示成
+   五种样子，运维对不上号。昵称为空（上游没给 / 快照里没这个号）时才用调用点的值，
+   行为与改动前一致。 */
 function remarkName(uid, nameHtml) {
   const r = remarkOf(uid);
-  return r ? esc(r) + '<span class="rm-ghost">' + nameHtml + '</span>' : nameHtml;
+  if (r) return esc(r) + '<span class="rm-ghost">' + nameHtml + '</span>';
+  const nick = nicknameOf(uid);
+  return nick ? esc(nick) : nameHtml;
 }
 /* 纯文本上下文（title / toast / confirm / option / textContent）不能塞 HTML */
 function remarkText(uid, name) {
   const r = remarkOf(uid);
-  return r ? r + ' ' + name : name;
+  if (r) return r + ' ' + name;
+  const nick = nicknameOf(uid);
+  return nick || name;
+}
+/* 只有一列账号标识、没有独立 uid 列的表（用量按账号 / 配额扫描 / 模型限流明细）用这个：
+   昵称顶掉 uid 之后就定位不到是哪个号，所以没备注时输出「昵称 + 浅色 uid」两样都留。
+   有备注时与 remarkName 完全一致（备注 + 原标识虚体）。 */
+function remarkNameWithUID(uid, uidHtml) {
+  const r = remarkOf(uid);
+  if (r) return esc(r) + '<span class="rm-ghost">' + uidHtml + '</span>';
+  const nick = nicknameOf(uid);
+  return nick ? esc(nick) + '<span class="rm-ghost">' + uidHtml + '</span>' : uidHtml;
 }
 /* C 类：只拿得到「昵称(uid8)」标签，按 uid 前 8 位反查；前缀撞车或查不到就原样返回。
    shown 可覆盖展示文本（请求记录表格只显示剥掉括号的昵称，但仍按完整标签反查）。 */

@@ -2095,7 +2095,7 @@ const vm = require('vm');
 const src = fs.readFileSync(process.argv[2], 'utf8');
 const escStart = src.indexOf('function esc(');
 const escEnd = src.indexOf('function ago(');
-const start = src.indexOf('// 备注值取自服务端');
+const start = src.indexOf('// 账号记录（服务端 overview 快照');
 const end = src.indexOf('/* 旧版本机备注迁移');
 if (escStart < 0 || escEnd < 0) throw new Error('esc helpers not found');
 if (start < 0 || end < 0) throw new Error('remark helpers not found');
@@ -2107,8 +2107,11 @@ vm.runInContext("'use strict';\n" +
   '{ uid: "abcdef1234567890", nickname: "张三", remark: "JTOL" }, ' +
   '{ uid: "deadbeef00001111", remark: "<b>x</b>" }, ' +
   '{ uid: "cafe000000000001", remark: "撞车A" }, ' +
-  '{ uid: "cafe000000000002", remark: "撞车B" } ] };' +
-  '\nthis.remarkName=remarkName; this.remarkText=remarkText; this.remarkLabel=remarkLabel; this.remarkSysLog=remarkSysLog;',
+  '{ uid: "cafe000000000002", remark: "撞车B" }, ' +
+  '{ uid: "1111222233334444", nickname: "只有昵称" }, ' +
+  '{ uid: "5555666677778888", nickname: "   " } ] };' +
+  '\nthis.remarkName=remarkName; this.remarkText=remarkText; this.remarkLabel=remarkLabel; this.remarkSysLog=remarkSysLog;' +
+  'this.remarkNameWithUID=remarkNameWithUID; this.nicknameOf=nicknameOf; this.accountOf=accountOf;',
   ctx
 );
 process.stdout.write(JSON.stringify({
@@ -2124,6 +2127,13 @@ process.stdout.write(JSON.stringify({
   labelCollision: ctx.remarkLabel('撞车(cafe0000)'),
   labelMissing: ctx.remarkLabel('路人(99999999)'),
   labelNoParen: ctx.remarkLabel('—'),
+  nickOnly: ctx.remarkName('1111222233334444', '11112222'),
+  nickBlank: ctx.remarkName('5555666677778888', '55556666'),
+  textNickOnly: ctx.remarkText('1111222233334444', '11112222'),
+  textNickBlank: ctx.remarkText('5555666677778888', '55556666'),
+  withUIDRemarked: ctx.remarkNameWithUID('abcdef1234567890', 'abcdef12'),
+  withUIDNickOnly: ctx.remarkNameWithUID('1111222233334444', '11112222'),
+  withUIDNeither: ctx.remarkNameWithUID('9999999999999999', '99999999'),
   sysLogHit: ctx.remarkSysLog('WARN: chat acct=张三(abcdef12) 429'),
   sysLogOther: ctx.remarkSysLog('WARN: chat acct=路人(99999999) 429'),
 }));`
@@ -2143,6 +2153,12 @@ process.stdout.write(JSON.stringify({
 		`"textRemarked":"JTOL 张三","textPlain":"张三",` +
 		`"labelUnique":"JTOL 张三(abcdef12)","labelShown":"JTOL 张三",` +
 		`"labelCollision":"撞车(cafe0000)","labelMissing":"路人(99999999)","labelNoParen":"—",` +
+		// 没写备注时回落到服务端昵称；昵称是空白/快照里没这个号才用调用点自己拼的兜底。
+		`"nickOnly":"只有昵称","nickBlank":"55556666","textNickOnly":"只有昵称","textNickBlank":"55556666",` +
+		// 只有一列账号标识的表：昵称顶掉 uid 之后定位不到是哪个号，故两样都留。
+		`"withUIDRemarked":"JTOL<span class=\"rm-ghost\">abcdef12</span>",` +
+		`"withUIDNickOnly":"只有昵称<span class=\"rm-ghost\">11112222</span>",` +
+		`"withUIDNeither":"99999999",` +
 		`"sysLogHit":"WARN: chat acct=JTOL 张三(abcdef12) 429",` +
 		`"sysLogOther":"WARN: chat acct=路人(99999999) 429"}`
 	if strings.TrimSpace(string(out)) != want {
