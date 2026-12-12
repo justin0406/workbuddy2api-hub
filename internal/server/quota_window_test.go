@@ -60,3 +60,79 @@ func TestChatParksAccountOnQuotaPercent(t *testing.T) {
 		t.Fatalf("error=%+v 应为额度语义（insufficient_quota + model_quota_window）", resp.Error)
 	}
 }
+
+// TestModelQuotaWindowFields 只有「最早解封在 10 分钟以外」的窗口才带字段；
+// retryable:false 只在 notRetryable（自家按窗口百分比停车）时带——上游 6004 换模型
+// 就能继续跑，标成不可重试会把客户端整轮打死。
+func TestModelQuotaWindowFields(t *testing.T) {
+	if got := modelQuotaWindowFields(time.Time{}, true); got != nil {
+		t.Fatalf("零值 Until 不该带字段，got %v", got)
+	}
+	if got := modelQuotaWindowFields(time.Now().Add(2*time.Minute), true); got != nil {
+		t.Fatalf("剩余 2 分钟的窗口不该带字段，got %v", got)
+	}
+
+	until := time.Now().Add(20 * time.Minute)
+	got := modelQuotaWindowFields(until, true)
+	if got == nil {
+		t.Fatal("剩余 20 分钟的窗口应带字段")
+	}
+	if v, ok := got["retryable"].(bool); !ok || v {
+		t.Fatalf("自家窗口停车应带 retryable:false，got %v", got["retryable"])
+	}
+	if secs, ok := got["reset_at"].(int64); !ok || secs != until.Unix() {
+		t.Fatalf("reset_at=%v want %d", got["reset_at"], until.Unix())
+	}
+
+	// 上游模型级限流（6000/6004）：只给 reset_at，不给 retryable。
+	soft := modelQuotaWindowFields(until, false)
+	if _, ok := soft["retryable"]; ok {
+		t.Fatalf("上游模型限流不该标 retryable:false（换模型可继续），got %v", soft)
+	}
+	if secs, ok := soft["reset_at"].(int64); !ok || secs != until.Unix() {
+		t.Fatalf("上游模型限流的 reset_at=%v want %d", soft["reset_at"], until.Unix())
+	}
+}
+
+// TestChatQuotaWindowCarriesResetAtAndRetryable 全池按窗口百分比停车且重置在 10 分钟
+// 以外时，429 响应体要带 error.reset_at（Unix 秒）与 error.retryable=false：客户端
+// 才能直接展示真实重置时刻、而不是按默认退避空转。
+func TestChatQuotaWindowCarriesResetAtAndRetryable(t *testing.T) {
+	reset := time.Now().Add(2 * time.Hour)
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		return 200, fmt.Sprintf(
+			`data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4,"quota":{"model":"glm-5.2","percent":95,"reset_at":"%d","shared_models":[]}}}`+"\n\n"+
+				"data: [DONE]\n\n", reset.Unix()), false
+	})
+	p := testPoolWith(&auth.Auth{UID: "q2", AccessToken: "at-q2", ExpiresAt: 9999999999})
+	p.SetModelQuotaSkipPercent(90)
+	h := NewHandler(Config{Pool: p, Upstream: up})
+
+	body := `{"model":"glm-5.2","stream":true,"messages":[{"role":"user","content":"hi"}]}`
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body)))
+	if rec.Code != 200 {
+		t.Fatalf("首发 code=%d body=%s", rec.Code, rec.Body)
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body)))
+	if rec.Code != 429 {
+		t.Fatalf("code=%d body=%s (want 429)", rec.Code, rec.Body)
+	}
+	var resp struct {
+		Error struct {
+			Retryable *bool  `json:"retryable"`
+			ResetAt   *int64 `json:"reset_at"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("bad json: %v body=%s", err, rec.Body)
+	}
+	if resp.Error.Retryable == nil || *resp.Error.Retryable {
+		t.Fatalf("自家窗口停车应带 retryable:false，got %v; body=%s", resp.Error.Retryable, rec.Body)
+	}
+	if resp.Error.ResetAt == nil || *resp.Error.ResetAt != reset.Unix() {
+		t.Fatalf("reset_at=%v want %d; body=%s", resp.Error.ResetAt, reset.Unix(), rec.Body)
+	}
+}

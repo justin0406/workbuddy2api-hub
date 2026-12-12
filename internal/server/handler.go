@@ -3446,11 +3446,19 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if retryAfterSec > 0 {
 		w.Header().Set("Retry-After", strconv.Itoa(retryAfterSec))
 	}
+	// 长时间额度窗口的结构化字段（对齐上游 unavailable_pool）：全池该模型被「用量
+	// 配额」挡住、且最早解封在 10 分钟以外时，响应体带 reset_at（Unix 秒），客户端
+	// （Hermes 等）可立即展示真实重置时刻，而不是按默认退避空转。
+	// retryable:false 只随「自家按窗口停车」一起发，理由见 modelQuotaWindowFields。
+	var quotaFields map[string]any
+	if ue == nil && (modelBlockAllQuota(modelBlock) || modelBlockAllWindowQuota(modelBlock)) {
+		quotaFields = modelQuotaWindowFields(modelBlock.Until, modelBlockAllWindowQuota(modelBlock))
+	}
 	switch {
 	case quotaCode != 0:
-		writeModelQuotaError(w, quotaCode, msg, hint)
+		writeModelQuotaErrorExtra(w, quotaCode, msg, hint, quotaFields)
 	case quota:
-		writeOpenAIQuotaError(w, msg, hint)
+		writeOpenAIQuotaErrorExtra(w, msg, hint, quotaFields)
 	case code == "upstream_busy":
 		// 排队错误：响应头已提交时写成客户端能识别的可重试形态，见 writeUpstreamBusyError。
 		writeUpstreamBusyError(w, retryAfterSec, msg, hint)
@@ -3525,6 +3533,32 @@ func modelBlockAllSoftRate(blk pool.ModelBlockStatus) bool {
 		}
 	}
 	return true
+}
+
+// quotaWindowNotRetryableAfter 是「这一轮对话等不到」的门槛：剩余不足 10 分钟的
+// 窗口按普通可重试处理——客户端睡一会儿就能继续，标 retryable:false 反而会让它
+// 放弃本可恢复的那一轮。
+const quotaWindowNotRetryableAfter = 10 * time.Minute
+
+// modelQuotaWindowFields 组装「长时间额度窗口」的结构化字段：reset_at 是最早解封
+// 时刻（Unix 秒，与上游 unavailable_pool 同口径）；notRetryable 时另带 retryable:false。
+//
+// retryable:false 只给「我们自己按窗口百分比停的车」（modelBlockAllWindowQuota）：
+// 那是这个模型的额度真的到顶、只能等窗口过去。上游 6000/6004 是模型级限流，换模型
+// 就能继续跑，标成不可重试会把客户端整轮打死——它们只带 reset_at，重试语义交给
+// 429 本身（codebuddy CLI 对 6004 本来就不在重试白名单里）。
+//
+// Until 零值（上游没给重置时刻）或剩余不足 quotaWindowNotRetryableAfter 时返回 nil：
+// 宁可让客户端按普通可重试处理，也不谎报一个它其实等得到的窗口。
+func modelQuotaWindowFields(until time.Time, notRetryable bool) map[string]any {
+	if until.IsZero() || time.Until(until) <= quotaWindowNotRetryableAfter {
+		return nil
+	}
+	fields := map[string]any{"reset_at": until.Unix()}
+	if notRetryable {
+		fields["retryable"] = false
+	}
+	return fields
 }
 
 // modelBlockAllWindowQuota 报告「全池该模型被挡」是否清一色是 pool.NoteModelQuota 提前
@@ -4109,8 +4143,15 @@ func writeUpstreamBusyError(w http.ResponseWriter, retryAfterSec int, msg, hint 
 // （OpenAI 自身 quota 错误的字段口径，客户端按 type 或 code 任一即可识别「不是限流、
 // 重试无意义」）。message 照旧装上游原文或自有文案。
 func writeOpenAIQuotaError(w http.ResponseWriter, msg, hint string) {
+	writeOpenAIQuotaErrorExtra(w, msg, hint, nil)
+}
+
+// writeOpenAIQuotaErrorExtra 同 writeOpenAIQuotaError，另在 error 对象里附加结构化
+// 字段（reset_at / retryable）。未提交响应头写 JSON，已提交（head keepalive 已出帧）
+// 写协议内错误帧——两条路径都必须带，否则客户端能不能看懂重置时刻取决于时序。
+func writeOpenAIQuotaErrorExtra(w http.ResponseWriter, msg, hint string, extra map[string]any) {
 	if k, ok := w.(*sseCommitWriter); ok && k.Committed() {
-		k.writeErrorFrame(http.StatusTooManyRequests, "insufficient_quota", "insufficient_quota", msg, hint)
+		k.writeErrorFrameExtra(http.StatusTooManyRequests, "insufficient_quota", "insufficient_quota", msg, hint, extra)
 		return
 	}
 	e := map[string]any{
@@ -4121,6 +4162,11 @@ func writeOpenAIQuotaError(w http.ResponseWriter, msg, hint string) {
 	if hint != "" {
 		e["gateway_hint"] = hint
 	}
+	for key, v := range extra {
+		if _, exists := e[key]; !exists {
+			e[key] = v
+		}
+	}
 	writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": e})
 }
 
@@ -4130,8 +4176,13 @@ func writeOpenAIQuotaError(w http.ResponseWriter, msg, hint string) {
 // 写成 "insufficient_quota" 字符串会让它既认不出配额也认不出业务码。
 // type 仍标 insufficient_quota：OpenAI 口径里这就是「别重试，去等额度」。
 func writeModelQuotaError(w http.ResponseWriter, code int, msg, hint string) {
+	writeModelQuotaErrorExtra(w, code, msg, hint, nil)
+}
+
+// writeModelQuotaErrorExtra 同 writeModelQuotaError，另附 reset_at 这类结构化字段。
+func writeModelQuotaErrorExtra(w http.ResponseWriter, code int, msg, hint string, extra map[string]any) {
 	if k, ok := w.(*sseCommitWriter); ok && k.Committed() {
-		k.writeErrorFrame(http.StatusTooManyRequests, "insufficient_quota", strconv.Itoa(code), msg, hint)
+		k.writeErrorFrameExtra(http.StatusTooManyRequests, "insufficient_quota", strconv.Itoa(code), msg, hint, extra)
 		return
 	}
 	e := map[string]any{
@@ -4141,6 +4192,11 @@ func writeModelQuotaError(w http.ResponseWriter, code int, msg, hint string) {
 	}
 	if hint != "" {
 		e["gateway_hint"] = hint
+	}
+	for key, v := range extra {
+		if _, exists := e[key]; !exists {
+			e[key] = v
+		}
 	}
 	writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": e})
 }
