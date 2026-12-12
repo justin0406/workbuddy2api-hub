@@ -71,6 +71,9 @@ type chatStat struct {
 	cacheMiss        int
 	hasCache         bool
 	budget           *dailyBudget
+	// caller 具名调用方名字（空 = 全局 key）。扣费同时记进 per-key 额度。
+	caller  string
+	callers *callerGates
 
 	// 调用来源（客户端 IP / User-Agent）。空 = 未采集（logging.request_client_info
 	// 关闭，或非 chat 路径），展示层一律以 "-" 兜底。
@@ -102,7 +105,8 @@ type chatStat struct {
 
 // newChatStat 以请求进入 handler 的时刻为起点构造统计对象；toks 默认 -1（usage 缺失）。
 // model 由调用方传入已解析的 peek.Model（空串按 "-" 展示），避免再解析一次 body。
-func newChatStat(now time.Time, model string, stream bool, budget *dailyBudget) *chatStat {
+// callers 可为 nil（测试与未启用 callers 的部署），nil 时 per-key 记账整支跳过。
+func newChatStat(now time.Time, model string, stream bool, budget *dailyBudget, callers *callerGates) *chatStat {
 	mode := "sync"
 	if stream {
 		mode = "stream"
@@ -110,7 +114,7 @@ func newChatStat(now time.Time, model string, stream bool, budget *dailyBudget) 
 	if model == "" {
 		model = "-"
 	}
-	return &chatStat{start: now, model: model, mode: mode, toks: -1, think: -1, budget: budget}
+	return &chatStat{start: now, model: model, mode: mode, toks: -1, think: -1, budget: budget, callers: callers}
 }
 
 // done 幂等落一行表格日志。
@@ -125,6 +129,8 @@ func (s *chatStat) done() {
 		s.requestID, s.outcome, s.attempts, s.credit, s.hasCredit,
 		s.clientIP, s.userAgent, s.prep, s.do, s.effort, s.effortReq, s.modelEff)
 	s.budget.add(s.credit, s.hasCredit)
+	// per-key 额度：只认具名调用方；caller 为空时是全局 key，没有额度主体。
+	s.callers.addCredit(s.caller, s.credit, s.hasCredit)
 	s.budget.observeCache(int64(s.cacheHit), int64(s.cacheMiss), s.hasCache)
 	// 上游劣化滑窗采样（见 upstreamhealth.go）：收口处唯一能同时拿到 status /
 	// outcome / TTFB 的地方。纯观测，不改路径。

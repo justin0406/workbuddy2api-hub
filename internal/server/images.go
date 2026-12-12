@@ -248,7 +248,7 @@ func (h *Handler) imageGenerate(ctx context.Context, req map[string]any) ([]byte
 	if err != nil {
 		return nil, err
 	}
-	st := newChatStat(time.Now(), bare, false, h.budget)
+	st := newChatStat(time.Now(), bare, false, h.budget, h.callers)
 	if tr, _ := ctx.Value(requestTraceKey{}).(*requestTrace); tr != nil {
 		st.requestID = tr.id
 		st.clientIP, st.userAgent = tr.clientIP, tr.userAgent

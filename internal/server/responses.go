@@ -53,7 +53,7 @@ func (h *Handler) responses(w http.ResponseWriter, r *http.Request) {
 	// 的积分闸之前：闸要提前到这里，否则到顶后仍会白出一张图，对话那一步才被拒、图丢了。
 	ctx := r.Context()
 	if meta.imageTool {
-		t, ok := h.admitBudget(rw)
+		t, ok := h.admitBudget(rw, r)
 		if !ok {
 			return
 		}

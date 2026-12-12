@@ -481,6 +481,11 @@ func (h *Handler) withAuth(next http.HandlerFunc) http.HandlerFunc {
 			writeOpenAIError(w, http.StatusUnauthorized, "invalid_api_key", "missing or invalid API key")
 			return
 		}
+		// 把身份挂进 ctx：handler 里既要判这个 key 的模型白名单，又要在请求收口时
+		// 把真实扣费记到它名下。名字（不是 key 原文）进 ctx，日志与 /status 都只认名字。
+		if named {
+			r = r.WithContext(context.WithValue(r.Context(), callerNameKey{}, name))
+		}
 		next(w, r)
 	}
 }
@@ -872,6 +877,22 @@ func applyModelInfoFields(entry map[string]any, mi upstream.ModelInfo) map[strin
 // 黑名单语义是「这个模型对本网关不存在」：列表不列、点名调用直接拒绝。四个生效点
 // （cn 对话列表 / global 对话列表 / 出图单列 / chat 与出图入口）共用本判据，避免
 // 各写一份 map 查表而漏掉某一处——漏一处就等于黑名单可被绕过。
+// callerNameKey 具名调用方名字在请求 ctx 里的键（只有配了 callers 且认出身份才有）。
+type callerNameKey struct{}
+
+// callerOf 取当前请求的具名调用方；空串表示全局 key（不受 per-key 白名单与额度约束）。
+func callerOf(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if v := r.Context().Value(callerNameKey{}); v != nil {
+		if s, ok := v.(string); ok {
+			return s
+		}
+	}
+	return ""
+}
+
 func (h *Handler) hiddenModel(realm, bare string) bool {
 	if bare == "" {
 		return false
@@ -1233,9 +1254,22 @@ func cachedModelsSnapshot() []upstream.ModelInfo {
 // 放行时返回的 ticket **必须**由调用方无条件释放（defer settle(t,0,false)）：
 // 真正的 credit 到请求结束才由 chatStat.done() 走 add 记账，这里只负责把预留退掉；
 // 漏掉任何一条返回路径，pending 就永远占着额度，闸会自己锁死自己。
-func (h *Handler) admitBudget(w http.ResponseWriter) (*budgetTicket, bool) {
+func (h *Handler) admitBudget(w http.ResponseWriter, r *http.Request) (*budgetTicket, bool) {
 	t, ok, why := h.budget.admit()
 	if ok {
+		// 全局闸过了才轮到 per-key 额度：全局都烧不动了，区分是谁在烧没有意义。
+		// 超额时把刚发的预留退掉（这张票没被用上），再回 429 + 次日零点。
+		if caller := callerOf(r); caller != "" {
+			if err := h.callers.checkCredit(caller); err != nil {
+				h.budget.settle(t, 0, false)
+				var ge *callerGateError
+				if errors.As(err, &ge) && ge.retry != "" {
+					w.Header().Set("Retry-After", ge.retry)
+				}
+				writeOpenAIError(w, http.StatusTooManyRequests, "key_quota_exceeded", err.Error())
+				return nil, false
+			}
+		}
 		return t, true
 	}
 	used, limit, _, _ := h.budget.snapshot()
@@ -1267,7 +1301,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 已 admitted 的请求不再预留第二次（上游入口为出图已经放过一次，见 budgetAdmittedKey）：
 	// 同一请求预留两份，等于凭空吃掉一个并发坑位。
 	if admitted, _ := r.Context().Value(budgetAdmittedKey{}).(bool); !admitted {
-		t, ok := h.admitBudget(w)
+		t, ok := h.admitBudget(w, r)
 		if !ok {
 			return
 		}
@@ -1506,7 +1540,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 请求级统计：出口即打一行表格日志（任何路径都会走到）。
 	// routeModel：映射请求显示真实路由名（别名 INFO 行已记录 客户端名 -> 真实名，
 	// 两行合看即全链路；流水行与账本/上游口径一致，运维排查不用做心算翻译）。
-	st := newChatStat(time.Now(), routeModel, peek.Stream, h.budget)
+	st := newChatStat(time.Now(), routeModel, peek.Stream, h.budget, h.callers)
+	st.caller = callerOf(r) // per-key 额度归因：真实扣费按这个 key 记账
 	// 等上游首帧期间向客户端补 SSE 注释帧（见 upstream/headkeepalive.go）：大上下文 TTFB
 	// 可达 3~6 秒，而 StreamHint 首帧否决窗口内一个字节都不写，客户端会把它当
 	// 「连接僵死」自行放弃（线上实测四次零内容中断全落在 3.46~4.09s）。
@@ -1528,6 +1563,17 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		st.requestID = tr.id
 	}
 	defer st.done()
+
+	// 每 key 模型白名单：在全局白名单之前判，理由与它相反——这是「你这个 key 能看什么」，
+	// 不是「网关有没有这个模型」。两条都要过，所以先后不影响结果，但先把 key 的越权
+	// 拦掉能让全局白名单的拒绝计数只反映真·配置问题。
+	if caller := callerOf(r); caller != "" && !h.callers.allowsModel(caller, realm, bareModel) {
+		writeOpenAIError(w, http.StatusForbidden, "model_not_allowed",
+			"model is not allowed for this API key")
+		st.status = http.StatusForbidden
+		st.outcome = reqlog.OutcomeHTTPError
+		return
+	}
 
 	// models.allowed 白名单（issue #68）：别名映射之后、黑名单检查之前——
 	// 别名解析出的真实目标同样受检，不能绕过白名单（与 hidden 同一条不变量）。

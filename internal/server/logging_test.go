@@ -308,10 +308,10 @@ func TestRequestMetricsDetectsStreamErrorFrame(t *testing.T) {
 }
 
 func TestNewChatStatModelFallback(t *testing.T) {
-	if got := newChatStat(time.Now(), "deepseek-v4-flash", true, nil).model; got != "deepseek-v4-flash" {
+	if got := newChatStat(time.Now(), "deepseek-v4-flash", true, nil, nil).model; got != "deepseek-v4-flash" {
 		t.Errorf("got %q", got)
 	}
-	if got := newChatStat(time.Now(), "", false, nil).model; got != "-" {
+	if got := newChatStat(time.Now(), "", false, nil, nil).model; got != "-" {
 		t.Errorf("got %q want -", got)
 	}
 }

@@ -1714,6 +1714,18 @@ func (c *Config) normalize() error {
 		if cl.RPM < 0 || cl.MaxInFlight < 0 {
 			return fmt.Errorf("callers[%d] (%s): rpm / max_in_flight 不得为负；0 = 不限", i, cl.Name)
 		}
+		// 每 key 额度同样不做负数：负值在闸门里会被当成「已用超额」直接锁死这个 key，
+		// 而运维看到的是一个负数字段，找不到原因。
+		if cl.DailyCreditLimit < 0 {
+			return fmt.Errorf("callers[%d] (%s): daily_credit_limit 不得为负；0 = 不限", i, cl.Name)
+		}
+		// 模型白名单去空白、去重后校验：整条空串会在闸门里被当成「白名单含空模型名」，
+		// 放行不了任何人却也不报错——写错就这么静默失效，不如起不来。
+		for _, m := range cl.AllowedModels {
+			if strings.TrimSpace(m) == "" {
+				return fmt.Errorf("callers[%d] (%s): allowed_models 含空条目；整项留空 = 不限模型", i, cl.Name)
+			}
+		}
 		if cl.Key == c.APIKey {
 			return fmt.Errorf("callers[%d] (%s): key 与全局 api_key 相同；全局 key 不受 per-caller 限流，两者必须是不同的钥匙", i, cl.Name)
 		}
