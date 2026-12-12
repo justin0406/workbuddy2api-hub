@@ -2110,7 +2110,7 @@ function reqMatch(e, f) {
   f = f || reqFilter;
   if (f.outcome && String(e && e.outcome || '') !== f.outcome) return false;
   if (f.q) {
-    const text = [e && e.client_ip, e && e.user_agent, e && e.model, e && e.model_eff, e && e.account, e && e.request_id]
+    const text = [e && e.client_ip, e && e.user_agent, e && e.model, e && e.model_eff, e && e.account, e && e.request_id, e && e.session]
       .filter(Boolean).join(' ').toLowerCase();
     for (const kw of f.q.toLowerCase().split(/\s+/).filter(Boolean)) {
       if (!text.includes(kw)) return false;
@@ -2142,7 +2142,7 @@ function reqModelText(e) {
    不是归档全量；转义与公式注入防护口径同 kiro2cc 的 usage CSV 导出。 */
 /* 列名 time_local：时间按浏览器本地时区输出（与表格、文件名时间戳同口径），
    不是 RFC3339 带 offset 的 UTC 时间；导出后跨机分析需自行换算。 */
-const REQ_CSV_HEADER = ['time_local', 'result', 'model', 'account', 'client_ip', 'user_agent', 'duration_ms', 'total_tokens', 'credit', 'request_id'];
+const REQ_CSV_HEADER = ['time_local', 'result', 'model', 'account', 'client_ip', 'user_agent', 'duration_ms', 'total_tokens', 'credit', 'request_id', 'session'];
 
 /* reqCsvField RFC 4180 字段转义。guardFormula 用于模型 / UA / 账号这类来自客户端或
    上游的文本：以 = + - @ 或制表/回车开头时前置单引号，避免被 Excel / WPS 当公式执行。 */
@@ -2183,6 +2183,7 @@ function reqCsvText(rows) {
       reqCsvField(total, false),
       reqCsvField(e && e.credit_known ? e.credit : '', false),
       reqCsvField(e && e.request_id, true),
+      reqCsvField(e && e.session, true),
     ].join(','));
   }
   // BOM 让 Excel 按 UTF-8 识别中文；CRLF 是 RFC 4180 的换行。
@@ -2254,6 +2255,7 @@ function requestLogText(e) {
     credit,
     cacheRateText(e && e.cache_hit_tokens, e && e.cache_miss_tokens) === '—' ? '' : '命中 ' + cacheRateText(e && e.cache_hit_tokens, e && e.cache_miss_tokens),
     e && e.request_id || '—',
+    e && e.session ? '会话 ' + e.session : '',
   ].filter(Boolean).join(' | ');
 }
 

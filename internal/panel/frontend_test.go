@@ -530,7 +530,8 @@ const time = new Date(2026, 8, 28, 14, 5, 6).toISOString();
 const rows = [
   { time, status: 200, outcome: 'success', model: 'glm-5.3', account: '账号(uid8)',
     client_ip: '203.0.113.7', user_agent: 'claude-cli/2.1.231 (external, cli)',
-    duration_ms: 1250, total_tokens: 2300, credit_known: true, credit: 0.12, request_id: 'req-1' },
+    duration_ms: 1250, total_tokens: 2300, credit_known: true, credit: 0.12, request_id: 'req-1',
+    session: 's-4c598c11bf83924361cc2a1cb66d093d' },
   { time: '', status: 0, outcome: '', model: '', account: '=SUM(A1)', client_ip: '',
     user_agent: 'a,"b"\nline', duration_ms: 0, prompt_tokens: 10, completion_tokens: 5,
     credit_known: false, request_id: '' },
@@ -552,10 +553,10 @@ process.stdout.write(JSON.stringify({ csv: ctx.reqCsvText(rows).replace(/\uFEFF/
 	if err != nil {
 		t.Fatalf("request csv export node test failed: %v\n%s", err, out)
 	}
-	want := "<BOM>time_local,result,model,account,client_ip,user_agent,duration_ms,total_tokens,credit,request_id\r\n" +
-		"2026-09-28 14:05:06,200 成功,glm-5.3,账号(uid8),203.0.113.7,\"claude-cli/2.1.231 (external, cli)\",1250,2300,0.12,req-1\r\n" +
-		",,,\"'=SUM(A1)\",,\"a,\"\"b\"\"\nline\",0,15,,\r\n" +
-		"2026-09-28 14:05:06,499 中断,global:glm-5.3->glm-5.3-sg,\"'+8613800000000\",\"'\t=cmd\",\"'@evil\",15000,0,0,\"'-1\"\r\n"
+	want := "<BOM>time_local,result,model,account,client_ip,user_agent,duration_ms,total_tokens,credit,request_id,session\r\n" +
+		"2026-09-28 14:05:06,200 成功,glm-5.3,账号(uid8),203.0.113.7,\"claude-cli/2.1.231 (external, cli)\",1250,2300,0.12,req-1,s-4c598c11bf83924361cc2a1cb66d093d\r\n" +
+		",,,\"'=SUM(A1)\",,\"a,\"\"b\"\"\nline\",0,15,,,\r\n" +
+		"2026-09-28 14:05:06,499 中断,global:glm-5.3->glm-5.3-sg,\"'+8613800000000\",\"'\t=cmd\",\"'@evil\",15000,0,0,\"'-1\",\r\n"
 	if got := `{"csv":` + strconv.Quote(want) + `}`; strings.TrimSpace(string(out)) != got {
 		t.Fatalf("request csv=%s want %s", out, got)
 	}

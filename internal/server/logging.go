@@ -85,6 +85,10 @@ type chatStat struct {
 	toolsDeclared int
 	toolCalls     int
 
+	// session 会话归集键（session.LogKey 的哈希值，不是原始会话 ID）：同一场对话的
+	// 多轮请求共用，面板据此把一次任务的几十条请求收成一条时间线。空 = 提取不到。
+	session string
+
 	// 上游调用分段耗时（见 upstream.ChatTiming）：prep 本地准备、do 上游往返。
 	// 零值 = 未测量（非流式/未走到上游）。
 	prep, do time.Duration
@@ -716,6 +720,7 @@ func (t *requestTrace) event(status int) reqlog.Event {
 		}
 		e.ToolsDeclared = s.toolsDeclared
 		e.ToolCalls = s.toolCalls
+		e.Session = s.session
 	}
 	e.ClientIP = t.clientIP
 	e.UserAgent = t.userAgent

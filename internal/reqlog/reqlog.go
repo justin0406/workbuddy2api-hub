@@ -115,6 +115,11 @@ type Event struct {
 	// 没跑。只记数量，不记工具名与参数。
 	ToolsDeclared int `json:"tools_declared,omitempty"`
 	ToolCalls     int `json:"tool_calls,omitempty"`
+	// Session 会话归集键（session.LogKey 的派生值，不是原始会话 ID）：同一场对话的
+	// 多轮请求共用一个值，面板据此把一次任务里的几十条请求收成一条时间线。
+	// 不透明哈希：body 里的 conversation_id 可能是客户端自选的任意串，原样落盘
+	// 等于把用户标识写进归档。空 = 客户端既没带会话头、body 也派生不出键。
+	Session string `json:"session,omitempty"`
 	// Context 本轮请求的会话上下文（system + messages，或出图/embedding 的 prompt），
 	// 由 logging.request_archive_context 决定是否填充（缺省关，空则省略）。
 	// 这是用户数据：默认不开，开了等于把提示词落到 state 目录的归档文件里。
@@ -130,6 +135,7 @@ type Filter struct {
 	Model     string
 	ClientIP  string
 	UserAgent string
+	Session   string
 	From      time.Time
 	To        time.Time
 }
@@ -838,6 +844,9 @@ func (f Filter) match(e Event) bool {
 		return false
 	}
 	if !containsFold(e.UserAgent, f.UserAgent) {
+		return false
+	}
+	if !containsFold(e.Session, f.Session) {
 		return false
 	}
 	if !f.From.IsZero() && e.Time.Before(f.From) {

@@ -572,6 +572,21 @@ const headerKeyPrefix = "h-"
 // 既无界也可能带分隔符；派生后恒为定长 hex，且同一头值恒得同值。
 //
 // 空 body 也认头：纯工具续写/无 messages 的请求仍要保持会话。
+// LogKey 请求台账用的会话归集键：同一场对话的多轮请求得到同一个值。
+//
+// 不带 omitempty 之外的信息——**不是**原始会话键：body 里的 session_id/conversation_id
+// 可能是客户端自选的任意串（有的直接是用户 id），落进 JSONL 归档就等于把用户标识
+// 写到了盘上。这里统一取 sha256 前 16 字节，稳定、不可逆、够短（32 hex），
+// 面板按它分组即可，反查不出原始值。
+func LogKey(key string) string {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(key))
+	return "s-" + hex.EncodeToString(sum[:16])
+}
+
 func ExtractKeyWithHeader(body []byte, sessionID string) string {
 	if sessionID = strings.TrimSpace(sessionID); sessionID != "" {
 		sum := sha256.Sum256([]byte(sessionID))

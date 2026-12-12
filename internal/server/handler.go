@@ -1737,6 +1737,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 派生键随之漂移、压缩前后落到不同账号，上游前缀缓存整段 miss。显式声明的会话 ID
 	// 不随压缩变化，是唯一的稳定来源；头存在时优先于 body 里的任何键。
 	sessKey := session.ExtractKeyWithHeader(body, r.Header.Get(session.SessionHeader))
+	// 台账的会话归集：同一场对话的多轮请求落到同一个哈希键（面板按它收时间线）。
+	// 存哈希不存原值——body 里的 conversation_id 可能是客户端自选的任意串。
+	if st != nil {
+		st.session = session.LogKey(sessKey)
+	}
 	// 缓存槽会话段：sessKey 优先；sessKey 为空（典型是只发 user_id 的客户端，见
 	// session.ExtractKey 的 anti-monopoly 闸）时用内容派生键——否则这些客户端的
 	// prompt_cache_key 退化成每账号一个常量槽，同账号上多段对话互相覆盖前缀缓存
