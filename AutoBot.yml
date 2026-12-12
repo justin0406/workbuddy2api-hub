@@ -8,6 +8,16 @@ upstream:
   repos:
     # 官方客户端行为的对照实现最全的一个：product.json 取值、每类请求的头/体形状、
     # 备用入口与 HTTPDNS、业务码处置都有抓包依据，docs/official-client.md 是现成清单
+    # 直接上游本体（fork 自 Sliverkiss → misakano7545；本仓的祖先，必须常看）
+    - misakano7545/workbuddy2api-panel
+    # 每 Key 积分额度 + Key 独占绑定账号 + Key 分组；Python 单体但配额模型可直接照搬设计
+    - heatm940-dev/workbuddy2api-gateway
+    # 出站 UA 版本常量实测值 + 每账号×每模型容量账本；体量小、实战坑多
+    - TSCSAM-DEV/workbuddy-proxy
+    # tool_calls 深度加固（合法 call_id 生成/过滤空壳/防分片空 id 覆写）；Go
+    - tengofyu-19/BuddyPool
+    # Responses 协议细节最细：custom 工具包装、response.* 事件序列、DSML 回收（GPL，只读文档不抄码）
+    - lsyes/reverse-proxy
     - yreidev/workbuddy2api-panel
     # 大仓，2026-11 恢复活跃推送后重新纳入：按行为吸收过的部分（11140
     # 连坐、入站请求体上限）不重复提案，看的是它这之后新增的东西。
@@ -26,14 +36,11 @@ upstream:
     - spdw666/multi-agent-checkin-dsh
     - 1557335006/workbuddy-checkin-tool
     - Yhx888/dsh-free-egg-credits
-    - Costben/workbuddy2api
     - zr987459/workbuddy-app
     - bhh3349/workbuddy2api-prime
     - dhdbvcg/dsh-workbuddy-console
-    - chengzhi-c/pi-desktop-wtq-pool
     - chengzhi-c/dsh-wtq-pool
     - liberation8/hermes-workbuddy-provider
-    - Misaka10091/workbuddy2api-panel
     - xibai6668/Android-AI-gateway
     - 2861292267/DSH-Official-WorkBuddy-Credit-Proxy
     - ithtelab/workbuddy-manager
@@ -43,10 +50,8 @@ upstream:
     - dingminhua/dsh-connect-workbuddy
     - newtypepan12-svg/workbuddy-qiandao
     - pkqzzt/workbuddy2api-panel-plus
-    - rcwowhoo/workbuddy-checkin
     - lehuaner/SSHMonitor
     - Faide-cyber/dsh-workbuddy
-    - wefewe/workbuddy2api
     - wicm84266964/Buddy2api
     - HXX-ita/workbuddy-checkin
     - thintsing/agent-checkin
@@ -91,7 +96,6 @@ upstream:
     # Claude Code 指纹改写的实测对照表（哪几种写法被拦、哪种放行），含 [1m] 上下文后缀判定
     - 9Ashwin/flow-one
     # 管理密钥与网关 Key 分离 / HttpOnly 会话 Cookie / 登录限速，安全边界写得最清楚
-    - zhuweiyou/codearts2api
     # ESP32 看板：接口只读内存快照（采集 2s、请求路径不查库），面板侧高频读取可借鉴
     - kevinzgai/wd-hub
     # 同类 DSH 插件：面板只读接口契约（/v1/balance-summary、/usage、/usage/analytics）
