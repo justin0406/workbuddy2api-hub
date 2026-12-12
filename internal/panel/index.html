@@ -2282,6 +2282,9 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
                   <option value="auto">auto — 两域按可接号数取多</option>
                 </select>
                 <span class="hint">不带 cn:/global: 前缀的请求走哪个域（issue #320）；只对对话主路径生效，目录里没有该模型的域不会被选中，保存即热生效</span></label>
+              <label class="fld"><span class="lb">模型钉域</span>
+                <input name="models_routes" placeholder="claude-*=global, glm-5.3=cn">
+                <span class="hint">逗号分隔的「匹配名=cn|global」，逐模型覆盖上面的裸名域偏好；匹配名支持结尾 * 前缀通配，同一模型命中多条时精确条目优先；显式 cn:/global: 前缀与别名目标不受影响；钉 global 仍需 global 逃生门开着且该域确有这个模型，否则回落 cn；保存即热生效</span></label>
             </div>
 
             <div class="hr"></div>

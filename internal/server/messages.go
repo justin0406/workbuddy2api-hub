@@ -10,6 +10,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -26,6 +27,9 @@ func (h *Handler) withAnthropicAuth(next http.HandlerFunc) http.HandlerFunc {
 		if r.Header.Get("Authorization") == "" {
 			if k := r.Header.Get("x-api-key"); k != "" {
 				r.Header.Set("Authorization", "Bearer "+k)
+				// 记下原始凭据：提升成 Bearer 之后没法再区分，而 /v1/models 要据此
+				// 决定回 Anthropic 还是 OpenAI 形状（见 wantsAnthropicShape）。
+				r = r.WithContext(context.WithValue(r.Context(), anthropicAuthKey{}, true))
 			}
 		}
 		if !httpauth.VerifyBearer(r, h.loadLive().APIKey) {

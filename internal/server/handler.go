@@ -302,7 +302,7 @@ type Handler struct {
 	threeDLedger *threeDTaskStore
 	threeDProbe  taskProber
 	budget       *dailyBudget
-	callers *callerGates
+	callers      *callerGates
 	// respStore Responses 有状态档案（store=true / previous_response_id / 子资源
 	// GET,DELETE,cancel,input_items）。进程内 TTL 表，重启即丢、不跨副本，语义见
 	// responses.go 末尾 responses_store 段落。
@@ -444,6 +444,12 @@ func isChatEntry(path string) bool {
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// 跨域：OPTIONS 预检就地应答（浏览器预检不带 Authorization，交给路由会被 401），
+	// 其余响应先打上允许头，401/500 的错误体浏览器也能读到。只对 /v1/ 生效。
+	if handleCORSPreflight(w, r) {
+		return
+	}
+	setCORSHeaders(w, r)
 	// 入站 IP 黑名单（issue #244）：整站第一道闸，先于鉴权与请求日志——被拦的扫描
 	// 流量不选号、不写日志（要的就是不再刷屏，记下来正是要被清掉的那种噪音）。
 	// /healthz 与 /panel/ 豁免：坏规则不能让探活失败触发重启，也不能把运维自己关在
@@ -778,9 +784,16 @@ const (
 // models 返回模型列表：纯动态（缓存 10min），失败/无号返回空列表（无静态兜底——
 // 拉不出目录即意味着上游不可用，假名单只会让客户端选到 11102 的模型）。
 func (h *Handler) models(w http.ResponseWriter, r *http.Request) {
+	entries := h.modelList()
+	// 双协议共用端点：Anthropic SDK 要的是 {data:[{type,id,display_name,created_at}]}，
+	// OpenAI 系要 {object:"list",data:[...]}。按原始凭据/版本头分派（见 wantsAnthropicShape）。
+	if wantsAnthropicShape(r) {
+		writeJSON(w, http.StatusOK, anthropicModelList(entries, r))
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"object": "list",
-		"data":   h.modelList(),
+		"data":   entries,
 	})
 }
 

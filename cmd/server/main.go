@@ -527,7 +527,8 @@ func main() {
 		AllowlistEnabled: allowlistEnabled,
 		ModelAliases:     livecfg.NormalizeModelAliases(cfg.Models.Aliases),
 		// 裸名域偏好（issue #320）：默认空 = 裸名固定走 cn（现状零变化）。
-		BareRealm: cfg.Models.BareRealm,
+		BareRealm:   cfg.Models.BareRealm,
+		ModelRoutes: cfg.ModelRoutes(),
 		// 统计层模型别名归并（默认关）：开关字段本身热生效，见下面 SetAliasMerge。
 		MergeAliasesInUsage: cfg.Models.MergeAliasesInUsage,
 		// 入站 IP 黑名单（security.ip_blacklist，issue #244）：命中即在入口 403。
@@ -1208,7 +1209,8 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		// 统计层模型别名归并开关（聚合时读快照，保存即生效）。
 		MergeAliasesInUsage: newCfg.Models.MergeAliasesInUsage,
 		// 裸名域偏好热生效（issue #320）：面板保存即重建快照。
-		BareRealm: newCfg.Models.BareRealm,
+		BareRealm:   newCfg.Models.BareRealm,
+		ModelRoutes: newCfg.ModelRoutes(),
 		// 入站 IP 黑名单（issue #244）：面板保存即热生效。
 		IPBlacklist: livecfg.NormalizeIPBlacklist(newCfg.Security.IPBlacklist),
 		// 思考档位策略镜像：与 up.SetEffortPolicy 同批热更新，面板立即回显新生效值。

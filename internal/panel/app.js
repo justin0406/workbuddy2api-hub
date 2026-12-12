@@ -2384,6 +2384,7 @@ const CFG_MAP = {
   models_allowed: ['models', 'allowed'],
   models_aliases: ['models', 'aliases'],
   models_bare_realm: ['models', 'bare_realm'],
+  models_routes: ['models', 'routes'],
   thinking_enabled: ['thinking', 'enabled'],
   thinking_default_effort: ['thinking', 'default_effort'],
   cn_chat_base: ['cn', 'chat_base'], cn_billing_base: ['cn', 'billing_base'],
@@ -2496,6 +2497,8 @@ function collectConfig() {
       // 逗号/空白分隔的列表字段：空 = 显式清空黑名单（空数组照发，否则删不掉条目）。
       // 白名单同款语义（issue #68）：空串显式发空数组 = 关闭白名单。
       if (name === 'models_hidden' || name === 'models_allowed') v = raw.split(/[,，\s]+/).filter(Boolean);
+      // routes 的条目形如 "claude-*=global"，不能按空白切（名字里没有空白，但保守按逗号）
+      if (name === 'models_routes') v = raw.split(/[,，\n]+/).map((x) => x.trim()).filter(Boolean);
       // 额度扫描模型白名单：同样的列表语义，空串 = 显式发空数组（回落「按实测模型自动选」）。
       else if (name === 'quota_scan_models') v = raw.split(/[,，\s]+/).filter(Boolean);
       // 入站 IP 黑名单（issue #244）：同上，空串 = 发空数组（清空黑名单，不是「没改」）。

@@ -520,6 +520,14 @@ type Config struct {
 		// /v1/responses 三协议共用同一入口）；显式 cn: / global: 前缀与别名目标
 		// 永远不被改写。面板保存后经 livecfg 热生效，无需重启。
 		BareRealm string `json:"bare_realm"`
+		// Routes 按模型钉域（"匹配名=cn|global" 条目数组）。匹配名裸名、大小写不敏感、
+		// 支持结尾 "*" 前缀通配（"claude-*"=global）；同一条模型命中多条时取最长
+		// 匹配（精确条目压过通配）。语义是**逐模型覆盖** models.bare_realm：
+		// 规则只在裸名请求上生效，显式 cn: / global: 前缀与别名目标不受影响。
+		// 钉 global 仍要过两道既有闸（global 逃生门开着 + 该域目录确有这个模型且
+		// 有健康号），过不了回 cn —— 钉错域等于把请求送到没有该模型的上游，回
+		// 请求级 4xx 且不换号。想无条件跨域请用 aliases 的 "名=global:真名"。
+		Routes []string `json:"routes"`
 		// MergeAliasesInUsage 统计层模型别名归并（默认 false）：用量页的按模型聚合与
 		// 模型窗口额度把 models.aliases 的客户端名并到它指向的真实模型。只改报表口径，
 		// 桶仍按出站真实名存储，关掉立即恢复原样。
@@ -1339,6 +1347,55 @@ func splitCSV(raw string) []string {
 	return out
 }
 
+// normalizeModelRoutes 校验并归一化 models.routes：条目形如 "claude-*=global"。
+//
+// 归一化 = 匹配名与域都小写去空白、丢掉空条目；重复的匹配名直接报错（后写覆盖
+// 前写会让「配了不生效」变成玄学）。域只收 cn / global：auto 是**整表默认**的
+// 档位（models.bare_realm），逐模型写 auto 等于「什么也没钉」。
+func normalizeModelRoutes(entries []string) ([]string, error) {
+	out := make([]string, 0, len(entries))
+	seen := map[string]bool{}
+	for i, raw := range entries {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		pat, realm, ok := strings.Cut(s, "=")
+		pat, realm = strings.ToLower(strings.TrimSpace(pat)), strings.ToLower(strings.TrimSpace(realm))
+		if !ok || pat == "" {
+			return nil, fmt.Errorf("models.routes 第 %d 项 %q 不是「匹配名=域」格式", i+1, raw)
+		}
+		if pat == "*" || strings.TrimSuffix(pat, "*") == "" {
+			return nil, fmt.Errorf("models.routes 第 %d 项 %q 的通配覆盖全部模型，请改用 models.bare_realm", i+1, raw)
+		}
+		switch realm {
+		case "cn", "global":
+		default:
+			return nil, fmt.Errorf("models.routes 第 %d 项 %q 的域只支持 cn / global（逐模型不支持 auto）", i+1, raw)
+		}
+		if seen[pat] {
+			return nil, fmt.Errorf("models.routes 第 %d 项 %q 的匹配名重复（同一匹配名只能出现一次）", i+1, pat)
+		}
+		seen[pat] = true
+		out = append(out, pat+"="+realm)
+	}
+	return out, nil
+}
+
+// ModelRoutes 解析 models.routes 成 map（匹配名 → 域）。启动装配与热生效共用。
+func (c *Config) ModelRoutes() map[string]string {
+	if len(c.Models.Routes) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(c.Models.Routes))
+	for _, entry := range c.Models.Routes {
+		if pat, realm, ok := strings.Cut(entry, "="); ok {
+			out[strings.ToLower(strings.TrimSpace(pat))] = strings.ToLower(strings.TrimSpace(realm))
+		}
+	}
+	return out
+}
+
 func (c *Config) normalize() error {
 	var err error
 	// 裸名域偏好（issue #320）：写错的值静默跳过等于「配了不生效」，保存时就点名。
@@ -1348,6 +1405,12 @@ func (c *Config) normalize() error {
 	default:
 		return fmt.Errorf("models.bare_realm: %q 不是合法档位（留空 / cn / global / auto）", c.Models.BareRealm)
 	}
+	// 模型钉域表（models.routes）：解析成归一化条目，写错就点名，不静默跳过。
+	routes, err := normalizeModelRoutes(c.Models.Routes)
+	if err != nil {
+		return err
+	}
+	c.Models.Routes = routes
 	if err = c.normalizeThinking(); err != nil {
 		return err
 	}

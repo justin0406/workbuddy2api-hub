@@ -131,7 +131,8 @@
     "hidden": [],
     "allowed": [],
     "bare_realm": "",
-    "merge_aliases_in_usage": false
+    "routes": [],
+  "merge_aliases_in_usage": false
   },
   "security": {
     "_comment": "入站访问控制（issue #244）。ip_blacklist: 拒绝的客户端 IP / CIDR 列表，一条一项（裸 IP 或 1.2.3.0/24）。命中即在入口回 403 ip_blocked，不选号、不写请求日志；/healthz 与 /panel/ 豁免（坏规则不会让探活失败、也不会把你关在面板外）。判定用的客户端 IP：直连对端是回环/私网时信 X-Forwarded-For 首段（Caddy 反代、Docker 桥接都属这类），否则用 TCP 对端地址。面板保存后热生效。",

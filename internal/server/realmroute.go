@@ -51,10 +51,52 @@ func bareRealmChoice(pref, bare string, cnIDs, glNames []string, capCN, capGL in
 	return "cn"
 }
 
+// modelRouteRealm 按 models.routes 给裸名定域。("", false) = 没有规则命中。
+//
+// 多条命中取最长匹配名：精确条目天然压过通配（"claude-sonnet" > "claude-*"），
+// 同长度不可能并存（map 的键去重过），因此规则集是确定的。
+func (h *Handler) modelRouteRealm(bare string) (string, bool) {
+	routes := h.loadLive().ModelRoutes
+	if len(routes) == 0 {
+		return "", false
+	}
+	lower := strings.ToLower(bare)
+	realm, best := "", -1
+	for pat, r := range routes {
+		if !matchModelRoute(pat, lower) {
+			continue
+		}
+		if len(pat) > best {
+			realm, best = r, len(pat)
+		}
+	}
+	if best < 0 {
+		return "", false
+	}
+	return realm, true
+}
+
+// matchModelRoute 匹配名单条：结尾 "*" 作前缀匹配，其余按整名相等。
+//
+// 不做中间的 "*" 与正则：模型名里的通配只在前缀这一种写法下语义明确，正则化
+// 会让「配置错误但看起来生效」变成排查噩梦。
+func matchModelRoute(pat, bare string) bool {
+	if strings.HasSuffix(pat, "*") {
+		return strings.HasPrefix(bare, strings.TrimSuffix(pat, "*"))
+	}
+	return pat == bare
+}
+
 // bareRealmRoute 裸名请求的实际出站域。从 livecfg 快照读偏好档；关掉 global
 // 逃生门（features.global_enabled）时偏好无从谈起，直接回 cn。
+//
+// models.routes 命中时逐模型覆盖偏好档：规则只换 pref，后面「目录里有这个模型」
+// 与「该域有健康号」的闸继续生效——钉 global 但 global 没这个模型时仍回 cn。
 func (h *Handler) bareRealmRoute(bare string) string {
 	pref := strings.ToLower(strings.TrimSpace(h.loadLive().BareRealm))
+	if routed, ok := h.modelRouteRealm(bare); ok {
+		pref = routed
+	}
 	if pref != "global" && pref != "auto" {
 		return "cn"
 	}
