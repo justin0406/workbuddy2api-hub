@@ -1709,7 +1709,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 会话粘性：从请求体提取会话键并解析绑定号（找不到/无效则 stickyUID 为空，走普通轮换）。
 	// ExtractKey 与粘性开关解耦（issue #35 侧）：关闭粘性时会话头族的聚合主键仍按
 	// 会话级（RequestIDForKey(sessKey)），不悄悄退化成轮级——提取本身与粘性无关。
-	sessKey := session.ExtractKey(body)
+	// 会话头优先：客户端（Hermes 等）压缩上下文后 system / 首条 user 会被改写，内容
+	// 派生键随之漂移、压缩前后落到不同账号，上游前缀缓存整段 miss。显式声明的会话 ID
+	// 不随压缩变化，是唯一的稳定来源；头存在时优先于 body 里的任何键。
+	sessKey := session.ExtractKeyWithHeader(body, r.Header.Get(session.SessionHeader))
 	// 缓存槽会话段：sessKey 优先；sessKey 为空（典型是只发 user_id 的客户端，见
 	// session.ExtractKey 的 anti-monopoly 闸）时用内容派生键——否则这些客户端的
 	// prompt_cache_key 退化成每账号一个常量槽，同账号上多段对话互相覆盖前缀缓存
