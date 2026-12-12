@@ -17,8 +17,8 @@ import (
 	"time"
 
 	"github.com/justin0406/workbuddy2api-hub/internal/prompt"
-	"github.com/justin0406/workbuddy2api-hub/internal/server"
 	"github.com/justin0406/workbuddy2api-hub/internal/safefile"
+	"github.com/justin0406/workbuddy2api-hub/internal/server"
 	"github.com/justin0406/workbuddy2api-hub/internal/upstream"
 )
 
@@ -646,6 +646,15 @@ type Config struct {
 		// 值为该域阈值（0 = 该域关闭）。场景是国内版留 1000 分养号、国际版只留 350
 		// 分接低流量模型——两域共用一个数值时只能取更严的那个。未写的域用全局值。
 		ReserveCreditsByRealm map[string]int64 `json:"reserve_credits_by_realm"`
+		// ReserveCreditsSoft 保留积分软线（0 = 关闭，默认）：余额跌破软线只停**新会话**，
+		// 已经绑定在这个号上的会话继续烧到 reserve_credits（硬线）才换号。上游前缀缓存
+		// 按账号算，几十万 token 的会话在临界点被换号要整段重算（上游 #102）。
+		// 软线配得比硬线低时按硬线判（两者都不放宽）。
+		ReserveCreditsSoft int64 `json:"reserve_credits_soft"`
+		// ReserveCreditsByUID 账号级覆盖（uid → 阈值）。优先级最高，0 是有效值
+		// （= 允许烧到 0 的「清仓号」）；配了的号不受软线约束。键按 uid 归一化后的
+		// 短 uid 匹配（与面板账号行一致）。
+		ReserveCreditsByUID map[string]int64 `json:"reserve_credits_by_uid"`
 		// AccountPriority / AccountShare 账号级路由偏好（issue #62）。键 = uid（面板账号
 		// 行的短 uid，悬停看完整值）。缺省/空表 = 全部未配置，选号行为与旧版完全一致。
 		//   account_priority: {"<uid>": 1} 小 = 先消耗。配了的号构成「先烧层」，层内号
@@ -1592,6 +1601,21 @@ func (c *Config) normalize() error {
 		}
 		if v < 0 {
 			c.Pool.ReserveCreditsByRealm[k] = 0
+		}
+	}
+	// 保留积分软线：负值归零（0 = 关闭，合法值）。配得比硬线低时不必改值——判据取
+	// max(软线, 硬线)，配低了等于按硬线判。
+	if c.Pool.ReserveCreditsSoft < 0 {
+		c.Pool.ReserveCreditsSoft = 0
+	}
+	// 账号级覆盖：空键剔除、负值归零。0 必须保留——它表示「这个号允许烧到 0」。
+	for uid, v := range c.Pool.ReserveCreditsByUID {
+		if strings.TrimSpace(uid) == "" {
+			delete(c.Pool.ReserveCreditsByUID, uid)
+			continue
+		}
+		if v < 0 {
+			c.Pool.ReserveCreditsByUID[uid] = 0
 		}
 	}
 	// 账号优先级/占比（issue #62）：非正值视为「未配置」直接剔除——0 在这里不是有意义的

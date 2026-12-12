@@ -582,7 +582,9 @@ func (p *Pool) PickByUIDForModel(uid, model string) *auth.Auth {
 		return nil
 	}
 	now := time.Now()
-	if !p.selectable(e, now, model) {
+	// continuation=true：粘性命中 = 这个号正在服务该会话，按**硬线**判。软线只拦
+	// 新会话——暖缓存的老会话在临界点被换走，整段前缀要重算（上游 #102）。
+	if !p.selectable(e, now, model, true) {
 		return nil
 	}
 	// 积分保底（粘性路径）：与 pick 的 floorBlocked 同判据——触底 + 收费即拦
@@ -612,7 +614,7 @@ func (p *Pool) PickByUID(uid string) *auth.Auth {
 		return nil
 	}
 	now := time.Now()
-	if !p.selectable(e, now, "") {
+	if !p.selectable(e, now, "", true) {
 		return nil
 	}
 	e.lastUsed = now
@@ -751,11 +753,16 @@ func (p *Pool) AllHardCreditForRealm(realm string) bool {
 // 「0 = 未知」同口径）——从未查过余额的账号不受影响，否则全新装机看起来整池不可用。
 // modelFree=true（请求模型是免费档）时恒 false：额度耗尽连 x0.00 免费档也会 429 14018，
 // 见底的号要把最后额度留给免费模型（保命模式付费/免费档分流，借鉴 swysgh/workbuddy2api）。
-func (p *Pool) reserveBlocked(e *entry, modelFree bool) bool {
+// continuation=true（这个号已经在服务当前会话）时按硬线判，反之按软线（见
+// reserveSoftThresholdFor）——软线只用来停新会话，避免在临界点把暖缓存的老会话换走。
+func (p *Pool) reserveBlocked(e *entry, modelFree, continuation bool) bool {
 	if modelFree {
 		return false
 	}
-	t := p.reserveThreshold(e.a.Realm())
+	t := p.reserveThresholdFor(e)
+	if !continuation {
+		t = p.reserveSoftThresholdFor(e)
+	}
 	return t > 0 && e.creditsTotal > 0 && e.credits <= t
 }
 
@@ -819,8 +826,8 @@ func (p *Pool) sharePoolLocked(cands []*entry) []*entry {
 //
 // 变异判据：把 `p.tpmFull(e, now)` 从下面这行删掉 → TestTPMSelectionPaths 里
 // 「正常 pick / 粘性 PickByUIDForModel 都必须跳过 TPM 到上限的号」两条断言必红。
-func (p *Pool) selectable(e *entry, now time.Time, model string) bool {
-	if p.inFlightFull(e) || p.tpmFull(e, now) || p.reserveBlocked(e, p.modelFreeOf(e, model)) {
+func (p *Pool) selectable(e *entry, now time.Time, model string, continuation bool) bool {
+	if p.inFlightFull(e) || p.tpmFull(e, now) || p.reserveBlocked(e, p.modelFreeOf(e, model), continuation) {
 		return false
 	}
 	if model != "" {
@@ -854,7 +861,7 @@ func (p *Pool) ServableForRealm(realm string) bool {
 		if p.inFlightFull(e) || p.tpmFull(e, now) {
 			continue
 		}
-		if p.reserveBlocked(e, false) {
+		if p.reserveBlocked(e, false, false) {
 			continue // 保留积分停牌号不接单 → 不算可服务（同 inFlightFull 口径；探活无模型上下文，按付费口径）
 		}
 		// 存在性语义：账号级 healthy，或处于模型级豁免形态（6004 单模型软冷却——
@@ -887,7 +894,7 @@ func (p *Pool) SlotWaitForRealm(model, realm string) bool {
 		if !e.healthyForModel(now, model) {
 			continue
 		}
-		if (p.inFlightFull(e) || p.tpmFull(e, now)) && !p.reserveBlocked(e, p.modelFreeOf(e, model)) {
+		if (p.inFlightFull(e) || p.tpmFull(e, now)) && !p.reserveBlocked(e, p.modelFreeOf(e, model), false) {
 			return true
 		}
 	}
@@ -917,7 +924,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		// 每模型一行（modelCooldowns 内未到期的条目），多模型同时限流全部展示。
 		// 到期判据 = 该模型的独立冷却 until 未过；条件满足才输出，随到期自然消失，
 		// 普通软冷却（无模型级表）/硬冷却不产生台账（零回归）。
-		ReserveBlocked:           p.reserveBlocked(e, false),
+		ReserveBlocked:           p.reserveBlocked(e, false, false),
 		RateLimitedModels:        p.rateLimitedModelsLocked(e, now),
 		Realm:                    e.a.Realm(),
 		Domain:                   e.a.Domain,
