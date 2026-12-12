@@ -159,10 +159,15 @@ func (c *Client) webJSON(ctx context.Context, a *auth.Auth, method, url string, 
 		// 通道的账号健康无关（同 /v1/models 拉取失败不 NoteError 的理由）。故这里用
 		// webCodeError 而不是 *Error——后者会被上层当成账号级信号去做冷却/禁号。
 		var env struct {
-			Code int `json:"code"`
+			Code int    `json:"code"`
+			Msg  string `json:"msg"`
 		}
 		_ = json.Unmarshal(raw, &env) // 非 2xx 的响应体也常带业务码；解不出就是 0
-		return &webCodeError{Code: env.Code, msg: fmt.Sprintf("web %s %s: HTTP %d: %s", method, url, resp.StatusCode, truncate(string(raw), 160))}
+		return &webCodeError{
+			Code:  env.Code,
+			upMsg: env.Msg,
+			msg:   fmt.Sprintf("web %s %s: HTTP %d: %s", method, url, resp.StatusCode, truncate(string(raw), 160)),
+		}
 	}
 	if out == nil {
 		return nil
@@ -176,7 +181,7 @@ func (c *Client) webJSON(ctx context.Context, a *auth.Auth, method, url string, 
 		return fmt.Errorf("web %s %s parse: %w", method, url, err)
 	}
 	if env.Code != 0 {
-		return &webCodeError{Code: env.Code, msg: fmt.Sprintf("web %s %s: code=%d msg=%s", method, url, env.Code, env.Msg)}
+		return &webCodeError{Code: env.Code, upMsg: env.Msg, msg: fmt.Sprintf("web %s %s: code=%d msg=%s", method, url, env.Code, env.Msg)}
 	}
 	if len(env.Data) == 0 {
 		return nil
@@ -274,10 +279,39 @@ func (c *Client) DeleteWebConversation(ctx context.Context, a *auth.Auth, id str
 	return c.webConversationAction(ctx, a, id, "delete")
 }
 
+// webDailyFallbackModels 每日活跃的兜底链：webDailyModel 见不到时按顺序换下一个。
+//
+// 为什么必须每档都确认是 0 倍率（2026-12-12 面板 /v1/models 实测 $/M）：
+//   - deepseek-v4.1-flash  CN free / global $0.050 —— 它自己都不是全免费
+//   - deepseek-v4-flash    CN free / global free   —— 国际版才是真 0 倍率
+//   - glm-5.3-flash        CN free / global free
+//
+// 所以「换一个能跑的模型」不等于「换一个不花钱的模型」：国际号从 v4.1-flash 回退到
+// 另一档非免费模型，等于把每日打卡变成每日扣费。宁可不打卡（只记一条 WARN，等人工
+// 换模型），也不能静默烧钱。
+//
+// 不做「从目录动态挑 credits==0 的模型」：verify 成本 + 计价字段口径没摸清，静态链
+// 已经够用，且改动可见可审。
+var webDailyFallbackModels = []string{
+	"deepseek-v4.1-flash", // 默认档：CN free（global 有 0.05 倍率，仍沿用既有默认）
+	"deepseek-v4-flash",   // 两域 free
+	"glm-5.3-flash",       // 两域 free
+}
+
+// WebDailyModels 每日活跃的模型尝试顺序（含默认档）。调用方按顺序试，命中成功即停。
+func WebDailyModels() []string {
+	out := make([]string, len(webDailyFallbackModels))
+	copy(out, webDailyFallbackModels)
+	return out
+}
+
 // webCodeError 网页通道的业务失败：信封 code != 0，或非 2xx 响应体里带的业务码（解不出为 0）。
 type webCodeError struct {
 	Code int
 	msg  string
+	// upMsg 上游信封里的 msg 原文（解不出为空）。判据只能看这里：msg 字段本身拼了
+	// 请求 URL，URL 里的数字/文案会污染「找子串」式的判定。
+	upMsg string
 }
 
 func (e *webCodeError) Error() string { return e.msg }
@@ -289,6 +323,25 @@ func (e *webCodeError) Error() string { return e.msg }
 func IsWebConversationLimit(err error) bool {
 	var we *webCodeError
 	return errors.As(err, &we) && we.Code == 10105
+}
+
+// IsWebModelMissing 判定建会话被「这个模型不可用」拒绝（11102 / 14401 或文案含
+// service info not found）。与 chat 侧 IsModelMissing 同口径：换号无意义（模型是
+// 账号无关的注册表），要做的是换模型——每日活跃那条腿据此回退下一候选。
+//
+// 按业务码判、不找子串：错误文本里的 URL / requestId 都可能含这些数字。
+func IsWebModelMissing(err error) bool {
+	var we *webCodeError
+	if !errors.As(err, &we) {
+		return false
+	}
+	switch we.Code {
+	case 11102, 14401:
+		return true
+	}
+	// 只看上游信封的 msg，不看拼好 URL 的 we.msg：后者含请求路径与 requestId，
+	// 任何「找子串」都会在那里误判（和 10105 那条同一个教训）。
+	return strings.Contains(we.upMsg, "service info not found")
 }
 
 // WebConversationRow 会话列表里的一条（只取清理要用的字段）。

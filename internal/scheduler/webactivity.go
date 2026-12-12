@@ -88,7 +88,24 @@ func (s *Scheduler) runWebActivityLeg(ctx context.Context, a *auth.Auth) {
 	lctx, cancel := context.WithTimeout(ctx, webActivityBudget)
 	defer cancel()
 
-	conv, err := up.CreateWebConversation(lctx, a, "", "")
+	// 模型回退链：默认档见不到（11102 / service info not found）就换下一个候选。
+	// 此前 model 恒为空 → CreateWebConversation 落 webDailyModel 硬编码值，那个模型
+	// 一旦下线，这条腿每天静默失败（只有一行 WARN、不罚号、不告警）。
+	//
+	// 只回退**模型不存在**这一种：额度/限流/鉴权问题换模型也一样失败，早点落日志更好查。
+	// 每档都是 0 倍率或已知免费档（见 webDailyFallbackModels 注释），回退不会烧钱。
+	var conv, usedModel string
+	var err error
+	for _, m := range upstream.WebDailyModels() {
+		conv, err = up.CreateWebConversation(lctx, a, "", m)
+		if err == nil || !upstream.IsWebModelMissing(err) {
+			if err == nil {
+				usedModel = m
+			}
+			break
+		}
+		log.Printf("WARN: web activity %s: 模型 %s 不可用，尝试下一个候选: %v", label, m, err)
+	}
 	if upstream.IsWebConversationLimit(err) {
 		// 撞活跃上限：进程被 kill（部署重启 / updater 换二进制）会留下没人收尾的
 		// working 会话，攒满 10 条后这条腿就永久静默失败。清掉最旧的几条再试一次。
@@ -99,6 +116,7 @@ func (s *Scheduler) runWebActivityLeg(ctx context.Context, a *auth.Auth) {
 		}
 		log.Printf("web activity %s: 活跃会话已满，停掉 %d 条最旧会话后重试", label, n)
 		conv, err = up.CreateWebConversation(lctx, a, "", "")
+		usedModel = "" // 这里固定用默认档重试，回退档不延续
 	}
 	if err != nil {
 		log.Printf("WARN: web activity %s: 建会话失败: %v", label, err)
@@ -124,7 +142,9 @@ func (s *Scheduler) runWebActivityLeg(ctx context.Context, a *auth.Auth) {
 		log.Printf("WARN: web activity %s: 取沙箱失败: %v", label, err)
 		return
 	}
-	res, err := up.RunWebAgentTurn(lctx, a, conv, sess, "", "")
+	// 用建会话时选中的模型，让 SessionModel/FallbackTried 两条日志能对上（同一轮里
+	// 建会话与切模型用的必须是同一个 id，否则日志会显示「建在 A、跑在 B」）。
+	res, err := up.RunWebAgentTurn(lctx, a, conv, sess, "", usedModel)
 	if err != nil {
 		log.Printf("WARN: web activity %s: 会话未跑完（status=%s, %d 段输出, %d ms）: %v",
 			label, res.Status, res.Chunks, res.Elapsed.Milliseconds(), err)

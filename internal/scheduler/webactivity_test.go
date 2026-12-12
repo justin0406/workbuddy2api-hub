@@ -13,7 +13,9 @@ package scheduler
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -34,6 +36,9 @@ type webAgentFake struct {
 	paths    []string
 	acpAuth  []string // 每次 ACP POST 的 Authorization 头
 	statuses int32
+	// rejectModels 建会话时这些模型回 11102；convModels 记录每次建会话请求里的 model。
+	rejectModels map[string]bool
+	convModels   []string
 }
 
 func newWebAgentFake(t *testing.T) *webAgentFake {
@@ -73,6 +78,20 @@ func newWebAgentFake(t *testing.T) *webAgentFake {
 			case strings.HasSuffix(r.URL.Path, "/stop"), strings.HasSuffix(r.URL.Path, "/delete"):
 				fmt.Fprint(w, `{"code":0,"data":{}}`)
 			case r.URL.Path == "/console/as/conversations/":
+				var body struct {
+					Model string `json:"model"`
+				}
+				raw, _ := io.ReadAll(r.Body)
+				_ = json.Unmarshal(raw, &body)
+				f.mu.Lock()
+				f.convModels = append(f.convModels, body.Model)
+				reject := f.rejectModels[body.Model]
+				f.mu.Unlock()
+				if reject {
+					w.WriteHeader(400)
+					fmt.Fprintf(w, `{"code":11102,"msg":"model [%s] service info not found"}`, body.Model)
+					return
+				}
 				fmt.Fprint(w, `{"code":0,"data":{"id":"c1"}}`)
 			default:
 				atomic.AddInt32(&f.statuses, 1)
@@ -295,5 +314,43 @@ func TestWebActivityRecoversFromActiveConversationLimit(t *testing.T) {
 	}
 	if !inner.sawPath("/session") {
 		t.Errorf("重试后应继续走完整链路，实际路径 %v", inner.paths)
+	}
+}
+
+// TestWebActivityFallsBackWhenDefaultModelMissing 默认档见不到时换下一个候选。
+//
+// 此前 model 恒为空 → 落硬编码的 deepseek-v4.1-flash，那个模型一旦下线，这条腿每天
+// 静默失败：只有一行 WARN、不罚号、不告警，从面板上看就是「勾了却一直不打上卡」。
+// 用例按「建会话时的 model 字段」判：第一档必须被拒（11102），第二档必须被实际建出会话。
+func TestWebActivityFallsBackWhenDefaultModelMissing(t *testing.T) {
+	withGlobalSwitch(t)
+	f := newWebAgentFake(t)
+	f.mu.Lock()
+	f.rejectModels = map[string]bool{"deepseek-v4.1-flash": true}
+	f.mu.Unlock()
+	p := pool.New("")
+	a := globalAccount(t, "g1")
+	p.Add(a)
+	up := &upstream.Client{HTTP: f.srv.Client(), GlobalEnabled: true,
+		ChatBaseCN: f.srv.URL, BillingBaseCN: f.srv.URL,
+		ChatBaseGlobal: f.srv.URL, BillingBaseGlobal: f.srv.URL}
+	s := New(Config{Pool: p, Upstream: up})
+
+	s.runWebActivityLeg(context.Background(), a)
+
+	f.mu.Lock()
+	models := append([]string(nil), f.convModels...)
+	f.mu.Unlock()
+	if len(models) < 2 {
+		t.Fatalf("应当先试默认档再回退，实际建会话次数=%d: %v", len(models), models)
+	}
+	if models[0] != "deepseek-v4.1-flash" {
+		t.Fatalf("第一次应先用默认档，got %q", models[0])
+	}
+	if models[1] == "deepseek-v4.1-flash" {
+		t.Fatalf("回退档不能还是默认档，got %v", models)
+	}
+	if !f.sawPath("/stop") {
+		t.Errorf("回退成功后仍要走完整链路（会话没 stop 会占活跃名额）: %v", f.paths)
 	}
 }
