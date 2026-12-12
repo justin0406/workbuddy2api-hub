@@ -66,7 +66,15 @@ var transportHeader = map[string]bool{
 //
 // 只放开这两个头：x-stainless-package-version / x-stainless-runtime-version 这类不随
 // 配置走的版本号必须仍逐字钉住，所以不能对所有头一律抹版本号。
-var versionedHeader = map[string]bool{"user-agent": true, "x-ide-version": true}
+// x-client-version 同属这一族（值就是 clientVersion(a)，可被 upstream.client_version
+// 覆盖）；它的**具体值**由 client_identity 测试逐字钉住，这里只抹号不改覆盖。
+// 不登记它的话，每次跟版都会红一条「官方夹具 5.11.3 / 项目 5.12.3」——而夹具是某一版
+// 真机原文，为了跟版去改夹具等于拿代码改证据。
+var versionedHeader = map[string]bool{
+	"user-agent":       true,
+	"x-ide-version":    true,
+	"x-client-version": true,
+}
 
 // verPat 三段式版本号（5.9.3 / 2.165.0）。
 var verPat = regexp.MustCompile(`\d+\.\d+\.\d+`)

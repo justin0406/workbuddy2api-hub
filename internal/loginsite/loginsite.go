@@ -27,7 +27,7 @@ const ClientVersion = "2.176.0"
 
 // ClientUA 设备授权链路的 User-Agent（CodeBuddy CLI 家族形态）。
 //
-// 仅作**未复核站点**的兜底：WorkBuddy 桌面端（5.11.3 国内 / 5.11.7 国际）的设备码
+// 仅作**未复核站点**的兜底：WorkBuddy 桌面端（5.12.3 国内 / 5.12.4 国际）的设备码
 // 三端点实测发的是桌面端 RPC 族 UA，见 Site.UserAgent。
 const ClientUA = "CLI/" + ClientVersion + " CodeBuddy/" + ClientVersion
 
@@ -37,16 +37,21 @@ const ClientUA = "CLI/" + ClientVersion + " CodeBuddy/" + ClientVersion
 // + resources/install-manifest.json appVersion 三处一致。
 // CLI 段 = 该包 cli/package.json 的 @genie/agent-cli，**随包走**。
 //
-// 国际侧 2026-12-02 按本机 5.11.7 分发包重采：install-manifest appVersion
-// = 5.11.7，cli/product.json genieVersion = 5.11.7，内置 CLI 与国内同为
-// 2.176.0（真机 /v2/plugin/auth/token/refresh 的 RPC UA 段
-// `workbuddy-ai/5.11.7 workbuddy-ai/5.11.7 CLI/2.176.0` 实测一致）。
+// 国内侧 2026-12-12 按本机 5.12.3 分发包重采：install-manifest appVersion
+// = 5.12.3，cli/product.json genieVersion = 5.12.3，内置 CLI 升到 2.181.0
+// （cli/package.json @genie/agent-cli version，客户端 resolveBundledCliUserAgent()
+// 原样拼成 `CLI/<ver>`）。
+//
+// 国际侧 2026-12-12 按本机 5.12.4 分发包重采：install-manifest appVersion
+// = 5.12.4，cli/product.json genieVersion = 5.12.4，内置 CLI 同为 2.181.0。
+// 2026-12-02 那次 5.11.7 真机 /v2/plugin/auth/token/refresh 抓包只用来定 UA 形态
+// （`workbuddy-ai/<ver> workbuddy-ai/<ver> CLI/<cli>`），版本段按当前包走。
 // 旧值 5.9.4 / 2.165.0 来自 2026-10-30 的旧分发包，已过期。
 const (
-	ClientVersionWorkBuddyCN  = "5.11.3"
-	ClientVersionWorkBuddyGL  = "5.11.7"
-	ClientVersionBuiltinCLICN = "2.176.0"
-	ClientVersionBuiltinCLIGL = "2.176.0"
+	ClientVersionWorkBuddyCN  = "5.12.3"
+	ClientVersionWorkBuddyGL  = "5.12.4"
+	ClientVersionBuiltinCLICN = "2.181.0"
+	ClientVersionBuiltinCLIGL = "2.181.0"
 )
 
 // 站点标识（对外 API 取值）。
