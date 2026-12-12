@@ -2401,6 +2401,28 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		attemptStarted := time.Now()
 		var hopTiming upstream.ChatTiming
 		rc, status, respBody, terr := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, body, clientIP, chatMeta, &hopTiming)
+		// 11-128 / 11128「请求被拦截，请重新发送」：上游渠道校验的**建议重发**暂停，
+		// 不是对报文本身的判决。同一账号、同一 body 重发最多 advisoryResendMax 次
+		// （400ms、800ms 退避）；其它 4xx 一次都不重试。
+		//
+		// 为什么必须在这里（而不是靠上面的轮转）：11-128 是渠道级信号，换号只会让下一个
+		// 健康号撞同一堵墙。此前它落 ErrAccountFault → CooldownSoftRate 600s，等于把健康
+		// 号踢出池子却没真正重试过一次。为什么用同账号：上游判定不在账号，同号重发才能
+		// 保住前缀缓存（同号 97–99% vs 换号 0–12%）。
+		resendAborted := false
+		for resend := 0; resend < advisoryResendMax && isAdvisoryResponse(status, respBody); resend++ {
+			// 每次被拦都是一次真实上游尝试：st.attempts / 用量视图里的重试放大要可见。
+			recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
+			delay := advisoryResendBase * time.Duration(resend+1)
+			log.Printf("WARN: [server] chat acct=%s model=%s: upstream advisory block (11-128), resend %d/%d in %s",
+				logfmt.Label(acct.UID, acct.Nickname), bareModel, resend+1, advisoryResendMax, delay)
+			if !sleepCtx(r.Context(), delay) {
+				resendAborted = true // 客户端已断连：别再拿这份 11-128 去罚号
+				break
+			}
+			attemptStarted = time.Now()
+			rc, status, respBody, terr = h.cfg.Upstream.ChatStreamContext(r.Context(), acct, body, clientIP, chatMeta, &hopTiming)
+		}
 		st.prep, st.do = hopTiming.Prep, hopTiming.Do
 		st.effort = hopTiming.Effort
 		st.effortReq = hopTiming.RequestedEffort
@@ -2410,6 +2432,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		var uerr *upstream.Error
 		if errors.As(terr, &uerr) {
 			status = uerr.Status
+		}
+		if resendAborted {
+			// 客户端在重发退避里断连：不是这个号的错，保绑定、不罚号。
+			st.outcome = reqlog.OutcomeInterrupted
+			failKeepBinding(acct.UID)
+			break
 		}
 		if uerr == nil && terr != nil {
 			// 网络层抖动：只换号，不喂熔断计数（传输层错误对连续失败连坐熔断过于严苛）。
@@ -2458,6 +2486,22 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			} else {
 				kind = upstream.Classify(status, string(respBody))
 				uerr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody)}
+			}
+			// 11-128 / 11128「请求被拦截，请重新发送」：上面的重发预算已用完仍是拦截。
+			// 它是渠道级反滥用暂停，不是账号故障——不冷却、不换号、不喂连败，直接把上游
+			// 原文回 400（客户端能看到「请重新发送」并自行决定是否重试该轮）。与 11115 /
+			// 11148 / 11101 同一哲学：同一 body 换任何账号都是同一堵墙。
+			if status == http.StatusBadRequest && upstream.IsAdvisoryBlock(string(respBody)) {
+				failKeepBinding(acct.UID)
+				msg := string(respBody)
+				if strings.TrimSpace(msg) == "" {
+					msg = "upstream blocked the request (channel verification, 11-128)"
+				}
+				writeOpenAIErrorHint(w, http.StatusBadRequest, "channel_verification_blocked", msg,
+					h.hintOf(upstream.ErrAccountFault, string(respBody), bareModel, reqHasImage, uerr))
+				st.status = http.StatusBadRequest
+				st.outcome = reqlog.OutcomeHTTPError
+				return
 			}
 			// ⭐ 模型降级（pool.model_fallback）：**仅 6004 模型级限流**触发。
 			//
