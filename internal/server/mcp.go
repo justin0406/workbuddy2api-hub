@@ -98,6 +98,11 @@ func (h *Handler) mcpPost(w http.ResponseWriter, r *http.Request) {
 		h.mcpRespond(w, nil, nil, &mcpRPCError{Code: -32700, Message: "Parse error: empty body"})
 		return
 	}
+	// 批量必须在解码之前拦：数组解不进 mcpRequest，只会得到一句 Parse error。
+	if rpcErr := mcpRejectBatch(raw); rpcErr != nil {
+		h.mcpRespond(w, nil, nil, rpcErr)
+		return
+	}
 	var req mcpRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
 		h.mcpRespond(w, nil, nil, &mcpRPCError{Code: -32700, Message: "Parse error: " + err.Error()})
@@ -105,6 +110,16 @@ func (h *Handler) mcpPost(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.JSONRPC != "" && req.JSONRPC != "2.0" {
 		h.mcpRespond(w, req.ID, nil, &mcpRPCError{Code: -32600, Message: "Invalid Request: jsonrpc 必须是 \"2.0\""})
+		return
+	}
+	// 信封预检：批量 / 缺 method / id 类型非法 / params 非对象，都在分派前挡掉（见 mcp_preflight.go）。
+	if rpcErr := mcpPreflightEnvelope(req); rpcErr != nil {
+		id := req.ID
+		if rpcErr.Code == -32600 {
+			// 请求结构本身坏了：按规范 id 回 null，别回显一个可能是对象/数组的 id。
+			id = nil
+		}
+		h.mcpRespond(w, id, nil, rpcErr)
 		return
 	}
 	// 没有 id 的是通知（notification）：按规范不能回包，只回 202——不管方法认不认识，
@@ -201,6 +216,10 @@ func (h *Handler) mcpCallTool(ctx context.Context, params json.RawMessage) (any,
 	if args == nil {
 		args = map[string]any{}
 	}
+	// 按 mcpTools() 里声明的 schema 预检：未知工具 / 必填缺失 / 枚举越界在打上游之前就挡。
+	if rpcErr := h.mcpToolPreflight(p.Name, args); rpcErr != nil {
+		return nil, rpcErr
+	}
 	switch p.Name {
 	case "list_generation_models":
 		return h.mcpListModels(args), nil
@@ -221,7 +240,8 @@ func (h *Handler) mcpCallTool(ctx context.Context, params json.RawMessage) (any,
 	case "strip_watermark":
 		return h.mcpStripWatermark(ctx, args)
 	}
-	return nil, &mcpRPCError{Code: -32602, Message: "Invalid params: 未知工具 " + p.Name}
+	// 预检已排除未知工具；走到这里说明工具表加了新名字但 switch 没跟上，属实现 bug。
+	return nil, &mcpRPCError{Code: -32603, Message: "Internal error: 工具 " + p.Name + " 未接线"}
 }
 
 // mcpProxyCall 把工具参数当请求体打到既有的网关入口上，回执原样转成 MCP 内容。
