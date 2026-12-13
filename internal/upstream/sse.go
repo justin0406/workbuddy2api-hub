@@ -27,6 +27,64 @@ var errEmptyStream = errors.New("upstream stream contained no valid data events"
 // 本哨兵只剩「注释/心跳行已写出、响应头已提交之后才是空流」这一种形态可达。
 func IsEmptyStreamError(err error) bool { return errors.Is(err, errEmptyStream) }
 
+// emptyStreamErrorFrame 空流兜底 error 帧（与 StreamHint 内部的收尾逐字节一致）。
+const emptyStreamErrorFrame = `{"error":{"message":"empty upstream stream","type":"upstream_error","code":"upstream_parse"}}`
+
+// WriteEmptyStreamFallback 写「空流」兜底收尾：一帧 error + [DONE]。
+//
+// 给拿了 HeadStallError 却决定不再重开的调用方用：只返回错误、不写任何字节，
+// 客户端会拿着 200 干等到自己的超时——空流在协议上必须有终态。
+func WriteEmptyStreamFallback(w io.Writer) {
+	_, _ = io.WriteString(w, "data: "+emptyStreamErrorFrame+"\n\n")
+	_, _ = io.WriteString(w, "data: [DONE]\n\n")
+}
+
+// HeadStallError 首包后卡死：上游在写出任何**正文**之前就断了或空闲超时。
+//
+// 与 HeadVetoError 的分工：veto 是「一个字节都没写」，调用方换号重来对客户端
+// 完全无痕；stall 是「只写过注释/role/usage 帧」，响应头已提交但正文还没开始——
+// 调用方可以重开一次上游、往同一条响应里继续写，客户端看到的是「多等了一会儿」
+// 而不是「流断了」。判据只看正文：role/usage/finish 都不算，tool_calls 与
+// 非空 content 才算（工具调用本身就是客户端可见的产出）。
+type HeadStallError struct{ Err error }
+
+func (e *HeadStallError) Error() string {
+	if e == nil || e.Err == nil {
+		return "upstream stalled before content"
+	}
+	return "upstream stalled before content: " + e.Err.Error()
+}
+
+func (e *HeadStallError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// frameHasContent 报告一帧是否携带**客户端可见的正文**。
+//
+// 用字符串判而不是解 JSON：这帧的规范化结果就在手边，而这里每次写帧都要过一遍，
+// 多一次 Unmarshal 是纯浪费。误判方向是安全的——判成「有正文」只会让调用方放弃
+// 重试（保守），不会让它在正文之后重开、产出重复内容。
+func frameHasContent(raw string) bool {
+	if strings.Contains(raw, `"tool_calls"`) {
+		return true
+	}
+	const key = `"content":"`
+	for i := 0; ; {
+		j := strings.Index(raw[i:], key)
+		if j < 0 {
+			return false
+		}
+		k := i + j + len(key)
+		if k < len(raw) && raw[k] != '"' {
+			return true
+		}
+		i = k
+	}
+}
+
 // HeadVetoError 首帧否决：网关向客户端写出第一个字节**之前**，上游第一帧就是
 // error 帧（6004 限流 / 审核 / 会话失效），或干脆一个有效帧都没有。
 //
@@ -712,6 +770,8 @@ type streamOptions struct {
 	// 的 WARN 就不该记（线上实测过一次 pkill 客户端就刷出一条 WARN，进「错误汇总」
 	// 的未归类桶，把真正的上游断流盖掉）。
 	clientGone func() bool
+	// stallRetry 见 WithStallRetry。
+	stallRetry bool
 	// headKeepalive 首帧心跳间隔（见 headkeepalive.go）；0 = 关闭。
 	headKeepalive time.Duration
 	// firstFrameOK 首帧否决窗口关闭（第一帧确认不是上游错误）时回调一次。
@@ -722,6 +782,15 @@ type streamOptions struct {
 }
 
 // WithClientGoneFn 注入「客户端是否已断开」的判定（可为 nil）。
+// WithStallRetry 让「空流 / 正文前断流」返回 HeadStallError 而不是就地写兜底
+// error 帧，由调用方决定要不要重开一次上游（handler 用它做「首包后卡死同号重开」）。
+//
+// 默认关闭：不重开的调用方（以及既有的空流用例）仍然拿到「error 帧 + [DONE]」的
+// 旧收尾——返回错误却不写任何字节会让客户端拿到 200 之后干等。
+func WithStallRetry() StreamOption {
+	return func(o *streamOptions) { o.stallRetry = true }
+}
+
 func WithClientGoneFn(fn func() bool) StreamOption {
 	return func(o *streamOptions) { o.clientGone = fn }
 }
@@ -803,6 +872,10 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 	// toolCallSeen 跨帧记录 delta.tool_calls 里已发过首片的 index，
 	// 供逐 chunk 透传时收敛 name 为「每 index 一次」（对齐 OpenAI 官方流）。
 	toolCallSeen := map[string]bool{}
+
+	// contentStarted 是否已向客户端写出过**正文**（content 非空 / tool_calls）。
+	// 只给 HeadStallError 用：正文没开始之前重开是安全的，开始之后重开会重复输出。
+	contentStarted := false
 
 	// firstID 透传流的消息级 id 基准：缓存首个非空上游 id，后续帧缺失/空串时复用
 	// （issue #35：同一条 SSE 消息所有帧共用一个真实 id，后台按 id 归并；此前中间帧
@@ -887,7 +960,11 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 		if err != nil {
 			return writeSSE(fallback)
 		}
-		return writeSSE(string(raw))
+		norm := string(raw)
+		if !contentStarted && frameHasContent(norm) {
+			contentStarted = true
+		}
+		return writeSSE(norm)
 	}
 
 	// repairFrame 在透传前跑标记修复，并把一帧展开成「可能多帧」：正文帧（标记被摘掉
@@ -1199,6 +1276,12 @@ readLoop:
 			if err == io.EOF {
 				break
 			}
+			// 正文尚未开始就断了/空闲超时：交给调用方决定是否重开一次，
+			// 而不是把半截 200 流甩给客户端。客户端自己断开的不算（那是人走了）。
+			if o.stallRetry && !contentStarted && !finishSeen && !errorSent &&
+				(o.clientGone == nil || !o.clientGone()) {
+				return &HeadStallError{Err: err}
+			}
 			return err
 		}
 	}
@@ -1245,6 +1328,13 @@ readLoop:
 	// incomplete(max_output_tokens)，由客户端自己决定续写/重试——网关不再把断流伪装成成功。
 	// 只在本层一个终态都没发过时补（否则两个 finish_reason，后一个会洗掉前一个）；
 	// 已写出 error 帧同样算终态。
+	// 正文前就 EOF（只有 role/usage 这类协议帧）：先给调用方一次重开机会，
+	// 不要用「截断终态」把它伪装成一次正常结束——客户端看到 finish_reason=length
+	// 却一个字都没有，只能当成模型空回答。
+	if o.stallRetry && !contentStarted && !finishSeen && !toolFinishSent && !errorSent &&
+		(o.clientGone == nil || !o.clientGone()) {
+		return &HeadStallError{Err: errEmptyStream}
+	}
 	if !upstreamDone && !finishSeen && !toolFinishSent && !errorSent && validFrames > 0 {
 		// 客户端自己断开时上游只是被动跟随断连，这条不是上游故障——记 WARN 会把
 		// 真正的中断盖掉（错误汇总按类别聚合，噪音会挤掉信噪比）。归因交给 handler
@@ -1267,7 +1357,14 @@ readLoop:
 		if headOpen {
 			return &HeadVetoError{}
 		}
-		_ = writeRaw(`{"error":{"message":"empty upstream stream","type":"upstream_error","code":"upstream_parse"}}`)
+		// 注释/role 帧已写出（响应头提交了），但一个有效帧都没有：同样是「正文
+		// 还没开始」，优先给调用方一次重开机会——写兜底 error 帧等于把可恢复的
+		// 抖动变成客户端眼里的失败。
+		if o.stallRetry && !contentStarted && !finishSeen && !errorSent &&
+			(o.clientGone == nil || !o.clientGone()) {
+			return &HeadStallError{Err: errEmptyStream}
+		}
+		_ = writeRaw(emptyStreamErrorFrame)
 	}
 	// 保证恰好写一个 [DONE]（上游漏发时兜底补上）。
 	if _, err := io.WriteString(w, "data: [DONE]\n\n"); err != nil {

@@ -2834,7 +2834,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			cont := newContinueReaderWithFloor(r.Context(), h.cfg.Upstream, acct, body, clientIP, chatMeta, rc,
 				h.cfg.Upstream.OutputBudgetFloor(acct.Realm(), curModel, hopTiming.Effort))
 			cont.narrationOff = h.loadLive().NarrationOff
-			defer cont.Close()
+			// defer 在下面可能发生的一次「首包后卡死重开」之后再登记：
+			// 重开会换掉 cont，提前 defer 只会关掉旧的那条。
 			stats := newChatStatsReaderSince(cont, st.start)
 			// gateway_hint（SSE）：成功状态 200 已开流，中途 error 帧透传时附加
 			// hint 字段（hintFn 惰性求值——正常流零开销，只有真撞到 error 帧才
@@ -2850,11 +2851,54 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 客户端已断开时上游只是被动跟随，别把断流记成上游故障（日志归因）。
 				upstream.WithClientGoneFn(func() bool { return r.Context().Err() != nil }),
 				upstream.WithHeadKeepalive(h.cfg.HeadKeepalive),
+				// 正文开始前的空流/断流交给我们重开，而不是就地写兜底 error 帧。
+				upstream.WithStallRetry(),
 				// 首帧确认可用后才落成功记账（见 noteSuccess 的说明）。
 				upstream.WithFirstFrameOK(noteSuccess))
 			// 首帧否决（见 upstream.HeadVetoError）：网关一个字节都没写出，这次尝试对
 			// 客户端完全无痕——按错误类型处置账号后换号，而不是把「HTTP 200 + error 帧」
 			// 透给客户端（SSE 发过字节就改不了状态码，此前只能这么兜底）。
+			// 首包后卡死（只写过注释/role 帧、正文还没开始）：同号重开一次，
+			// 继续往同一条响应里写。客户端看到的是「多等了一会儿」，不是断流。
+			//
+			// 为什么同号：前缀缓存同号命中 97–99%、换号 0–12%，这段正文都还没开始，
+			// 重开对客户端无痕，没必要付换号的缓存代价。为什么只一次：连续两次在
+			// 正文前卡死，说明上游/链路此刻不行，再试只是把同样的等待重复一遍。
+			var stall *upstream.HeadStallError
+			if errors.As(sErr, &stall) && r.Context().Err() == nil {
+				recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
+				log.Printf("WARN: [server] stream acct=%s model=%s: 上游在正文前卡死（%v），同号重开一次",
+					logfmt.Label(acct.UID, acct.Nickname), bareModel, stall)
+				cont.Close()
+				if rc != nil {
+					rc.Close()
+				}
+				attemptStarted = time.Now()
+				rc2, status2, _, terr2 := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, body, clientIP, chatMeta, &hopTiming)
+				if terr2 == nil && status2 < 400 && rc2 != nil {
+					rc = rc2
+					st.prep, st.do = hopTiming.Prep, hopTiming.Do
+					st.effort, st.effortReq = hopTiming.Effort, hopTiming.RequestedEffort
+					cont = newContinueReaderWithFloor(r.Context(), h.cfg.Upstream, acct, body, clientIP, chatMeta, rc,
+						h.cfg.Upstream.OutputBudgetFloor(acct.Realm(), curModel, hopTiming.Effort))
+					cont.narrationOff = h.loadLive().NarrationOff
+					stats = newChatStatsReaderSince(cont, st.start)
+					repair = upstream.NewMarkupRepair(declaredTools, true)
+					sErr = upstream.StreamHint(w, stats, upstream.FrameHintFunc(func() upstream.HintContext {
+						return h.hintContext(bareModel, reqHasImage)
+					}), upstream.WithMarkupRepair(repair), upstream.WithModelEcho(modelEcho),
+						upstream.WithClientGoneFn(func() bool { return r.Context().Err() != nil }),
+						upstream.WithHeadKeepalive(h.cfg.HeadKeepalive),
+						upstream.WithStallRetry(),
+						upstream.WithFirstFrameOK(noteSuccess))
+				}
+			}
+			// 重开之后仍卡死：不再试，补上兜底收尾（error 帧 + [DONE]）。
+			// 不补的话客户端拿到 200 之后一个字节都没有，只能等自己的超时。
+			if errors.As(sErr, &stall) {
+				upstream.WriteEmptyStreamFallback(w)
+			}
+			defer cont.Close()
 			var hv *upstream.HeadVetoError
 			if errors.As(sErr, &hv) {
 				// 客户端一个字节没收到，但续写层在首帧之前可能已经跑完过一段（零输出的首段
