@@ -359,6 +359,9 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/api/login/regions", p.loginRegions)
 	p.mux.HandleFunc("POST /panel/api/import/cockpit", p.importCockpit)
 	p.mux.HandleFunc("GET /panel/api/accounts/export", p.accountsExport)
+	// 账号搬运的批次备份 / 回滚：导入前留原件快照，导错了能整批还原（见 import.go 末尾的搬运段）。
+	p.mux.HandleFunc("GET /panel/api/accounts/transfer/backups", p.transferBackups)
+	p.mux.HandleFunc("POST /panel/api/accounts/transfer/rollback", p.transferRollback)
 	p.mux.HandleFunc("POST /panel/api/accounts/add_apikey", p.addAPIKey)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/revive", p.accountRevive)
 	// 只清冷却域（不动禁用/暂停/熔断/降权）：与 revive「无条件恢复」是两个粒度。
