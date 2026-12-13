@@ -446,10 +446,11 @@ func isChatEntry(path string) bool {
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 跨域：OPTIONS 预检就地应答（浏览器预检不带 Authorization，交给路由会被 401），
 	// 其余响应先打上允许头，401/500 的错误体浏览器也能读到。只对 /v1/ 生效。
-	if handleCORSPreflight(w, r) {
+	corsAuth := h.corsAuthRequired()
+	if handleCORSPreflight(w, r, corsAuth) {
 		return
 	}
-	setCORSHeaders(w, r)
+	setCORSHeaders(w, r, corsAuth)
 	// 入站 IP 黑名单（issue #244）：整站第一道闸，先于鉴权与请求日志——被拦的扫描
 	// 流量不选号、不写日志（要的就是不再刷屏，记下来正是要被清掉的那种噪音）。
 	// /healthz 与 /panel/ 豁免：坏规则不能让探活失败触发重启，也不能把运维自己关在

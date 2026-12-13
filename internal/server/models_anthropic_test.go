@@ -183,3 +183,54 @@ func TestCORSNotAppliedOutsideAPI(t *testing.T) {
 		t.Errorf("无 Origin 时不该有 Allow-Origin，got %q", got)
 	}
 }
+
+// 无鉴权时跨域只放行本机 http(s) 页面：file:// / sandbox iframe 的 Origin 都是
+// "null"，浏览器无法区分来源，放开等于让任意本地 HTML 读走网关数据。
+// 有鉴权时 Authorization 头是边界，维持 "*" 以便前端缓存复用。
+func TestCORSAnonymousRestrictedToLocalOrigins(t *testing.T) {
+	h := NewHandler(Config{Pool: testPoolWith()})
+
+	check := func(method, origin string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, "/v1/models", nil)
+		r.Header.Set("Origin", origin)
+		if method == http.MethodOptions {
+			r = httptest.NewRequest(method, "/v1/messages", nil)
+			r.Header.Set("Origin", origin)
+			r.Header.Set("Access-Control-Request-Method", "POST")
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		return rec
+	}
+
+	// 预检：null 来源不给允许头，也不该 204 假装成功。
+	if rec := check(http.MethodOptions, "null"); rec.Code == http.StatusNoContent ||
+		rec.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("匿名网关不该放行 null 预检：code=%d allow=%q", rec.Code, rec.Header().Get("Access-Control-Allow-Origin"))
+	}
+	// 实际请求：null / 远端页面都不给 CORS 头。
+	for _, origin := range []string{"null", "file:///tmp/x.html", "https://evil.example"} {
+		if rec := check(http.MethodGet, origin); rec.Header().Get("Access-Control-Allow-Origin") != "" {
+			t.Errorf("匿名网关 Origin=%q 不该有 Allow-Origin", origin)
+		}
+	}
+	// 本机 http 页面仍可跨域（本地 Web UI 的既有用法）。
+	if rec := check(http.MethodGet, "http://localhost:3000"); rec.Header().Get("Access-Control-Allow-Origin") != "*" {
+		t.Errorf("本机 http 来源应放行，got %q", rec.Header().Get("Access-Control-Allow-Origin"))
+	}
+	if rec := check(http.MethodOptions, "http://127.0.0.1:5173"); rec.Code != http.StatusNoContent ||
+		rec.Header().Get("Access-Control-Allow-Origin") != "*" {
+		t.Errorf("本机预检应 204 + *：code=%d allow=%q", rec.Code, rec.Header().Get("Access-Control-Allow-Origin"))
+	}
+
+	// 配了 API Key 后 null 来源恢复放行（鉴权头是边界）。
+	auth := NewHandler(Config{APIKey: "sk-test", Pool: testPoolWith()})
+	r := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	r.Header.Set("Origin", "null")
+	r.Header.Set("Authorization", "Bearer sk-test")
+	rec := httptest.NewRecorder()
+	auth.ServeHTTP(rec, r)
+	if rec.Header().Get("Access-Control-Allow-Origin") != "*" {
+		t.Errorf("有鉴权时 null 来源应放行，got %q", rec.Header().Get("Access-Control-Allow-Origin"))
+	}
+}

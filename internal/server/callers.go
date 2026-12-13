@@ -85,6 +85,17 @@ func newCallerGates(limits []CallerLimit) *callerGates {
 	return g
 }
 
+// hasAny 是否配置了具名调用方。跨域白名单用它判定「网关是否处于有鉴权模式」：
+// 只配 callers、不配全局 API Key 的部署同样不能让匿名跨域页面读走响应。
+func (g *callerGates) hasAny() bool {
+	if g == nil {
+		return false
+	}
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return len(g.byKey) > 0
+}
+
 // normalizeModels 归一模型白名单：去空白、去重，保留原大小写（模型名大小写敏感）。
 func normalizeModels(in []string) []string {
 	if len(in) == 0 {
