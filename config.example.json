@@ -158,6 +158,9 @@
   "pool": {
     "max_in_flight": 3,
     "max_in_flight_global": 2,
+    "min_dispatch_interval": "0",
+    "min_dispatch_jitter": "0",
+    "dispatch_max_wait": "2s",
     "max_tpm": 0,
     "max_tpm_global": 0,
     "breaker_threshold": 3,

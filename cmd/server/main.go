@@ -188,6 +188,7 @@ func main() {
 	p.SetBreaker(cfg.Pool.BreakerThreshold, cfg.BreakerCooldownDur, cfg.BreakerCooldownMaxD)
 	p.SetMaxInFlight(cfg.Pool.MaxInFlight)
 	p.SetMaxInFlightGlobal(cfg.Pool.MaxInFlightGlobal) // global 域 WAF 风控分档（P1-1）
+	p.SetDispatchGate(cfg.MinDispatchIntervalDur, cfg.MinDispatchJitterDur, cfg.DispatchMaxWaitDur)
 	// 单账号每分钟 Token 上限（最近 60 秒滑动窗口，事后按上游真实 token 记账）；0 = 不限。
 	p.SetMaxTPM(cfg.Pool.MaxTPM)
 	p.SetMaxTPMGlobal(cfg.Pool.MaxTPMGlobal)
@@ -239,6 +240,10 @@ func main() {
 	}
 
 	up := upstream.New()
+
+	// 账号级出站节拍：do() 每次出站前按 uid 预约间隔（pool 的 DispatchWait）。
+	// 方法值读的是 Pool 当前快照，热重载不需要重新赋值。
+	up.BeforeDispatch = p.DispatchWait
 
 	// 出站 ClientHello 指纹档位：默认 node（复刻官方 Node/OpenSSL 的 JA3/JA4）。
 	// 配 go 才退回 crypto/tls 原生形态——唯一用途是指纹导致握手异常时紧急回滚。
@@ -1248,6 +1253,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	p.SetBreaker(newCfg.Pool.BreakerThreshold, newCfg.BreakerCooldownDur, newCfg.BreakerCooldownMaxD)
 	p.SetMaxInFlight(newCfg.Pool.MaxInFlight)
 	p.SetMaxInFlightGlobal(newCfg.Pool.MaxInFlightGlobal)
+	p.SetDispatchGate(newCfg.MinDispatchIntervalDur, newCfg.MinDispatchJitterDur, newCfg.DispatchMaxWaitDur)
 	// TPM 上限热生效（0 = 不限；样本是运行态，改上限后按新值判满，无需重启）。
 	p.SetMaxTPM(newCfg.Pool.MaxTPM)
 	p.SetMaxTPMGlobal(newCfg.Pool.MaxTPMGlobal)
