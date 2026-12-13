@@ -1091,6 +1091,15 @@ type Client struct {
 
 	ChatBaseCN    string
 	BillingBaseCN string
+	// BillingFallbackCN CN billing 域的备用主机序列，顺序即重试顺序；空 = 不做换域
+	// （测试与自建 base 的默认形态，单请求行为逐字不变）。
+	//
+	// 为什么需要：网关按 JWT 的 iss 分流，个别账号在**主域**回 401、换到同族另一个域
+	// 直接 200（上游 docs/workbuddy.md §五；本仓现场见 IsGatewayUnauthorized 注释里
+	// 「同 token /v3/config 200、/v2/* 全 401」与 #215「billing 恒 401、chat 仍可用」）。
+	// 只在 401 时用，且仅 realm=cn（global 的主机按账号 domain 决定，无实测证据，不猜）。
+	// 代价：真·死号在 billing 维护调用上多打 1-2 次（只在排程/维护路径，不在 chat 热路径）。
+	BillingFallbackCN []string
 	// WebBaseCN 官网（workbuddy.cn）域：部分「任务领奖」类接口只在此域提供
 	// （Web 成长中心用；CLI 域 copilot.tencent.com 的同名路径返回 400）。
 	WebBaseCN string

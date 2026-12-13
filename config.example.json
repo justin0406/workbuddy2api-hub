@@ -76,7 +76,8 @@
     "billing_base": ""
   },
   "cn": {
-    "chat_base": ""
+    "chat_base": "",
+    "billing_fallback": []
   },
   "upstream": {
     "timeout_seconds": 120,

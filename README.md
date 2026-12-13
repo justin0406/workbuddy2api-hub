@@ -594,7 +594,7 @@ DMG 未公证，首次打开需要右键 →「打开」。
 | 能力 | 说明 |
 |---|---|
 | **剩余配额预测降权** | `internal/predict`：6004 撞线历史反推 (账号, 模型) 的 24h 预算，选号按剩余占比降权（移植 niyouqianma 血脉，与基座的窗口探针/墙钟冷却/用量聚合拼成完整预测体系）。`features.remaining_priority_enabled` 默认关，热生效；事件簿 `predict-events.json` 随数据目录持久化 |
-| **主备入口自动切换** | `internal/upstream/hosts.go`：连接层失败按 host 标记 5 分钟，chatBase/billingBase 自动改走备源（CN 缺省 = 官方 NetworkFailover 的 copilot.tencent.com）；`upstream.httpdns_url` 可选 HTTPDNS 兜底直拨（借鉴 yreidev 血脉） |
+| **主备入口自动切换** | `internal/upstream/hosts.go`：连接层失败按 host 标记 5 分钟，chatBase/billingBase 自动改走备源（CN 缺省 = 官方 NetworkFailover 的 copilot.tencent.com）；`upstream.httpdns_url` 可选 HTTPDNS 兜底直拨（借鉴 yreidev 血脉）。另加 `cn.billing_fallback`（默认空 = 关）：CN billing 主域回 **401 + session 失效** 时依次换同族官方域重试（凭证会发到备用主机，所以不替运维默认打开）；显式 `cn.billing_base` 时强制清空候选 |
 | **面板口令分离** | `-set-panel-password` 交互式写 PBKDF2 信封（stdlib `crypto/pbkdf2`，修正 Python 血脉无盐 SHA-256 的不足）；IP 滑窗限速 + 已验证 token 内存摘要缓存 |
 | **OpenWrt ipk 发布** | `scripts/pack_ipk.py`（纯 Python ar/tar，BSD/GNU ar 兼容）出 unified ipk，procd 托管 + conffiles 保护配置；release 附 sha256sums.txt |
 | **审计与复盘制度** | `docs/audit/`：出站头逐路径审计（证据分级：参考线索 ≠ 逐字节验证）+ 事故复盘索引（每场事故必须留下一行代码或一条测试）+ 11-128 渠道校验排障手册 |

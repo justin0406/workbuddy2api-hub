@@ -288,6 +288,13 @@ type Config struct {
 		// 旧口径是 www.codebuddy.cn（CodeBuddy CLI 时代，按 CLI 指纹点亮任务用），
 		// 需要退回时填 "https://www.codebuddy.cn"。
 		BillingBase string `json:"billing_base"`
+		// BillingFallback 主域 401 时的备用 billing 主机序列，顺序即重试顺序。
+		//
+		// 默认空 = 不换域。这是把用户 token 发到另一台官方主机，属于凭证外发，
+		// 不该由程序替运维决定；需要时显式填，例如
+		// ["https://www.codebuddy.cn", "https://copilot.tencent.com"]。
+		// 只在 realm=cn、且主域返回「401 + session 失效」时才会走到。
+		BillingFallback []string `json:"billing_fallback"`
 		// ChatBaseBackups / BillingBaseBackups 主备入口（借鉴 yreidev/workbuddy2api-panel
 		// 的主备切换 + 官方客户端自带的 NetworkFailover 语义）：主入口拨号失败（TCP
 		// 连不上 / DNS 失败 / TLS 握手被复位）时标记 5 分钟，期间选号改走列表里第一个

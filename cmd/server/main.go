@@ -1324,8 +1324,14 @@ func applyCNChatBase(up *upstream.Client, cfg *Config) {
 	if cfg.CN.ChatBase != "" {
 		up.ChatBaseCN = cfg.CN.ChatBase
 	}
+	if len(cfg.CN.BillingFallback) > 0 {
+		up.BillingFallbackCN = cfg.CN.BillingFallback
+	}
 	if cfg.CN.BillingBase != "" {
 		up.BillingBaseCN = cfg.CN.BillingBase
+		// 运维显式指定了 billing base（自建/反代）时关掉换域：备用域是官方站点，
+		// 不能让用户的 token 被发到没被选中的主机上。放在 fallback 之后，后者被覆盖。
+		up.BillingFallbackCN = nil
 	}
 	// 主备入口（hosts.go）：显式配置覆盖缺省（copilot.tencent.com）；配置为空表时
 	// 保留内置缺省——「没配」的意思是「用官方备选域」，不是「不要备选」。
@@ -1370,6 +1376,7 @@ func restartRequiredFields(current, next *Config) []string {
 	// cn.chat_base / cn.billing_base 同样只在装配期写进上游 client（请求路径并发读取，不做热改）。
 	changed("cn.chat_base", current.CN.ChatBase, next.CN.ChatBase)
 	changed("cn.billing_base", current.CN.BillingBase, next.CN.BillingBase)
+	changed("cn.billing_fallback", current.CN.BillingFallback, next.CN.BillingFallback)
 	changed("global.enabled", current.Global.Enabled, next.Global.Enabled)
 	changed("global.chat_base", current.Global.ChatBase, next.Global.ChatBase)
 	changed("global.billing_base", current.Global.BillingBase, next.Global.BillingBase)
