@@ -539,22 +539,28 @@ let accGroupFilter = '';
 let lastVisibleAccounts = [];
 
 /* 鉴权状态筛选（issue #338）：取值就是服务端 Status.auth_state 的枚举，不在前端另立一套。
-   顺序即下拉顺序：先把要动手的排前面，正常号最后。 */
+   顺序即下拉顺序：先把要动手的排前面，正常号最后。
+   选中值按 #160 的本机偏好落盘（LS_PREF 的 accState）：首访仍是「全部状态」，
+   用户主动选过一次后刷新/重开保持；选回「全部状态」即删键。 */
 const ACC_STATES = [
   ['reauth', '待重登'], ['restricted', '上游封禁'], ['renew_dead', '续期失效'],
   ['session_dead', '疑似登录失效'], ['disabled', '其它禁用'], ['ok', '正常'],
 ];
-let accStateFilter = '';
+let accStateFilter = prefGet('accState');
 
 /* syncStateFilter 重建状态下拉（数量按全池算，与 realm 页签同口径：筛了国内版也能看到
-   全池有 6 个待重登）。选中值在新池里没有就退回「全部状态」，否则会筛出永远空表。 */
+   全池有 6 个待重登）。选中值在新池里没有就退回「全部状态」，否则会筛出永远空表。
+   空池守卫：5s 轮询偶发空快照（lastAccountsList=[]）不能把刚恢复的偏好清掉。 */
 function syncStateFilter() {
   const sel = $('accStateFilter');
   if (!sel) return;
   const cnt = {};
   lastAccountsList.forEach(s => { const k = s.auth_state || ''; cnt[k] = (cnt[k] || 0) + 1; });
   const opts = ACC_STATES.filter(([k]) => cnt[k]);
-  if (accStateFilter && !opts.some(([k]) => k === accStateFilter)) accStateFilter = '';
+  if (lastAccountsList.length && accStateFilter && !opts.some(([k]) => k === accStateFilter)) {
+    accStateFilter = '';
+    prefSet('accState', '');
+  }
   setHTML(sel, '<option value="">全部状态</option>' + opts.map(([k, label]) =>
     '<option value="' + k + '">' + esc(label) + ' (' + cnt[k] + ')</option>').join(''));
   sel.value = accStateFilter;
@@ -1314,6 +1320,8 @@ if ($('btnAccStateCsv')) $('btnAccStateCsv').onclick = () => {
 if ($('accStateFilter')) {
   $('accStateFilter').onchange = () => {
     accStateFilter = $('accStateFilter').value;
+    // 选「全部状态」（空值）= 删键：用户的清除动作必须真的清掉记忆。
+    prefSet('accState', accStateFilter);
     renderAccounts(lastAccountsList);
   };
 }
