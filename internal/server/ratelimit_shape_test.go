@@ -29,32 +29,33 @@ func decodeErrBody(t *testing.T, rec *httptest.ResponseRecorder) map[string]any 
 }
 
 func TestRateLimitRetryableShape(t *testing.T) {
+	// want 取值：true / false / "absent"（不追加字段，交给 429 本身的重试语义）。
 	cases := []struct {
 		name string
 		emit func(w http.ResponseWriter)
-		want bool
+		want string
 	}{
 		{"上游瞬时限流", func(w http.ResponseWriter) {
 			writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "slow down")
-		}, true},
+		}, "true"},
 		{"渠道排队", func(w http.ResponseWriter) {
 			writeOpenAIErrorHint(w, http.StatusTooManyRequests, "upstream_busy", "queued", "position 2502")
-		}, true},
+		}, "true"},
 		{"全池无可用号", func(w http.ResponseWriter) {
 			writeOpenAIError(w, http.StatusTooManyRequests, "all_accounts_unavailable", "no account")
-		}, true},
+		}, "true"},
 		{"按 key 每日额度", func(w http.ResponseWriter) {
 			writeOpenAIError(w, http.StatusTooManyRequests, "key_quota_exceeded", "quota used up")
-		}, false},
+		}, "false"},
 		{"本地窗口停车", func(w http.ResponseWriter) {
 			writeOpenAIErrorHint(w, http.StatusTooManyRequests, "local_quota_exhausted", "window closed", "等窗口")
-		}, false},
+		}, "false"},
 		{"积分耗尽", func(w http.ResponseWriter) {
 			writeOpenAIQuotaError(w, "insufficient credits", "")
-		}, false},
-		{"模型配额（上游数字业务码）", func(w http.ResponseWriter) {
+		}, "false"},
+		{"模型配额（上游数字业务码，可换模型续跑）", func(w http.ResponseWriter) {
 			writeModelQuotaError(w, 6004, "model rate limited", "")
-		}, false},
+		}, "absent"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -64,12 +65,19 @@ func TestRateLimitRetryableShape(t *testing.T) {
 				t.Fatalf("code=%d want 429", rec.Code)
 			}
 			e := decodeErrBody(t, rec)
-			got, ok := e["retryable"].(bool)
+			raw, present := e["retryable"]
+			if c.want == "absent" {
+				if present {
+					t.Fatalf("这类 429 不该带 retryable，got %v（code=%v type=%v）", raw, e["code"], e["type"])
+				}
+				return
+			}
+			got, ok := raw.(bool)
 			if !ok {
 				t.Fatalf("429 必须带 retryable：%v", e)
 			}
-			if got != c.want {
-				t.Fatalf("retryable=%v want %v（code=%v type=%v）", got, c.want, e["code"], e["type"])
+			if want := c.want == "true"; got != want {
+				t.Fatalf("retryable=%v want %v（code=%v type=%v）", got, want, e["code"], e["type"])
 			}
 		})
 	}

@@ -14,18 +14,19 @@ package server
 
 import "net/http"
 
-// rateLimitNotRetryable 已知「立刻重试没有意义」的 429 code/type。
+// rateLimitNotRetryable 已知「立刻重试没有意义」的 429 code。
 //
-// 判据是「同一个请求原样再发一次，短时间内会不会自己好」：
-//   - 额度/积分/预算类：要等重置时刻（reset_at 另行给出），重试只会白烧客户端
-//     的退避预算；
-//   - 窗口停车（model_limit_hold / local_quota_exhausted）：网关按窗口百分比主动
-//     停的，窗口内重试必然还是 429。
+// 判据是「同一个请求原样再发一次，短时间内会不会自己好」。注意只看 code 不看 type：
+// 上游模型级业务码（6000/6004）的 type 也是 insufficient_quota，但那是模型级限流，
+// 换模型就能继续跑，不能跟着一起标 false（理由见 applyRateLimitRetryable）。
+//   - 额度/预算类：要等重置时刻（reset_at 另行给出），重试只会白烧客户端的退避预算；
+//   - 窗口停车（model_limit_hold / local_quota_exhausted）：网关按窗口百分比主动停的，
+//     窗口内重试必然还是 429。
 //
 // 反例都在清单外：rate_limit_exceeded（上游瞬时限流）、upstream_busy（渠道排队）、
 // all_accounts_unavailable（健康号可能随时回来）——这些等几秒确实会好。
 var rateLimitNotRetryable = map[string]bool{
-	"insufficient_quota":    true,
+	"insufficient_quota":    true, // 积分耗尽（写积分闸）：只带 reset_at，重试无意义
 	"key_quota_exceeded":    true,
 	"local_quota_exhausted": true,
 	"model_limit_hold":      true,
@@ -35,8 +36,9 @@ var rateLimitNotRetryable = map[string]bool{
 
 // applyRateLimitRetryable 给 429 的 error 对象补 retryable（已存在则不动）。
 //
-// code 可能是数字（模型配额沿用上游 6004/6000 业务码），所以同时看 type：
-// insufficient_quota 落在清单里，数字业务码不必逐个列举。
+// 数字 code（上游模型级 6000/6004）刻意**不**标 false：那是模型级限流，换模型就能
+// 继续跑，标成不可重试会把客户端整轮对话打死（上游 #356 的评审结论）。这类响应只
+// 带 reset_at，重试语义交给 429 本身。
 func applyRateLimitRetryable(status int, e map[string]any) {
 	if status != http.StatusTooManyRequests || e == nil {
 		return
@@ -44,9 +46,26 @@ func applyRateLimitRetryable(status int, e map[string]any) {
 	if _, exists := e["retryable"]; exists {
 		return
 	}
-	if rateLimitNotRetryable[asString(e["code"])] || rateLimitNotRetryable[asString(e["type"])] {
+	code := asString(e["code"])
+	switch {
+	case rateLimitNotRetryable[code]:
 		e["retryable"] = false
-		return
+	case isNumericCode(code):
+		// 上游业务码：语义交给 429 本身，不追加字段。
+	default:
+		e["retryable"] = true
 	}
-	e["retryable"] = true
+}
+
+// isNumericCode 报告 code 是否为上游数字业务码（6004/6000/…）。
+func isNumericCode(code string) bool {
+	if code == "" {
+		return false
+	}
+	for i := 0; i < len(code); i++ {
+		if code[i] < '0' || code[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
