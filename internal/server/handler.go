@@ -3225,6 +3225,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				st.think = n
 			}
 			st.ttfb = stats.TTFB()
+			// 聚合成功 = 这次尝试真的可用：清失败计数、清 11102 负缓存并把会话粘到该号
+			// （流式路径靠 WithFirstFrameOK 做同一件事，非流式在分支入口做）。
+			noteSuccess()
 		}
 		resp := pseudoResp
 		if !peek.Stream {
