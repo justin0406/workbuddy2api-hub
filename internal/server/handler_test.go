@@ -3104,3 +3104,62 @@ func TestChatStreamErrorFrameAfterContentCools(t *testing.T) {
 	}
 	assertModelCooling(t, p, "bad", "glm-5.2", time.Minute)
 }
+
+func TestPseudoStreamRotatesOnCut(t *testing.T) {
+	cut := `data: {"id":"c1","choices":[{"index":0,"delta":{"content":"半句"}}]}` + "\n\n"
+	full := `data: {"id":"c2","choices":[{"index":0,"delta":{"content":"完整回答"}}]}` + "\n\n" +
+		`data: {"id":"c2","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}` + "\n\n" +
+		"data: [DONE]\n\n"
+	calls := 0
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		calls++
+		if strings.Contains(authz, "at-ps1") {
+			return 200, cut, true
+		}
+		return 200, full, true
+	})
+	p := testPoolWith(
+		&auth.Auth{UID: "ps1", AccessToken: "at-ps1", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "ps2", AccessToken: "at-ps2", ExpiresAt: 9999999999},
+	)
+	h := NewHandler(Config{Pool: p, Upstream: up, PseudoStream: true})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(headKeepaliveStreamBody)))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "半句") {
+		t.Fatalf("断流账号的内容泄漏给客户端（伪流式应无内容可泄漏）:\n%s", body)
+	}
+	if !strings.Contains(body, "完整回答") {
+		t.Fatalf("换号后的内容没到客户端:\n%s", body)
+	}
+	if n := strings.Count(body, `"finish_reason":"stop"`); n != 1 {
+		t.Fatalf("终态帧出现 %d 次，应恰好 1 次:\n%s", n, body)
+	}
+	requireOneTerminal(t, body)
+	if calls != 2 {
+		t.Fatalf("上游调用 %d 次，应为 2（断流一次 + 换号一次）", calls)
+	}
+	if got := rec.Result().Header.Get("X-Wb-Account"); got != "ps2" {
+		t.Fatalf("X-Wb-Account=%q，应为最终成功的 ps2", got)
+	}
+}
+
+func TestPseudoStreamOffKeepsCutAsTruncation(t *testing.T) {
+	cut := `data: {"id":"c1","choices":[{"index":0,"delta":{"content":"半句"}}]}` + "\n\n"
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		return 200, cut, true
+	})
+	p := testPoolWith(&auth.Auth{UID: "ps1", AccessToken: "at-ps1", ExpiresAt: 9999999999})
+	h := NewHandler(Config{Pool: p, Upstream: up})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(headKeepaliveStreamBody)))
+	body := rec.Body.String()
+	if !strings.Contains(body, "半句") {
+		t.Fatalf("关闭伪流式时应继续走透传:\n%s", body)
+	}
+	requireOneTerminal(t, body)
+}

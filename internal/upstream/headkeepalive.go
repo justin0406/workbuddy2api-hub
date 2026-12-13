@@ -25,6 +25,9 @@ package upstream
 
 import (
 	"bufio"
+	"io"
+	"net/http"
+	"sync"
 	"time"
 )
 
@@ -87,3 +90,41 @@ func (h *headHeartbeat) readLine(tick func()) (string, error) {
 
 // stop 让辅助协程退出（只调一次）。
 func (h *headHeartbeat) stop() { close(h.quit) }
+
+// PseudoKeepalive 伪流式聚合期间向客户端补 SSE 注释帧，避免长预填充期间连接被中间层
+// 判空闲。返回的 stop 幂等：停掉协程并等它退出，之后由 SynthesizeStream 写正文。
+func PseudoKeepalive(w http.ResponseWriter, every time.Duration) func() {
+	if every <= 0 {
+		return func() {}
+	}
+	setSSEHeaders(w.Header())
+	fl, _ := w.(http.Flusher)
+	done := make(chan struct{})
+	var once sync.Once
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		t := time.NewTicker(every)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+				if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
+					return
+				}
+				if fl != nil {
+					fl.Flush()
+				}
+			}
+		}
+	}()
+	return func() {
+		once.Do(func() {
+			close(done)
+			wg.Wait()
+		})
+	}
+}

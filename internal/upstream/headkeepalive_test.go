@@ -73,3 +73,17 @@ func TestHeadKeepaliveStillVetoesErrorFirstFrame(t *testing.T) {
 		t.Fatalf("被否决的 error 帧写给了客户端:\n%s", rec.Body)
 	}
 }
+
+func TestPseudoKeepaliveComments(t *testing.T) {
+	rec := httptest.NewRecorder()
+	stop := PseudoKeepalive(rec, 10*time.Millisecond)
+	time.Sleep(35 * time.Millisecond)
+	stop()
+	body := rec.Body.String()
+	if !strings.Contains(body, ": keepalive") {
+		t.Fatalf("聚合期间应补注释帧，got %q", body)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "text/event-stream" {
+		t.Fatalf("Content-Type=%q", ct)
+	}
+}

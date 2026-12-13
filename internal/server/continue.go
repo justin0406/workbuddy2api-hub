@@ -143,6 +143,11 @@ type continueReader struct {
 
 	blindRetried bool // 断流盲重试已用（每请求一次；见 canContinue）
 
+	// pseudo 伪流式模式：断流不再同账号盲重试、不再补 length 终态，
+	// 而是把 upstream.ErrStreamCut 交给上层换号（此时客户端只收到注释帧）。
+	pseudo bool
+	cutErr error
+
 	starvedTried bool // 空截断救援已用（每请求一次；见 tryStarvedRetry）
 
 	// narrationTries 预告式收尾的救援续写已用次数（上限 narrationMaxRescues；
@@ -325,6 +330,9 @@ func (r *continueReader) Read(p []byte) (int, error) {
 		n := copy(p, r.out)
 		r.out = r.out[n:]
 		return n, nil
+	}
+	if r.cutErr != nil {
+		return 0, r.cutErr
 	}
 	return 0, io.EOF
 }
@@ -906,6 +914,17 @@ func (r *continueReader) finishStream(sawDone bool) {
 	if r.done {
 		return
 	}
+	// 伪流式：断流不补 length 终态、不回放 tail，直接把 ErrStreamCut 交给上层换号。
+	// 已读到的内容都进了聚合体（客户端一个内容字节都没收到），这里丢掉的只是这次尝试。
+	if r.pseudo && r.cutNoFinish(sawDone) {
+		if r.clientGone() {
+			r.done = true
+			return
+		}
+		r.cutErr = upstream.ErrStreamCut
+		r.done = true
+		return
+	}
 	// 正常收尾也要把还原器扣留的尾部吐出去（endSegment 已 flush 过一次，这里是
 	// 幂等兜底：换段失败路径与任何漏网的终态都从这里过一遍），否则最多 ~30 字节的
 	// 已产出正文会永久丢失。
@@ -1085,6 +1104,11 @@ func (r *continueReader) canContinue(sawDone bool) bool {
 		// max_tokens，每回合 8192）。例外见 limitedButContinuable。
 		return false
 	case r.cutNoFinish(sawDone):
+		if r.pseudo {
+			// 伪流式：客户端只收到注释帧，换号比同账号盲重试更有价值
+			// （同一账号再撞一次仍是断流）。交给上层按 ErrStreamCut 处理。
+			return false
+		}
 		// 段无 finish 结束 = 上游偶发断流（线上实测：15 次续写里 1 次）。已产出内容时
 		// 允许一次盲重试：重试请求体把已收内容作为 assistant 前缀，幂等不重复。
 		// 主段同样给（此前只给 seg>0）——主段断流不是「请求本身失败」，它已经产出过
