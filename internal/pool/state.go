@@ -3,6 +3,7 @@
 package pool
 
 import (
+	"fmt"
 	"log"
 	"math"
 	"sort"
@@ -300,6 +301,82 @@ func (p *Pool) NoteSuccess(uid string) {
 		e.degradeUntil = time.Time{}
 		p.dirty.Store(true)
 	}
+}
+
+// NoteMediaSpend 记录一次媒体调用的实扣积分，按模型保留**峰值**。
+//
+// 只记峰值不记均值：派发前要回答「这一次最坏要花多少」，均值会把长视频/高画质
+// 的低估成常规档；峰值是保守上界，宁可少派一次也不打穿保留线（上游 PR #106 复盘：
+// 余额 150、保留 100 的账号接一条 128 分的视频，一次就落到 22，之后 chat 被硬线
+// 整号摘掉）。
+func (p *Pool) NoteMediaSpend(uid, model string, credit float64) {
+	if uid == "" || model == "" || !(credit > 0) || math.IsInf(credit, 0) || math.IsNaN(credit) {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byUID[uid]
+	if !ok {
+		return
+	}
+	if e.mediaPeak == nil {
+		e.mediaPeak = make(map[string]float64, 4)
+	}
+	if credit > e.mediaPeak[model] {
+		e.mediaPeak[model] = credit
+	}
+}
+
+// MediaPeak 返回该账号在该媒体模型上观测到的单次最高扣费（0 = 尚无样本）。
+func (p *Pool) MediaPeak(uid, model string) float64 {
+	if uid == "" || model == "" {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byUID[uid]
+	if !ok {
+		return 0
+	}
+	return e.mediaPeak[model]
+}
+
+// MediaBudgetOK 报告这次媒体调用会不会把余额打到保留线以下，返回 (是否放行, 理由)。
+//
+// 与 reserveBlocked 的分工：那个只比「当前余额 vs 阈值」，回答「现在还能不能接活」；
+// 这个比「余额 - 本次预估 vs 阈值」，回答「接了这一次之后还剩多少」——媒体单次
+// 上百积分，正是两者会分叉的地方。
+//
+// 放行条件（任一成立）：无样本（预估 <= 0）、余额未知（<= 0）、免费模型、没配保留线。
+// 与「余额未知不拦」同一口径：新装账号第一次派发不该被预算拦死。
+func (p *Pool) MediaBudgetOK(uid, model string, cost float64) (bool, string) {
+	if uid == "" || !(cost > 0) || math.IsInf(cost, 0) || math.IsNaN(cost) {
+		return true, ""
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byUID[uid]
+	if !ok {
+		return true, ""
+	}
+	if e.disabled || e.paused {
+		return true, "" // 可用性由选号判，这里只管钱
+	}
+	if p.modelFreeOf(e, model) {
+		return true, ""
+	}
+	reserve := p.reserveThresholdFor(e)
+	if reserve <= 0 {
+		return true, ""
+	}
+	remain := e.exactCredits()
+	if remain <= 0 {
+		return true, ""
+	}
+	if remain-cost < float64(reserve) {
+		return false, fmt.Sprintf("余额 %.2f - 本次预估 %.2f 会低于保留线 %d（保留线保护）", remain, cost, reserve)
+	}
+	return true, ""
 }
 
 // NoteModelCost 记录一次实测扣费观测，更新该 (账号, 模型) 的成本账本，并顺带

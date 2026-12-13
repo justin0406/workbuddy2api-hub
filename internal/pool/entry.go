@@ -325,6 +325,13 @@ type entry struct {
 	// 但保号任务遍历只按 Disabled 过滤，故 paused 号天然继续参与签到 / 活跃上报 /
 	// 保活 / 余额刷新。持久化（state.json），跨重启不丢。
 	paused bool
+	// mediaPeak 每个媒体模型观测到的单次最高扣费积分（model → credit）。
+	//
+	// 媒体单价不由我们决定：图常见 5.71/张，视频 57~128 随档位浮动，且上游
+	// 只在**回执**里给 usage.credit。派发前要判断「这一次会不会打穿保留线」，
+	// 只能拿历史上这个模型最贵的一次当上界——用均值会低估长视频，一次就把
+	// 保留线打穿，之后 chat 被硬线整号摘掉。
+	mediaPeak map[string]float64
 	// group 运维自定义分组标签（面板手填，纯管理维度：不参与选号 / 计费 / 鉴权，
 	// 只用于面板按组筛选与组内批量操作）。空 = 未分组。持久化（state.json）。
 	group string

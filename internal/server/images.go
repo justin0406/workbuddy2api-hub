@@ -132,12 +132,25 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
 	}
 	tried := map[string]bool{}
 	var lastErr error
+	// reserveSkipped 记录「有号但都不该派」的形态：末端要回 429 而不是 502，
+	// 让客户端按「稍后/换号」处理，而不是当成上游坏了。
+	reserveSkipped := false
 	for attempt := 0; attempt < imageAttempts; attempt++ {
 		a := h.cfg.Pool.PickExcludingForRealm(tried, bare, realm)
 		if a == nil {
 			break
 		}
 		tried[a.UID] = true
+		// 保留线保护：出图单价虽小，但一次派发就该扣的钱不能替账号省下来。
+		// 预估取该号在该模型上观测到的**峰值**，没样本时放行（与「余额未知不拦」同口径）。
+		if peak := h.cfg.Pool.MediaPeak(a.UID, bare); peak > 0 {
+			if ok, why := h.cfg.Pool.MediaBudgetOK(a.UID, bare, peak); !ok {
+				reserveSkipped = true
+				lastErr = errors.New(why)
+				log.Printf("images %s model=%s: %s，跳过（不派发）", logfmt.Label(a.UID, a.Nickname), bare, why)
+				continue
+			}
+		}
 		st.uid, st.nick = a.UID, a.Nickname
 		st.attempts = attempt + 1
 
@@ -186,6 +199,8 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
 	status, code := http.StatusBadGateway, "upstream_error"
 	var ue *upstream.Error
 	switch {
+	case reserveSkipped && lastErr != nil:
+		status, code = http.StatusTooManyRequests, "reserve_protected"
 	case proxypool.IsError(lastErr):
 		status, code = http.StatusServiceUnavailable, "proxy_unavailable"
 	case len(tried) == 0: // 一个可用账号都没有：没有可重试的对象，明确说清楚
@@ -356,6 +371,8 @@ func recordImageUsage(h *Handler, st *chatStat, realm, uid, bare, modelRate stri
 	if u.Credit > 0 {
 		st.credit, st.hasCredit = u.Credit, true
 		h.cfg.Pool.NoteModelCost(uid, bare, u.Credit, int(u.TotalTokens))
+		// 峰值样本：下一次派发前的保留线预检拿它当本次成本上界。
+		h.cfg.Pool.NoteMediaSpend(uid, bare, u.Credit)
 		if h.cfg.Upstream != nil {
 			size := env.Size
 			if size == "" {

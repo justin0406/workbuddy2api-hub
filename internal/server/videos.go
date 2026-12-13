@@ -482,12 +482,24 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 	}
 	tried := map[string]bool{}
 	var lastErr error
+	// reserveSkipped：「有号但都不该派」——末端回 429，不把保留线保护报成上游故障。
+	reserveSkipped := false
 	for attempt := 0; attempt < videoAttempts; attempt++ {
 		a := h.cfg.Pool.PickExcludingForRealm(tried, bare, realm)
 		if a == nil {
 			break
 		}
 		tried[a.UID] = true
+		// 保留线保护：视频单次 57~128 积分，余额 150/保留 100 的号接一单就落到 22，
+		// 之后 chat 被硬线摘掉。预估取该号在该模型上的历史峰值；没样本放行。
+		if peak := h.cfg.Pool.MediaPeak(a.UID, bare); peak > 0 {
+			if ok, why := h.cfg.Pool.MediaBudgetOK(a.UID, bare, peak); !ok {
+				reserveSkipped = true
+				lastErr = errors.New(why)
+				log.Printf("videos %s model=%s: %s，跳过（不派发）", logfmt.Label(a.UID, a.Nickname), bare, why)
+				continue
+			}
+		}
 		st.uid, st.nick = a.UID, a.Nickname
 		st.attempts = attempt + 1
 
@@ -582,6 +594,8 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 	status, code := http.StatusBadGateway, "upstream_error"
 	var ue *upstream.Error
 	switch {
+	case reserveSkipped && lastErr != nil:
+		status, code = http.StatusTooManyRequests, "reserve_protected"
 	case proxypool.IsError(lastErr):
 		status, code = http.StatusServiceUnavailable, "proxy_unavailable"
 	case len(tried) == 0:
@@ -1117,6 +1131,7 @@ func (h *Handler) recordVideoUsage(st *chatStat, realm, uid, bare, modelRate, ta
 	if state.Credit > 0 {
 		st.credit, st.hasCredit = state.Credit, true
 		h.cfg.Pool.NoteModelCost(uid, bare, state.Credit, int(state.Tokens))
+		h.cfg.Pool.NoteMediaSpend(uid, bare, state.Credit)
 	}
 	log.Printf("videos %s model=%s: 出片 task=%s %ds credit=%.2f 用时=%s",
 		logfmt.Label(uid, st.nick), bare, taskID, state.Duration, state.Credit,
