@@ -657,7 +657,12 @@ function renderAccounts(list) {
         : (dg > (s.cool_remaining_sec || 0) ? '连败降权' : (s.cool_kind === 'hard_credit' ? '积分冷却' : '限流冷却'));
       tag = '<span class="tag warn">' + kind + ' · ' + dur(cool) + '</span>';
     }
-    else if (s.reserve_blocked) { cls = 'cool'; tag = '<span class="tag warn">保留积分</span>'; }
+    // 保留积分分两档：软线（只停新会话，粘性续轮照跑）/ 硬线（彻底停牌）。
+    // 合成一个「保留积分」标签时，运维看不出这个号到底还剩多少余量能用。
+    else if (s.reserve_blocked) {
+      cls = 'cool';
+      tag = '<span class="tag warn">' + (s.reserve_hard_blocked ? '保留积分 · 停牌' : '保留积分 · 停新会话') + '</span>';
+    }
     // 会话疑似失效（12153 连续计数已 >0、还没到禁用阈值）：上游已判死、号还留在池里。
     // 此前这种中间态完全不可见，面板照样打「可用」（issue #215 复盘）。
     // 判据走 auth_state（同一枚举），不再自己读 session_dead_fails>0（issue #338）。
@@ -722,6 +727,11 @@ function renderAccounts(list) {
     // credits_raw。行内仍显示 0（可用），但把快照放进 tooltip：否则运维看不到死号里
     // 还压着多少积分，误以为余额被清空了。
     if (s.disabled && s.credits_raw > 0) credTip += '\n已禁用：可用 0，冻结快照 ' + s.credits_raw;
+    // 保留积分两道阈值（已按 uid 覆盖 → 按域 → 全局 解析后的生效值）。
+    // 只画真实配置过的那道：0 = 不保留，写上去反而让人以为「有个 0 的线」。
+    if (s.reserve_credits > 0 || s.reserve_credits_soft > 0) {
+      credTip += '\n保留积分：硬线 ' + (s.reserve_credits || 0) + '（<= 彻底停牌）· 软线 ' + (s.reserve_credits_soft || 0) + '（<= 只接粘性续轮）';
+    }
     const costs = (s.model_costs || []).filter(c => c.model);
     if (costs.length) {
       credTip += '\n实测单价（credits/1K）：\n' + costs.map(c =>

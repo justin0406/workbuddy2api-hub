@@ -95,6 +95,16 @@ type Status struct {
 	// ReserveBlocked 是否因「保留积分」停牌（余额已知且 <= 阈值）：账号仍在池中、
 	// 照常跑定时任务，只是不接单。阈值 0 / 余额未知 → false。
 	ReserveBlocked bool `json:"reserve_blocked,omitempty"`
+	// ReserveHardBlocked 是否打满**硬线**（余额 <= reserve_credits）：连粘性续轮
+	// 也不再接，等于彻底停牌。与 ReserveBlocked 的关系：后者按软线判（只停新会话），
+	// 软线 >= 硬线，所以 ReserveBlocked 先亮、ReserveHardBlocked 后亮——面板上
+	// 「停止接新活」和「彻底停牌」是两件事，混在一个布尔里看不出账号还剩多少余量。
+	ReserveHardBlocked bool `json:"reserve_hard_blocked,omitempty"`
+	// ReserveCredits / ReserveCreditsSoft 本账号**实际生效**的两道阈值（已按
+	// uid 覆盖 → 按域 → 全局 逐级解析）。配了 by_uid 的号两道线相同（该号要烧到底）。
+	// 缺省 0 = 不保留，面板据此决定要不要画那条线。
+	ReserveCredits     int64 `json:"reserve_credits,omitempty"`
+	ReserveCreditsSoft int64 `json:"reserve_credits_soft,omitempty"`
 	// SessionDeadFails 连续 12153（ErrSessionDead）计数，即「离禁用还差几次」的进度。
 	// 此前只落 state.json 不透出：上游批量注销会话后号已不可用，面板仍显示「可用」，
 	// 要等每日保活连败满阈（≈3 天）才转 disabled（issue #215 复盘）。
