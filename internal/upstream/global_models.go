@@ -107,6 +107,18 @@ func (c *Client) GlobalModelsSnapshot() []string {
 	return c.globalModels.names
 }
 
+// StoreGlobalModelsForTest 跨包测试钩子：直接写入 global 目录快照（真实路径由
+// FetchGlobalModels 探测填充）。裸名域偏好的兜底用例要造「global 目录里确有该模型」，
+// 走真实探测得拖一个假上游进来，与判据本身无关。
+func (c *Client) StoreGlobalModelsForTest(names []string) {
+	if c == nil {
+		return
+	}
+	c.globalModels.Lock()
+	defer c.globalModels.Unlock()
+	c.globalModels.names = names
+}
+
 // InvalidateGlobalModelsCache 清空 global 目录探测缓存（names/infos/成功与失败时间戳），
 // 使下一次 FetchGlobalModels/FetchGlobalModelInfos 立即重新探测上游。
 //

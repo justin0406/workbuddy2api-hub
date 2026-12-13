@@ -67,7 +67,7 @@ type Snapshot struct {
 	// ModelRoutes 按模型钉域（config models.routes）：归一化匹配名（小写，可带结尾 *）
 	// → "cn"/"global"。nil = 无规则。只对裸名请求生效，逐模型覆盖 BareRealm（见
 	// server.bareRealmRoute）。热生效。
-	ModelRoutes map[string]string
+	ModelRoutes map[string][]string
 	// ModelFallback 模型降级路由表（pool.model_fallback）：6004 模型级限流时改用
 	// 的等价模型（裸名 → 裸名）。nil = 不降级。与 aliases 的区别：aliases 是
 	// 「客户端名→真实名」的静态映射，本表是「限流时的临时改道」，且不写持久状态。

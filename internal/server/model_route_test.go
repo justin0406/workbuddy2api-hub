@@ -35,20 +35,20 @@ func TestMatchModelRoute(t *testing.T) {
 func TestModelRouteRealmLongestWins(t *testing.T) {
 	h := NewHandler(Config{
 		Pool: testPoolWith(),
-		Live: livecfg.New(livecfg.Snapshot{ModelRoutes: map[string]string{
-			"claude-*":        "global",
-			"claude-sonnet-4": "cn",
-			"glm-*":           "global",
+		Live: livecfg.New(livecfg.Snapshot{ModelRoutes: map[string][]string{
+			"claude-*":        {"global"},
+			"claude-sonnet-4": {"cn"},
+			"glm-*":           {"global"},
 		}}),
 	})
 	// 精确条目压过通配：claude-sonnet-4 钉的是 cn。
-	if realm, ok := h.modelRouteRealm("claude-sonnet-4"); !ok || realm != "cn" {
-		t.Errorf("claude-sonnet-4 → (%q,%v) want (cn,true)", realm, ok)
+	if realms, ok := h.modelRouteRealms("claude-sonnet-4"); !ok || len(realms) != 1 || realms[0] != "cn" {
+		t.Errorf("claude-sonnet-4 → (%v,%v) want ([cn],true)", realms, ok)
 	}
-	if realm, ok := h.modelRouteRealm("claude-opus-4"); !ok || realm != "global" {
-		t.Errorf("claude-opus-4 → (%q,%v) want (global,true)", realm, ok)
+	if realms, ok := h.modelRouteRealms("claude-opus-4"); !ok || len(realms) != 1 || realms[0] != "global" {
+		t.Errorf("claude-opus-4 → (%v,%v) want ([global],true)", realms, ok)
 	}
-	if _, ok := h.modelRouteRealm("gpt-5.4"); ok {
+	if _, ok := h.modelRouteRealms("gpt-5.4"); ok {
 		t.Error("没有规则命中的模型不该返回 ok")
 	}
 }
@@ -61,7 +61,7 @@ func TestModelRoutePinsCNOverGlobalPref(t *testing.T) {
 		Upstream:      upstream.New(),
 		Live: livecfg.New(livecfg.Snapshot{
 			BareRealm:   "global",
-			ModelRoutes: map[string]string{"glm-*": "cn"},
+			ModelRoutes: map[string][]string{"glm-*": {"cn"}},
 		}),
 	})
 	if got := h.bareRealmRoute("glm-5.3"); got != "cn" {
@@ -76,7 +76,7 @@ func TestModelRouteGlobalNeedsEscapeHatch(t *testing.T) {
 		GlobalEnabled: false,
 		Upstream:      upstream.New(),
 		Live: livecfg.New(livecfg.Snapshot{
-			ModelRoutes: map[string]string{"claude-*": "global"},
+			ModelRoutes: map[string][]string{"claude-*": {"global"}},
 		}),
 	})
 	if got := h.bareRealmRoute("claude-opus-4"); got != "cn" {
@@ -92,7 +92,7 @@ func TestModelRouteGlobalNeedsModelInCatalog(t *testing.T) {
 		GlobalEnabled: true,
 		Upstream:      upstream.New(),
 		Live: livecfg.New(livecfg.Snapshot{
-			ModelRoutes: map[string]string{"claude-*": "global"},
+			ModelRoutes: map[string][]string{"claude-*": {"global"}},
 		}),
 	})
 	if got := h.bareRealmRoute("claude-opus-4"); got != "cn" {

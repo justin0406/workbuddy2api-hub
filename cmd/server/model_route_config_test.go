@@ -29,11 +29,27 @@ func TestNormalizeModelRoutes(t *testing.T) {
 		t.Fatalf("got %v want %v", got, want)
 	}
 
+	// 有序候选：去重保序，单目标仍是单目标。
+	got, err = normalizeModelRoutes([]string{"Gemini-3-Pro=CN | global |cn"})
+	if err != nil {
+		t.Fatalf("多候选不该报错：%v", err)
+	}
+	if len(got) != 1 || got[0] != "gemini-3-pro=cn|global" {
+		t.Fatalf("多候选归一化 got %v want [gemini-3-pro=cn|global]", got)
+	}
+	if got, err = normalizeModelRoutes([]string{"a=cn"}); err != nil || got[0] != "a=cn" {
+		t.Fatalf("单目标应原样保留，got %v err=%v", got, err)
+	}
+
 	for _, tc := range []struct{ raw, wantMsg string }{
 		{"claude", "不是「匹配名=域」格式"},
 		{"=global", "不是「匹配名=域」格式"},
 		{"claude-*=mars", "只支持 cn / global"},
 		{"*=global", "通配覆盖全部模型"},
+		// 候选里有一段落空：静默丢弃会让「配了 3 个」看起来只生效 2 个。
+		{"claude-*=cn||global", "只支持 cn / global"},
+		{"claude-*=cn,global", "只支持 cn / global"},
+		{"claude-*=cn,auto", "只支持 cn / global"},
 	} {
 		if _, err := normalizeModelRoutes([]string{tc.raw}); err == nil || !strings.Contains(err.Error(), tc.wantMsg) {
 			t.Errorf("%q → %v，错误应含 %q", tc.raw, err, tc.wantMsg)
@@ -54,8 +70,11 @@ func TestConfigModelRoutesMap(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := cfg.ModelRoutes()
-	if m["claude-*"] != "global" || m["glm-5.3"] != "cn" {
-		t.Fatalf("ModelRoutes()=%v", m)
+	if len(m["claude-*"]) != 1 || m["claude-*"][0] != "global" {
+		t.Fatalf("claude-* 应为 [global]，ModelRoutes()=%v", m)
+	}
+	if len(m["glm-5.3"]) != 1 || m["glm-5.3"][0] != "cn" {
+		t.Fatalf("glm-5.3 应为 [cn]，ModelRoutes()=%v", m)
 	}
 	// 空表 → nil（不是空 map）：避免每个裸名请求都做一次无谓的 map 判定。
 	empty := Default()
@@ -86,8 +105,8 @@ func TestSaveConfigModelRoutes(t *testing.T) {
 	if _, err := saveConfig([]byte(`{"models":{"routes":["Claude-*=GLOBAL"]}}`), path, live, p, up, sch, nil, nil, cfg); err != nil {
 		t.Fatalf("save: %v", err)
 	}
-	if got := live.Load().ModelRoutes["claude-*"]; got != "global" {
-		t.Fatalf("热快照里应是 claude-*→global，得到 %v", live.Load().ModelRoutes)
+	if got := live.Load().ModelRoutes["claude-*"]; len(got) != 1 || got[0] != "global" {
+		t.Fatalf("热快照里应是 claude-*→[global]，得到 %v", live.Load().ModelRoutes)
 	}
 	// 清空：规则随快照一起消失，裸名回到 models.bare_realm 的档位。
 	if _, err := saveConfig([]byte(`{"models":{"routes":[]}}`), path, live, p, up, sch, nil, nil, cfg); err != nil {

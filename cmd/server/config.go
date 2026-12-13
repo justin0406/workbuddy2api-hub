@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1347,11 +1348,19 @@ func splitCSV(raw string) []string {
 	return out
 }
 
-// normalizeModelRoutes 校验并归一化 models.routes：条目形如 "claude-*=global"。
+// normalizeModelRoutes 校验并归一化 models.routes：条目形如 "claude-*=global"，
+// 也可以是**有序候选** "gemini-3-pro=cn|global"（前者不可接时顺延后者）。
 //
 // 归一化 = 匹配名与域都小写去空白、丢掉空条目；重复的匹配名直接报错（后写覆盖
 // 前写会让「配了不生效」变成玄学）。域只收 cn / global：auto 是**整表默认**的
 // 档位（models.bare_realm），逐模型写 auto 等于「什么也没钉」。
+//
+// 候选串里的重复域会被去重并保序（"cn|cn|global" → "cn|global"）：同一域试两次
+// 没有意义，只会让「顺延」看起来生效了其实一直在打同一个域。
+//
+// 候选分隔符用 "|" 而不是顿号/逗号：面板这一列本身就是「逗号分隔的条目」，
+// 值里再出现逗号会让 gemini-*=cn,global 被切成两条规则（第二条还不合法），
+// 存一次就报错。竖线在条目内不会与条目分隔符冲突。
 func normalizeModelRoutes(entries []string) ([]string, error) {
 	out := make([]string, 0, len(entries))
 	seen := map[string]bool{}
@@ -1368,30 +1377,46 @@ func normalizeModelRoutes(entries []string) ([]string, error) {
 		if pat == "*" || strings.TrimSuffix(pat, "*") == "" {
 			return nil, fmt.Errorf("models.routes 第 %d 项 %q 的通配覆盖全部模型，请改用 models.bare_realm", i+1, raw)
 		}
-		switch realm {
-		case "cn", "global":
-		default:
-			return nil, fmt.Errorf("models.routes 第 %d 项 %q 的域只支持 cn / global（逐模型不支持 auto）", i+1, raw)
+		// 有序候选：按逗号切分，逐段校验；空段（"cn,,global" 这类手滑）直接报错，
+		// 静默丢弃会让「配了 3 个候选」看起来只生效 2 个。
+		var realms []string
+		for _, part := range strings.Split(realm, "|") {
+			r := strings.TrimSpace(part)
+			switch r {
+			case "cn", "global":
+			default:
+				return nil, fmt.Errorf("models.routes 第 %d 项 %q 的域只支持 cn / global（逐模型不支持 auto）", i+1, raw)
+			}
+			if len(realms) == 0 || realms[len(realms)-1] != r {
+				if !slices.Contains(realms, r) {
+					realms = append(realms, r)
+				}
+			}
 		}
 		if seen[pat] {
 			return nil, fmt.Errorf("models.routes 第 %d 项 %q 的匹配名重复（同一匹配名只能出现一次）", i+1, pat)
 		}
 		seen[pat] = true
-		out = append(out, pat+"="+realm)
+		out = append(out, pat+"="+strings.Join(realms, "|"))
 	}
 	return out, nil
 }
 
-// ModelRoutes 解析 models.routes 成 map（匹配名 → 域）。启动装配与热生效共用。
-func (c *Config) ModelRoutes() map[string]string {
+// ModelRoutes 解析 models.routes 成 map（匹配名 → 有序候选域）。启动装配与热生效共用。
+//
+// 返回的是**归一化后**的条目（normalize 已写过 c.Models.Routes），所以这里只做切分；
+// 单目标条目得到长度为 1 的切片，与旧行为等价。
+func (c *Config) ModelRoutes() map[string][]string {
 	if len(c.Models.Routes) == 0 {
 		return nil
 	}
-	out := make(map[string]string, len(c.Models.Routes))
+	out := make(map[string][]string, len(c.Models.Routes))
 	for _, entry := range c.Models.Routes {
-		if pat, realm, ok := strings.Cut(entry, "="); ok {
-			out[strings.ToLower(strings.TrimSpace(pat))] = strings.ToLower(strings.TrimSpace(realm))
+		pat, realm, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
 		}
+		out[strings.ToLower(strings.TrimSpace(pat))] = strings.Split(strings.ToLower(strings.TrimSpace(realm)), ",")
 	}
 	return out
 }

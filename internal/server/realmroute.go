@@ -51,29 +51,30 @@ func bareRealmChoice(pref, bare string, cnIDs, glNames []string, capCN, capGL in
 	return "cn"
 }
 
-// modelRouteRealm 按 models.routes 给裸名定域。("", false) = 没有规则命中。
+// modelRouteRealms 按 models.routes 给裸名定域，返回**有序候选**（nil, false = 没有规则命中）。
 //
 // 多条命中取最长匹配名：精确条目天然压过通配（"claude-sonnet" > "claude-*"），
 // 同长度不可能并存（map 的键去重过），因此规则集是确定的。
-func (h *Handler) modelRouteRealm(bare string) (string, bool) {
+func (h *Handler) modelRouteRealms(bare string) ([]string, bool) {
 	routes := h.loadLive().ModelRoutes
 	if len(routes) == 0 {
-		return "", false
+		return nil, false
 	}
 	lower := strings.ToLower(bare)
-	realm, best := "", -1
+	var realms []string
+	best := -1
 	for pat, r := range routes {
 		if !matchModelRoute(pat, lower) {
 			continue
 		}
 		if len(pat) > best {
-			realm, best = r, len(pat)
+			realms, best = r, len(pat)
 		}
 	}
-	if best < 0 {
-		return "", false
+	if best < 0 || len(realms) == 0 {
+		return nil, false
 	}
-	return realm, true
+	return realms, true
 }
 
 // matchModelRoute 匹配名单条：结尾 "*" 作前缀匹配，其余按整名相等。
@@ -94,8 +95,15 @@ func matchModelRoute(pat, bare string) bool {
 // 与「该域有健康号」的闸继续生效——钉 global 但 global 没这个模型时仍回 cn。
 func (h *Handler) bareRealmRoute(bare string) string {
 	pref := strings.ToLower(strings.TrimSpace(h.loadLive().BareRealm))
-	if routed, ok := h.modelRouteRealm(bare); ok {
-		pref = routed
+	if cands, ok := h.modelRouteRealms(bare); ok {
+		// 单目标：与旧行为逐字等价（规则只换 pref，后面几道闸照旧）。
+		// 多目标：按序取第一个「开关允许 + 目录有 + 还有可接号」的域；一个都没有时
+		// 退回第一个候选走旧闸，让池子按现状回 429/503，而不是在这里造一个新的错。
+		if pick, ok2 := h.pickRoutedRealm(bare, cands); ok2 {
+			pref = pick
+		} else {
+			pref = cands[0]
+		}
 	}
 	if pref != "global" && pref != "auto" {
 		return "cn"
@@ -121,4 +129,46 @@ func (h *Handler) bareRealmRoute(bare string) string {
 		glNames, _ = h.fetchGlobalModels()
 	}
 	return bareRealmChoice(pref, bare, cnIDs, glNames, capCN, capGL)
+}
+
+// pickRoutedRealm 在有序候选里挑第一个能接这个裸名的域（models.routes 多目标兜底）。
+//
+// 判据按代价从低到高：
+//   - global 候选要先过 features.global_enabled（关着就没这个域）；
+//   - 目录：global 用只读快照（空才补一次探测），cn 不做目录校验——CN 目录要打上游
+//     才有，为了兜底每请求拉一次不划算，而 cn 是默认域，缺模型时上游回 11102 属于
+//     请求级错误，与「固定走 cn」的既有口径一致；
+//   - 可接号数 > 0（Pool.CapacityForModel 口径：健康 + 规则放行 + 未触积分线）。
+//
+// 单目标（len<2）直接返回 false：那是「钉死」语义，不该被顺延掉。
+func (h *Handler) pickRoutedRealm(bare string, cands []string) (string, bool) {
+	if len(cands) < 2 {
+		return "", false
+	}
+	var glNames []string
+	for _, r := range cands {
+		switch r {
+		case "global":
+			if !h.cfg.GlobalEnabled {
+				continue
+			}
+			if glNames == nil {
+				glNames = h.cfg.Upstream.GlobalModelsSnapshot()
+				if len(glNames) == 0 {
+					glNames, _ = h.fetchGlobalModels()
+				}
+			}
+			if len(glNames) == 0 || !slices.Contains(glNames, bare) {
+				continue // 目录未知 / 没有这个模型：global 接不了裸名
+			}
+		case "cn":
+			// 不做目录校验，理由见函数头。
+		default:
+			continue
+		}
+		if cap, _ := h.cfg.Pool.CapacityForModel(bare, r); cap > 0 {
+			return r, true
+		}
+	}
+	return "", false
 }
