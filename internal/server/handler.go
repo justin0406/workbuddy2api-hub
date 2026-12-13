@@ -2152,6 +2152,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		return true
 	}
+	// 11115 降额重试只做一次（每请求）：同一份 body 只压一次 max_tokens 才有意义，
+	// 压两次等于把输出上限反复砍半，第二次起上游不会再因为额度超限而拒绝。
+	promptTooLongRetried := false
 	for i := 0; i < h.cfg.MaxRotate; i++ {
 		// 6004 处理顺序锚在原请求模型，不跟着降级后的 curModel 变：链上的目标模型
 		// 通常没有自己的顺序配置，跟着 curModel 查会退回默认 account_first，把已经
@@ -2461,6 +2464,27 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		var uerr *upstream.Error
 		if errors.As(terr, &uerr) {
 			status = uerr.Status
+		}
+		// 11115「prompt is too long」降额重试：同一账号、同一 body，只压 max_tokens。
+		// 上游判的是 prompt + 输出预留之和超窗；多数客户端不发 max_tokens，我们按目录
+		// 补的那个大额度往往才是超限主因（见 prompttoolong.go）。
+		if uerr != nil && uerr.Kind == upstream.ErrPromptTooLong && !promptTooLongRetried {
+			if nb, ok := shrinkMaxTokensForRetry(body, promptTooLongRetryMaxTokens); ok {
+				promptTooLongRetried = true
+				// 这是一次真实上游尝试：用量视图里的重试放大要看得见。
+				recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
+				log.Printf("WARN: [server] chat acct=%s model=%s: 11115 prompt too long, retry once with max_tokens=%d",
+					logfmt.Label(acct.UID, acct.Nickname), bareModel, promptTooLongRetryMaxTokens)
+				body = nb
+				attemptStarted = time.Now()
+				rc, status, respBody, terr = h.cfg.Upstream.ChatStreamContext(r.Context(), acct, body, clientIP, chatMeta, &hopTiming)
+				st.prep, st.do = hopTiming.Prep, hopTiming.Do
+				st.effort, st.effortReq = hopTiming.Effort, hopTiming.RequestedEffort
+				uerr = nil
+				if errors.As(terr, &uerr) {
+					status = uerr.Status
+				}
+			}
 		}
 		if resendAborted {
 			// 客户端在重发退避里断连：不是这个号的错，保绑定、不罚号。
