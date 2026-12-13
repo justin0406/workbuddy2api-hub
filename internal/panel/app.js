@@ -674,6 +674,14 @@ function renderAccounts(list) {
     // 判据走 auth_state（同一枚举），不再自己读 session_dead_fails>0（issue #338）。
     else if (s.auth_state === 'session_dead') { cls = 'cool'; tag = '<span class="tag warn">疑似登录失效 · 待重登</span>'; }
     else tag = '<span class="tag ok">可用</span>' + (s.in_flight ? '' : '');
+    // 每日预算（pool.daily_credit_limit）：满额号用警示色标出来——网关已经不给它
+    // 派单了，状态列还写「可用」会让人以为池子没毛病。
+    const dayLimit = Number(s.daily_credit_limit) || 0;
+    const daySpent = Number(s.daily_credit_spent) || 0;
+    const dayCapped = s.daily_credit_capped === true;
+    if (dayCapped) {
+      tag += '<span class="tag bad" style="margin-left:6px" title="今日已满额，网关已停止给它派单，次日 0 点（北京时间）恢复">今日额度已满</span>';
+    }
     // 禁用原因分两行：类别+时长（谁来处置、多久了）/ 原始 reason（细节）。
     // 不分行的话「上游封禁 · 3 天前」和一段长 reason 挤在同一行，扫视时读不出重点。
     const dk = s.disabled ? disabledKind(s.reason) : null;
@@ -737,6 +745,10 @@ function renderAccounts(list) {
     // 只画真实配置过的那道：0 = 不保留，写上去反而让人以为「有个 0 的线」。
     if (s.reserve_credits > 0 || s.reserve_credits_soft > 0) {
       credTip += '\n保留积分：硬线 ' + (s.reserve_credits || 0) + '（<= 彻底停牌）· 软线 ' + (s.reserve_credits_soft || 0) + '（<= 只接粘性续轮）';
+    }
+    if (dayLimit > 0) {
+      credTip += '\n今日已用 ' + daySpent + ' / ' + dayLimit +
+        (dayCapped ? '（已满额，次日 0 点恢复）' : '');
     }
     const costs = (s.model_costs || []).filter(c => c.model);
     if (costs.length) {
@@ -2369,6 +2381,7 @@ const CFG_MAP = {
   degrade_cooldown_max: ['pool', 'degrade_cooldown_max'],
   cost_explore_interval: ['pool', 'cost_explore_interval'],
   balance_window: ['pool', 'balance_window'],
+  daily_credit_limit: ['pool', 'daily_credit_limit'],
   credit_floor: ['pool', 'credit_floor'], credit_floor_max_rate: ['pool', 'credit_floor_max_rate'],
   restriction_hold_seconds: ['upstream', 'restriction_hold_seconds'],
   merge_aliases_in_usage: ['models', 'merge_aliases_in_usage'],
