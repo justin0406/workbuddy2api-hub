@@ -59,10 +59,15 @@ func (c *sseCommitWriter) writeErrorFrameExtra(status int, typ, code, msg, hint 
 			e[key] = v
 		}
 	}
+	// 显式 extra 优先（调用方更清楚该不该等），缺省由 code/type 推。
+	applyRateLimitRetryable(status, e)
 	body, err := json.Marshal(map[string]any{"error": e})
 	if err != nil {
 		return
 	}
-	_, _ = c.Write([]byte("data: " + string(body) + "\n\ndata: [DONE]\n\n"))
+	// 具名事件：OpenAI 系客户端按 data: 解析、忽略 event: 行，多这一行不影响它们；
+	// 而按事件名分流的客户端（自建代理、SSE 中间件、部分 SDK 的错误钩子）只认
+	// `event: error`，没有它就要等 [DONE] 后才发现「这轮其实失败了」。
+	_, _ = c.Write([]byte("event: error\ndata: " + string(body) + "\n\ndata: [DONE]\n\n"))
 	c.Flush()
 }

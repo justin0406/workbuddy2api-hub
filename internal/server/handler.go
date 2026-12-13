@@ -4188,13 +4188,13 @@ func writeOpenAIError(w http.ResponseWriter, status int, code, msg string) {
 		k.writeErrorFrame(status, "api_error", code, msg, "")
 		return
 	}
-	writeJSON(w, status, map[string]any{
-		"error": map[string]any{
-			"message": msg,
-			"type":    "api_error",
-			"code":    code,
-		},
-	})
+	e := map[string]any{
+		"message": msg,
+		"type":    "api_error",
+		"code":    code,
+	}
+	applyRateLimitRetryable(status, e)
+	writeJSON(w, status, map[string]any{"error": e})
 }
 
 // wafCooldownBase WAF 403 软冷却基数（建议 60s 起；抖动 ±25% 后落 [45s,75s]，
@@ -4216,14 +4216,14 @@ func writeOpenAIErrorHint(w http.ResponseWriter, status int, code, msg, hint str
 		writeOpenAIError(w, status, code, msg)
 		return
 	}
-	writeJSON(w, status, map[string]any{
-		"error": map[string]any{
-			"message":      msg,
-			"type":         "api_error",
-			"code":         code,
-			"gateway_hint": hint,
-		},
-	})
+	e := map[string]any{
+		"message":      msg,
+		"type":         "api_error",
+		"code":         code,
+		"gateway_hint": hint,
+	}
+	applyRateLimitRetryable(status, e)
+	writeJSON(w, status, map[string]any{"error": e})
 }
 
 // writeUpstreamBusyError 6020/6021 渠道排队错误出口。
@@ -4276,6 +4276,7 @@ func writeOpenAIQuotaErrorExtra(w http.ResponseWriter, msg, hint string, extra m
 			e[key] = v
 		}
 	}
+	applyRateLimitRetryable(http.StatusTooManyRequests, e)
 	writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": e})
 }
 
@@ -4307,6 +4308,7 @@ func writeModelQuotaErrorExtra(w http.ResponseWriter, code int, msg, hint string
 			e[key] = v
 		}
 	}
+	applyRateLimitRetryable(http.StatusTooManyRequests, e)
 	writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": e})
 }
 
