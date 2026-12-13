@@ -3163,3 +3163,111 @@ func TestPseudoStreamOffKeepsCutAsTruncation(t *testing.T) {
 	}
 	requireOneTerminal(t, body)
 }
+
+// TestPseudoStreamRequestLevelErrorFrameFailsFast 伪流式遇到请求级错误帧（HTTP 200 流内
+// 的 {"error":{"code":11133}}）必须与同步路径同口径：不罚号、不换号、回 400 + 上游原文。
+// 修复前伪流式一律 fail()+换号，会把全池逐个罚一遍，最后落到 503 no_healthy_account。
+func TestPseudoStreamRequestLevelErrorFrameFailsFast(t *testing.T) {
+	const frame = `data: {"error":{"code":11133,"message":"the request parameters were rejected by the model provider","requestId":"b260844bf07a4a4e9f8c26e69111fd72"}}` + "\n\n"
+	calls := map[string]int{}
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		calls[authz]++
+		return 200, frame, true
+	})
+	p := testPoolWith(
+		&auth.Auth{UID: "bad", AccessToken: "at-bad", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "good", AccessToken: "at-good", ExpiresAt: 9999999999},
+	)
+	h := NewHandler(Config{Pool: p, Upstream: up, PseudoStream: true})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(headKeepaliveStreamBody)))
+
+	if total := calls["Bearer at-bad"] + calls["Bearer at-good"]; total != 1 {
+		t.Fatalf("上游调用 %d 次 want 1（请求级错误不换号）calls=%v", total, calls)
+	}
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("code=%d body=%s (want 400 fail-fast)", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "11133") || !strings.Contains(body, "model_param_invalid") {
+		t.Errorf("400 body 应带上游原文与 model_param_invalid: %s", body)
+	}
+	if strings.Contains(body, "no_healthy_account") {
+		t.Errorf("请求级错误不得落回 no_healthy_account: %s", body)
+	}
+	for _, uid := range []string{"bad", "good"} {
+		st, _ := p.Status(uid)
+		if st.Cooling || st.Disabled || st.ErrTotal != 0 || st.BreakerFails != 0 || st.ConsecutiveFails != 0 {
+			t.Errorf("%s: 请求级错误不得罚号: %+v", uid, st)
+		}
+	}
+}
+
+// cancelErrReader 第一次读就取消请求 ctx 并返回 context.Canceled：模拟「聚合期间
+// 调用方走了」（EdgeOne 回源 15s 超时 / 用户点停止）——聚合报错且 ctx 已取消。
+type cancelErrReader struct {
+	cancel context.CancelFunc
+	done   bool
+}
+
+func (c *cancelErrReader) Read(p []byte) (int, error) {
+	if !c.done {
+		c.done = true
+		c.cancel()
+	}
+	return 0, context.Canceled
+}
+
+// TestPseudoStreamClientCancelKeepsStickyBinding 聚合期间调用方断开（EdgeOne 回源 15s
+// 超时 / 用户点停止）不是账号的错：不得解绑会话粘性——解绑后下一轮落到别的号，
+// 十万级 token 的账号级前缀缓存要从头重算；也不该为已走的客户端继续换号打上游。
+// 修复前 fail() 排在 ctx 判定之前，客户端中断会先把粘性 lead demote 掉。
+func TestPseudoStreamClientCancelKeepsStickyBinding(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	calls := 0
+	up := &upstream.Client{
+		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls++
+			return &http.Response{
+				StatusCode: 200,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(&cancelErrReader{cancel: cancel}),
+			}, nil
+		})},
+		ChatBaseCN:    "https://fake.example",
+		BillingBaseCN: "https://fake.example",
+	}
+	// 两个候选：单候选时 Demote 是 no-op（见 session 的 TestDemoteSingleCandidateKeepsBinding），
+	// 断言不出差别，必须给两个号才能看出 lead 有没有被降级。
+	sess := session.New(session.Config{
+		TTL: time.Minute,
+		// 不挂 Store：挂 store 时 Router 会从镜像重载绑定，内存里的 demote 顺序
+		// 反映不到断言上（见 session.Router 的 store 恢复路径）。
+		Available: func() []string { return []string{"ps1", "ps2"} },
+	})
+	p := testPoolWith(
+		&auth.Auth{UID: "ps1", AccessToken: "at-ps1", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "ps2", AccessToken: "at-ps2", ExpiresAt: 9999999999},
+	)
+	h := NewHandler(Config{Pool: p, Upstream: up, Session: sess, PseudoStream: true})
+	// 先绑 ps2 再绑 ps1：候选列表 [ps1 ps2]，ps1 是 lead。列表只有一个号时 Demote
+	// 按契约保留绑定（session 的 TestDemoteSingleCandidateKeepsBinding），断言不出差别。
+	sess.Bind("conv-9", "ps2")
+	sess.Bind("conv-9", "ps1")
+	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(
+		`{"model":"glm-5.2","stream":true,"messages":[{"role":"user","content":"hi"}],"metadata":{"conversation_id":"conv-9"}}`)).WithContext(ctx)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if ctx.Err() == nil {
+		t.Fatal("用例前提不成立：ctx 未被取消")
+	}
+	if calls != 1 {
+		t.Fatalf("上游调用 %d 次 want 1（调用方已断开，不再换号）", calls)
+	}
+	uid, ok := sess.ResolveForModel("conv-9", "glm-5.2")
+	if !ok || uid != "ps1" {
+		t.Fatalf("调用方断开不得降级粘性 lead（会丢账号级前缀缓存），resolve=%q ok=%v want ps1", uid, ok)
+	}
+}

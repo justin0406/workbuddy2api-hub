@@ -3188,15 +3188,82 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			cont.Close()
 			if aerr != nil {
 				recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
-				st.status = http.StatusServiceUnavailable
-				st.outcome = reqlog.OutcomeStreamError
-				lastErr = aerr
-				fail(acct.UID)
-				if r.Context().Err() != nil {
+				// 调用方先走了（前置 CDN 回源超时、AsyncOpenAI 类客户端 timeout、用户点停止）：
+				// 上游当时还在正常输出，网关也没出错——与同步路径同口径先判 ctx 再决定处置，
+				// 不罚号、不换号（此前 fail() 在 ctx 判定之前，EdgeOne 15s 回源超时那类
+				// 客户端中断会把账号记成失败）。
+				if cerr := r.Context().Err(); cerr != nil {
+					log.Printf("WARN: [server] pseudo-stream acct=%s model=%s: 调用方断开（%v），上游输出已丢弃",
+						logfmt.Label(acct.UID, acct.Nickname), bareModel, cerr)
 					st.status = 499
 					st.outcome = reqlog.OutcomeInterrupted
 					break
 				}
+				// 聚合被拒/解析失败不能当作「缓存形态可用」的证据。
+				h.rescue.forget(rescueKeyOf())
+				st.status = http.StatusServiceUnavailable
+				st.outcome = reqlog.OutcomeStreamError
+				lastErr = aerr
+				// 流内业务/额度错误帧（HTTP 200 内嵌，见 upstream.StreamFrameError）：
+				// 与同步路径同口径——请求级错误与账号无关（不罚号、不换号，回 400 + 上游原文），
+				// 账号级错误才罚号换号；此前伪流式一律 fail()+换号，内容拦截/参数错误会把
+				// 全池逐个罚一遍，最后只剩一个 503 no_healthy_account。
+				var fe *upstream.StreamFrameError
+				if errors.As(aerr, &fe) {
+					kind := fe.Kind()
+					if kind == upstream.ErrContentBlocked {
+						h.rescue.forget(rescueKeyOf())
+						rescueInvalidated = true
+					}
+					if _, requestLevel := requestErrorCodes[kind]; requestLevel {
+						// 请求级错误与账号无关：只释放租约、不解绑会话。
+						failKeepBinding(acct.UID)
+					} else {
+						fail(acct.UID)
+					}
+					if code, ok := requestErrorCodes[kind]; ok {
+						log.Printf("WARN: [server] pseudo-stream acct=%s model=%s: request-level error frame kind=%s payload=%s (not rotating)",
+							logfmt.Label(acct.UID, acct.Nickname), bareModel, kind, logfmt.Truncate(fe.Payload, 200))
+						// 已提交响应头（聚合期间补过注释帧）时，writeOpenAIErrorHint 会自动
+						// 降级成协议内 error 帧，不会往 200 SSE 里塞 JSON。
+						writeOpenAIErrorHint(w, http.StatusBadRequest, code, fe.Payload,
+							h.hintOf(kind, fe.Payload, bareModel, reqHasImage, nil))
+						st.status = http.StatusBadRequest
+						st.outcome = reqlog.OutcomeHTTPError
+						return
+					}
+					// 与 HTTP ≥400 路径同口径：模型级冷却按本轮实际出站的模型记账。
+					h.applyErrorPolicy(acct.UID, kind, fe.Payload, curModel, nil)
+					if kind == upstream.ErrSoftRate {
+						source := ratelimit.LimitSourceUpstream429
+						code := 429
+						if upstream.IsModelRateLimit(fe.Payload) {
+							source, code = ratelimit.LimitSourceUpstream6004, 6004
+						}
+						resetAt, _ := upstream.ParseRateReset(fe.Payload)
+						h.recordUpstreamLimitEvent(realm, acct.UID, curModel, source, code, fe.Payload, resetAt)
+					}
+					if kind == upstream.ErrSoftRate && upstream.IsModelRateLimit(fe.Payload) &&
+						!upstream.IsModelBusy(fe.Payload) &&
+						settleModelRateLimit(acct, fe.Payload, 0, limitOrder, accountBudget) {
+						i--
+						continue
+					}
+					lastErr = &upstream.Error{Kind: kind, Msg: fe.Payload}
+					log.Printf("WARN: [server] pseudo-stream acct=%s model=%s: upstream error frame kind=%s payload=%s (rotating)",
+						logfmt.Label(acct.UID, acct.Nickname), bareModel, kind, logfmt.Truncate(fe.Payload, 200))
+					// 11140 风控限制与 HTTP / 首帧否决路径同口径：就地停手，
+					// 不把下一个号也送进去。
+					if h.noteRestriction(acct, kind, fe.Payload) {
+						break
+					}
+					if !rotateBackoff(i, r.Context()) {
+						break // ctx 取消：终止轮转（流内错误帧换号退避）
+					}
+					continue
+				}
+				// 非错误帧的聚合失败（断流 / 解析失败）：客户端零内容，罚号并换号。
+				fail(acct.UID)
 				log.Printf("WARN: [server] pseudo-stream acct=%s model=%s: 聚合失败（客户端零内容）换号: %s",
 					logfmt.Label(acct.UID, acct.Nickname), bareModel, logfmt.Truncate(aerr.Error(), 200))
 				if !rotateBackoff(i, r.Context()) {
