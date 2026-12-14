@@ -60,9 +60,11 @@ type chatStat struct {
 	status    int
 	requestID string
 	outcome   string
-	attempts  int
-	credit    float64
-	hasCredit bool
+	// finishReason 上游末帧 finish_reason 原值（流式路径，空 = 未走到末帧）。
+	finishReason string
+	attempts     int
+	credit       float64
+	hasCredit    bool
 	// promptTokens/completionTokens/totalTokens 供请求指标归档（每次 attempt 覆盖）。
 	promptTokens     int64
 	completionTokens int64
@@ -702,6 +704,7 @@ func (t *requestTrace) event(status int) reqlog.Event {
 		e.ModelEff = s.modelEff
 		e.Realm = s.realm
 		e.Outcome = s.outcome
+		e.FinishReason = s.finishReason
 		e.TTFBMs = s.ttfb.Milliseconds()
 		e.Attempts = s.attempts
 		e.PromptTokens = s.promptTokens

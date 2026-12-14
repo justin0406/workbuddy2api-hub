@@ -80,10 +80,15 @@ type Event struct {
 	// Realm 实际服务本次请求的账号所在域（cn / global）。cn 与 global 有同名模型，
 	// 而 Model / ModelEff 常是不带域前缀的裸名：面板的模型可用性靠它区分
 	// 「这条成功流量属于哪个域的模型」，缺了它裸名只能两边都认。空 = 没选到账号。
-	Realm            string  `json:"realm,omitempty"`
-	Status           int     `json:"status"`
-	OK               bool    `json:"ok"`
-	Outcome          string  `json:"outcome"`
+	Realm   string `json:"realm,omitempty"`
+	Status  int    `json:"status"`
+	OK      bool   `json:"ok"`
+	Outcome string `json:"outcome"`
+	// FinishReason 上游末帧的 finish_reason（chat 流式路径，原值）。
+	// 只在流真的带着 finish_reason 收尾时非空；空 = 上游没给或没走到末帧。
+	// 「HTTP 200 + outcome=stream_error + finish_reason=abort」= 上游主动剪流，
+	// 既不是正常收尾也不是 SSE 错误帧（#387 的观测口径）。
+	FinishReason     string  `json:"finish_reason,omitempty"`
 	DurationMs       int64   `json:"duration_ms"`
 	TTFBMs           int64   `json:"ttfb_ms,omitempty"`
 	Attempts         int     `json:"attempts,omitempty"`

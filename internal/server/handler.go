@@ -3071,6 +3071,19 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 							logfmt.Label(acct.UID, acct.Nickname), bareModel, kind, logfmt.Truncate(payload, 200))
 					}
 				}
+			case stats.FinishReason() == "abort" || stats.FinishReason() == "aborted":
+				// 上游显式剪流：末帧 finish_reason=abort/aborted。既不是正常收尾，
+				// 也不是 SSE 错误帧——HTTP 200 与已转发的字节都改不了，只能把观测口径
+				// 拉正，否则这条流在面板里永远是 success（吸收上游 #387）。
+				// 不罚号：剪流可能来自客户端主动取消，归属判不准。
+				st.finishReason = stats.FinishReason()
+				if r.Context().Err() != nil {
+					st.outcome = reqlog.OutcomeInterrupted
+				} else {
+					st.outcome = reqlog.OutcomeStreamError
+				}
+				log.Printf("WARN: [server] stream acct=%s model=%s: 上游以 finish_reason=%q 终止（非正常收尾，记为 stream_error）",
+					logfmt.Label(acct.UID, acct.Nickname), bareModel, stats.FinishReason())
 			case stats.SawToolCalls() && !hasUsage && usageRequested(body):
 				st.outcome = reqlog.OutcomeInterrupted
 				log.Printf("WARN: [server] stream acct=%s model=%s: 工具调用流在末帧 usage 前结束（finish=%q，客户端拿到的参数可能半截）",
