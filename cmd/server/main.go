@@ -796,6 +796,8 @@ func main() {
 		// 入站请求体 OOM 护栏 + 11140 连坐暂停（两处都只在启动时读，改完需重启）。
 		MaxPayloadBytes: cfg.Server.MaxPayloadBytes,
 		RestrictionHold: time.Duration(cfg.Upstream.RestrictionHoldSeconds) * time.Second,
+		// 大请求体图片整形（WB2A_SHAPE_*，默认关闭）：启动时读取，改完需重启。
+		Shape: server.ShapeOptionsFromEnv(),
 		// 等上游首帧期间的 SSE 注释帧间隔（server.head_keepalive，缺省 1.5s）。
 		HeadKeepalive: cfg.HeadKeepaliveDur,
 		// 伪流式：先聚合再合成 SSE，流内断流/空完成可换号（server.pseudo_stream，缺省关）。

@@ -171,6 +171,9 @@ type Config struct {
 	// RestrictionHold 11140 风控连坐的全池暂停时长（upstream.restriction_hold_seconds，
 	// 默认 1800s；0 = 只保留「命中即停手」）。见 restrict.go。启动时读取。
 	RestrictionHold time.Duration
+	// Shape 大请求体图片整形（去重/限量/按预算丢最旧，见 shape.go）。
+	// 零值 = 关闭；启动时从 WB2A_SHAPE_* 读取（默认不设 = 完全维持现状）。
+	Shape ShapeOptions
 }
 
 // loadLive 返回当前运行期快照；Live 为 nil 时用静态字段合成。
@@ -659,6 +662,8 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 			"global": countsMapFrom(h.cfg.Pool.CountsDetailedForRealm("global")),
 		},
 		"sticky_sessions": sticky,
+		// shape 段：大请求体图片整形的累计计数（默认关闭时全 0，只增键）。
+		"shape": ShapeStats(),
 		// credits 顶层积分汇总：把「可用量」直接摊到接口根部，外部集成（如面板/费用
 		// 插件）不必自己遍历 accounts 再求和 —— 那种做法每个消费方都要重复实现，
 		// 且极易漏掉「禁用号的 credits 已是 0、credits_raw 是快照」的语义差别。
@@ -1355,6 +1360,24 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request",
 			fmt.Sprintf("request body is not valid JSON; it starts with %q", logfmt.Truncate(string(trimmed), 48)))
 		return
+	}
+	// 大请求体图片整形（默认关闭，见 shape.go）：客户端每轮重发全部 base64 图时，
+	// 去重/限量/按字节预算丢最旧的图，避免这段会话每轮都撞上游请求体上限。
+	// 图丢光仍超预算才回 413——那是真该由人开新会话，网关不再硬塞。
+	if h.cfg.Shape.enabled() {
+		shaped, sres := shapeChatBody(body, h.cfg.Shape)
+		if sres.changed() {
+			log.Printf("INFO: [server] shaped body: %d -> %d bytes, images %d -> %d (deduped=%d dropped=%d evicted=%d)",
+				sres.BytesBefore, sres.BytesAfter, sres.ImagesBefore, sres.ImagesAfter,
+				sres.Deduped, sres.Dropped, sres.Evicted)
+		}
+		if sres.OverBudget {
+			writeOpenAIErrorHint(w, http.StatusRequestEntityTooLarge, "payload_too_large",
+				fmt.Sprintf("request body is %d bytes even after dropping every image; the shaping budget is %d bytes (WB2A_SHAPE_MAX_BYTES) — start a new conversation or send fewer/smaller images", sres.BytesAfter, h.cfg.Shape.MaxBytes),
+				"history accumulates on the client and is resent every turn; a new conversation resets it, and raising WB2A_SHAPE_MAX_BYTES widens the budget")
+			return
+		}
+		body = shaped
 	}
 	var peek struct {
 		Stream bool   `json:"stream"`

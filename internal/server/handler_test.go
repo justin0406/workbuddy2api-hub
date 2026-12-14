@@ -3271,3 +3271,131 @@ func TestPseudoStreamClientCancelKeepsStickyBinding(t *testing.T) {
 		t.Fatalf("调用方断开不得降级粘性 lead（会丢账号级前缀缓存），resolve=%q ok=%v want ps1", uid, ok)
 	}
 }
+
+// ---- 大请求体图片整形（shape.go，默认关闭）----
+
+func shapeImageMsg(url string) string {
+	return `{"role":"user","content":[{"type":"image_url","image_url":{"url":"` + url + `"}}]}`
+}
+
+// TestShapeChatBodyDedupKeepsNewest 同图按内容去重只留最新一份，其余字段（model、
+// role 等）原样保留。
+func TestShapeChatBodyDedupKeepsNewest(t *testing.T) {
+	body := []byte(`{"model":"m","messages":[` + shapeImageMsg("img:old") + `,` + shapeImageMsg("img:old") + `,` + shapeImageMsg("img:new") + `]}`)
+	out, res := shapeChatBody(body, ShapeOptions{MaxBytes: 1 << 20, MaxImages: 64})
+	if res.Deduped != 1 || res.Dropped != 0 || res.Evicted != 0 {
+		t.Fatalf("res=%+v want 只去重一张", res)
+	}
+	if !json.Valid(out) {
+		t.Fatalf("整形后不是合法 JSON: %s", out)
+	}
+	if n := strings.Count(string(out), `"img:old"`); n != 1 {
+		t.Errorf(`"img:old" 出现 %d 次，want 1（保留最新那份）: %s`, n, out)
+	}
+	if !strings.Contains(string(out), `"img:new"`) || !strings.Contains(string(out), `"model":"m"`) {
+		t.Errorf("其余字段/新图必须保留: %s", out)
+	}
+}
+
+// TestShapeChatBodyCapsImageCount 张数上限只留最新 N 张，更早的图被丢掉。
+func TestShapeChatBodyCapsImageCount(t *testing.T) {
+	body := []byte(`{"model":"m","messages":[` + shapeImageMsg("img:1") + `,` + shapeImageMsg("img:2") + `,` + shapeImageMsg("img:3") + `]}`)
+	out, res := shapeChatBody(body, ShapeOptions{MaxBytes: 1 << 20, MaxImages: 2})
+	if res.Dropped != 1 || res.Deduped != 0 {
+		t.Fatalf("res=%+v want 丢最早一张", res)
+	}
+	s := string(out)
+	if strings.Contains(s, `"img:1"`) || !strings.Contains(s, `"img:2"`) || !strings.Contains(s, `"img:3"`) {
+		t.Errorf("应只保留最新两张: %s", s)
+	}
+}
+
+// TestShapeChatBodyEvictsOldestOverBudget 超字节预算时从最旧的图开始换文字占位，
+// 图丢光仍超预算才置 OverBudget（由 handler 回 413）。
+func TestShapeChatBodyEvictsOldestOverBudget(t *testing.T) {
+	big := strings.Repeat("x", 2000)
+	body := []byte(`{"model":"m","messages":[` + shapeImageMsg("img:old:"+big) + `,` + shapeImageMsg("img:new:"+big) + `]}`)
+	out, res := shapeChatBody(body, ShapeOptions{MaxBytes: 3000, MaxImages: 64})
+	if res.Evicted != 1 {
+		t.Fatalf("res=%+v want 恰好换掉最旧一张", res)
+	}
+	if res.OverBudget {
+		t.Errorf("换掉一张后应进预算: res=%+v len=%d", res, len(out))
+	}
+	s := string(out)
+	if strings.Contains(s, "img:old:") || !strings.Contains(s, "img:new:") || !strings.Contains(s, "image omitted") {
+		t.Errorf("应丢最旧、留最新、留占位: %s", s[:min(len(s), 300)])
+	}
+	// 预算小到放不下任何图：全部换成占位，仍超（这个 body 的骨架 >64 字节）→ 413。
+	_, res = shapeChatBody(body, ShapeOptions{MaxBytes: 64, MaxImages: 64})
+	if !res.OverBudget || res.ImagesAfter != 0 {
+		t.Errorf("res=%+v want OverBudget 且图已丢光", res)
+	}
+}
+
+// TestChatShapeOverBudgetReturns413 整形后仍超预算：413 + payload_too_large +
+// 可执行提示（开新会话/放宽 WB2A_SHAPE_MAX_BYTES）。
+func TestChatShapeOverBudgetReturns413(t *testing.T) {
+	var calls int
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		calls++
+		return 200, sseOK, true
+	})
+	p := testPoolWith(&auth.Auth{UID: "sh1", AccessToken: "at-sh1", ExpiresAt: 9999999999})
+	h := NewHandler(Config{Pool: p, Upstream: up, Shape: ShapeOptions{MaxBytes: 64}})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"user","content":"`+strings.Repeat("长", 200)+`"}]}`)))
+
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("code=%d body=%s want 413", rec.Code, rec.Body)
+	}
+	if calls != 0 {
+		t.Errorf("calls=%d want 0（超预算不发上游）", calls)
+	}
+	var got struct {
+		Error struct {
+			Code        string `json:"code"`
+			GatewayHint string `json:"gateway_hint"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("响应不是合法 JSON: %v (%s)", err, rec.Body)
+	}
+	if got.Error.Code != "payload_too_large" {
+		t.Errorf("error.code=%q want payload_too_large", got.Error.Code)
+	}
+	if !strings.Contains(got.Error.GatewayHint, "WB2A_SHAPE_MAX_BYTES") {
+		t.Errorf("gateway_hint 应给出可执行出路: %q", got.Error.GatewayHint)
+	}
+}
+
+// TestChatShapeDisabledLeavesBodyUntouched 默认关闭：不配 Shape，出站 body 与客户端
+// 发来的逐字节一致（零回归的主用例）。
+func TestChatShapeDisabledLeavesBodyUntouched(t *testing.T) {
+	sent := `{"model":"glm-5.2","stream":true,"messages":[` + shapeImageMsg("img:old") + `,` + shapeImageMsg("img:old") + `]}`
+	var got []byte
+	up := &upstream.Client{
+		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			got, _ = io.ReadAll(r.Body)
+			return &http.Response{
+				StatusCode: 200,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(sseOK)),
+			}, nil
+		})},
+		ChatBaseCN:    "https://fake.example",
+		BillingBaseCN: "https://fake.example",
+	}
+	p := testPoolWith(&auth.Auth{UID: "sh2", AccessToken: "at-sh2", ExpiresAt: 9999999999})
+	h := NewHandler(Config{Pool: p, Upstream: up})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(sent)))
+
+	if rec.Code != 200 {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+	}
+	if strings.Count(string(got), "img:old") != 2 {
+		t.Errorf("关闭整形时不得动 body: %s", got)
+	}
+}
