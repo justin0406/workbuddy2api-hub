@@ -40,9 +40,12 @@ let reqRangeState = null; // 请求记录的时间范围（用量页的见 trang
 const $ = id => document.getElementById(id);
 
 /* ── 主题 ─────────────────────────────────────────────────────────── */
-/* 两态翻转（浅/深），首次访问跟随系统偏好；点击总是切换可见外观，符合直觉。 */
+/* 三态循环：跟随系统 → 浅色 → 深色 → 跟随系统（issue #389：按钮文案写着三态、
+   实际只做两态翻转，且系统换色后页面不跟）。标题必须报出当前态，否则没人发现
+   「再点一下就回到跟随系统」。 */
+const LIGHT_MQ = matchMedia('(prefers-color-scheme: light)');
 function effTheme() {
-  return theme === 'auto' ? (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark') : theme;
+  return theme === 'auto' ? (LIGHT_MQ.matches ? 'light' : 'dark') : theme;
 }
 function applyTheme() {
   const eff = effTheme();
@@ -50,11 +53,14 @@ function applyTheme() {
   $('icoTheme').innerHTML = eff === 'light'
     ? '<circle cx="8" cy="8" r="3"/><path d="M8 1v2M8 13v2M1 8h2M13 8h2M3.2 3.2l1.4 1.4M11.4 11.4l1.4 1.4M12.8 3.2l-1.4 1.4M4.6 11.4l-1.4 1.4"/>'
     : '<path d="M13.2 9.6A5.6 5.6 0 0 1 6.4 2.8a5.6 5.6 0 1 0 6.8 6.8z"/>';
-  $('btnTheme').title = eff === 'light' ? '切换到深色' : '切换到浅色';
+  $('btnTheme').title = theme === 'auto'
+    ? '跟随系统（当前' + (eff === 'light' ? '浅色' : '深色') + '），点击切到浅色'
+    : theme === 'light' ? '浅色，点击切到深色' : '深色，点击切回跟随系统';
 }
-addEventListener('change', applyTheme);
+/* 显式浅/深色下，系统换色不该抢走用户的选择；只有 auto 才跟着变。 */
+LIGHT_MQ.addEventListener('change', () => { if (theme === 'auto') applyTheme(); });
 $('btnTheme').onclick = () => {
-  theme = effTheme() === 'light' ? 'dark' : 'light';
+  theme = theme === 'auto' ? 'light' : theme === 'light' ? 'dark' : 'auto';
   localStorage.setItem(LS_THEME, theme);
   applyTheme();
 };
