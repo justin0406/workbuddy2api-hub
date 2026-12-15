@@ -3097,6 +3097,9 @@ func (c *Client) CreditPackages(a *auth.Auth) ([]CreditPackage, int64, int64, er
 					PackageCode    string `json:"PackageCode"`
 					SubProductCode string `json:"SubProductCode"`
 					SubProductName string `json:"SubProductName"`
+					// 计量单位：只有 credits 才计入积分（见 IsCreditPackage）。
+					CapacityUnit string `json:"CapacityUnit"`
+					OriginUnit   string `json:"OriginUnit"`
 				} `json:"Accounts"`
 			} `json:"Data"`
 		} `json:"Response"`
@@ -3108,6 +3111,11 @@ func (c *Client) CreditPackages(a *auth.Auth) ([]CreditPackage, int64, int64, er
 	out := make([]CreditPackage, 0, len(packs))
 	var sumRemain, sumSize int64
 	for _, p := range packs {
+		// 资源点包（CapacityUnit=point，如「Buddy AI体验版资源点包」）不是对话积分：
+		// 既不进逐包明细，也不进 remain/size 合计（上游 issue #390/#392）。
+		if !IsCreditPackage(p.CapacityUnit, p.OriginUnit) {
+			continue
+		}
 		cp := CreditPackage{
 			Name:           p.PackageName,
 			PackageCode:    p.PackageCode,
@@ -3409,6 +3417,9 @@ func (c *Client) UserResourceSnapshot(a *auth.Auth, soon time.Duration) (remain,
 					CycleCapacitySize   int64  `json:"CycleCapacitySize"`
 					CycleCapacityRemain int64  `json:"CycleCapacityRemain"`
 					CycleCapacityUsed   int64  `json:"CycleCapacityUsed"`
+					// 计量单位：只有 credits 才计入积分（见 IsCreditPackage）。
+					CapacityUnit string `json:"CapacityUnit"`
+					OriginUnit   string `json:"OriginUnit"`
 				} `json:"Accounts"`
 			} `json:"Data"`
 		} `json:"Response"`
@@ -3418,6 +3429,11 @@ func (c *Client) UserResourceSnapshot(a *auth.Auth, soon time.Duration) (remain,
 	}
 	byDate := make(map[string]*ExpiryBucket)
 	for _, acct := range resp.Response.Data.Accounts {
+		// 资源点包（CapacityUnit=point）不是对话积分：余额、总额与到期分桶都不计
+		// （上游 issue #390/#392）。
+		if !IsCreditPackage(acct.CapacityUnit, acct.OriginUnit) {
+			continue
+		}
 		r, _, size := packageRemainUsed(respAccount{
 			CapacityRemain:      acct.CapacityRemain,
 			CapacityUsed:        acct.CapacityUsed,

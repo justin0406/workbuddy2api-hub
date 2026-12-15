@@ -63,6 +63,9 @@ type resourcePackage struct {
 	CycleCapacityRemain int64 `json:"CycleCapacityRemain"`
 	CycleCapacityUsed   int64 `json:"CycleCapacityUsed"`
 	CycleCapacitySize   int64 `json:"CycleCapacitySize"`
+	// 计量单位：只有 credits 才计入积分（见 upstream.IsCreditPackage）。
+	CapacityUnit string `json:"CapacityUnit"`
+	OriginUnit   string `json:"OriginUnit"`
 }
 
 // packageRemainUsed 与 billing.go:203-258 一致
@@ -155,12 +158,17 @@ func fetchUserResource(a *auth.Auth) (remain, used, size int64, packs int, err e
 		return 0, 0, 0, 0, fmt.Errorf("code=%d %s", env.Code, env.Msg)
 	}
 	for _, a := range env.Data.Response.Data.Accounts {
+		// 资源点包（CapacityUnit=point，如「Buddy AI体验版资源点包」）不是对话积分，
+		// 不计入余额，也不计入包数（上游 issue #390/#392）。
+		if !upstream.IsCreditPackage(a.CapacityUnit, a.OriginUnit) {
+			continue
+		}
 		r, u, s := packageRemainUsed(a)
 		remain += r
 		used += u
 		size += s
+		packs++
 	}
-	packs = len(env.Data.Response.Data.Accounts)
 	if size > 0 {
 		if derived := size - remain; derived > used {
 			used = derived

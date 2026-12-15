@@ -96,6 +96,7 @@ type summaryPackage struct {
 	CycleRemainCapacity flexFloat `json:"CycleRemainCapacity"`
 	CycleUsedCapacity   flexFloat `json:"CycleUsedCapacity"`
 	CapacityUnit        string    `json:"CapacityUnit"`
+	OriginUnit          string    `json:"OriginUnit"`
 }
 
 // packageDetail paid/free packages 的单条：与 CN 的 Accounts[] 同构，另带 *Precise
@@ -117,6 +118,9 @@ type packageDetail struct {
 	CapacityRemainPrecise      flexFloat `json:"CapacityRemainPrecise"`
 	CycleCapacitySizePrecise   flexFloat `json:"CycleCapacitySizePrecise"`
 	CycleCapacityRemainPrecise flexFloat `json:"CycleCapacityRemainPrecise"`
+	// 计量单位：只有 credits 才计入积分（见 IsCreditPackage）。
+	CapacityUnit string `json:"CapacityUnit"`
+	OriginUnit   string `json:"OriginUnit"`
 }
 
 // summaryReply / packagesReply 是两条端点的信封内层。
@@ -154,6 +158,11 @@ func (c *Client) globalUserResource(a *auth.Auth, soon time.Duration) (remain, t
 	// summary 的 Packages 是「当前周期的权威用量」：remain/total 以它为准。
 	remainByCode := make(map[string]int64, len(sum.Packages))
 	for _, p := range sum.Packages {
+		// 资源点包（CapacityUnit=point）不是对话积分：余额与总额都不计
+		// （上游 issue #390/#392）。
+		if !IsCreditPackage(p.CapacityUnit, p.OriginUnit) {
+			continue
+		}
 		r := int64(p.CycleRemainCapacity)
 		s := int64(p.CycleTotalCapacity)
 		if r < 0 {
@@ -172,6 +181,9 @@ func (c *Client) globalUserResource(a *auth.Auth, soon time.Duration) (remain, t
 	// 明细只为「到期批次」服务：失败不影响总额（降级为无到期提醒）。
 	codes := make([]string, 0, len(sum.Packages))
 	for _, p := range sum.Packages {
+		if !IsCreditPackage(p.CapacityUnit, p.OriginUnit) {
+			continue
+		}
 		if p.PackageCode != "" {
 			codes = append(codes, p.PackageCode)
 		}
@@ -204,6 +216,9 @@ func (c *Client) globalUserResource(a *auth.Auth, soon time.Duration) (remain, t
 	merged := make(map[cycleKey]pick, len(details))
 	cycleFallback := 0
 	for _, d := range details {
+		if !IsCreditPackage(d.CapacityUnit, d.OriginUnit) {
+			continue
+		}
 		end, fromCycle, ok := packageEndAtEx(d.DeductionEndTime, d.ExpiredTime, d.CycleEndTime)
 		if !ok || !end.After(now) {
 			continue
