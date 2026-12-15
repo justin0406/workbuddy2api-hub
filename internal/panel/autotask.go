@@ -5,7 +5,8 @@
 //   - first_buddy（+300 分）：report（前置解锁）→ agreement → buddy/first
 //   - chat_5（+100 分）：累计 5 条 chat_request_send 上报
 //   - RichMeow_Chat：桌面指纹（workbuddy-desktop）完整对话事件链，纯 API 可点亮（三账号实测）
-//   - Buddy_App：buddyapp 五连事件，纯 API 可点亮（两账号实测）
+//   - Buddy_App / Buddy_APP_Click：buddyapp 五连事件，纯 API 可点亮（两账号实测；
+//     Buddy_APP_Click 为 2026-12-15 上线的「体验发现应用」新任务码，同一组事件）
 //   - automation_1：automated_task_create_suc 事件，纯 API 可点亮（两账号实测）
 //   - Library_read：web 域 web_element_click(library_doc_intro_click)（三账号实测）
 //   - template_5 / playbook_prompt：asar 逆向出的判据事件
@@ -92,6 +93,11 @@ var autoActions = []autoAction{
 	{
 		TaskCode: "Buddy_App",
 		Desc:     "上报「进入 Buddy 应用」事件链（已验证：纯 API 可点亮）",
+		run:      runBuddyApp,
+	},
+	{
+		TaskCode: "Buddy_APP_Click",
+		Desc:     "上报「体验发现应用」事件链（buddyapp 五连，与 Buddy_App 同一组事件）",
 		run:      runBuddyApp,
 	},
 	{
@@ -1060,17 +1066,18 @@ func runRichMeow(p *Panel, a *auth.Auth) (string, error) {
 	return "已按桌面端指纹上报完整对话事件链（agent_task_created→chat_response）", nil
 }
 
-// runBuddyApp 完成 Buddy_App / Buddy_App_QQ（进入 Buddy 应用）。
+// runBuddyApp 完成 Buddy_App / Buddy_APP_Click（进入 Buddy 应用）。
 // 2026-09-12 两账号实测：buddyapp 五连事件（discover→show→enter→auth_confirm→
 // bind_skip）以 workbuddy-desktop 指纹上报即点亮，服务端不校验真实授权。
 // 用企鹅教师助手（Buddy_App_QQ 判据应用）作载体，同一组事件同时满足
-// Buddy_App「进入任一应用」——两个表项共用本 run，幂等由任务状态跳过兜底。
+// Buddy_App「进入任一应用」与 Buddy_APP_Click「体验发现应用」——多个表项共用本 run，
+// 幂等由任务状态跳过兜底（两个码同在且都未完成时，本轮会各上报一次同一组事件）。
 func runBuddyApp(p *Panel, a *auth.Auth) (string, error) {
 	events := upstream.DesktopBuddyAppSequence("cb_y5Dy46tPQGGWtueMxXbe", "企鹅教师助手")
 	if err := p.cfg.Upstream.ReportDesktopEvent(a, events...); err != nil {
 		return "", err
 	}
-	return "已上报 buddyapp 进入五连事件（同时覆盖 Buddy_App 与 Buddy_App_QQ）", nil
+	return "已上报 buddyapp 进入五连事件（同时覆盖 Buddy_App 与 Buddy_APP_Click）", nil
 }
 
 // runAutomationCreate 完成 automation_1（设置自动化任务）。

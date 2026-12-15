@@ -3081,6 +3081,7 @@ const AUTO_TASKS = {
   'first_buddy': '上报解锁 → 同意协议 → 领取第一只 Buddy',
   'RichMeow_Chat': '桌面指纹事件链上报（已验证可点亮）',
   'Buddy_App': '上报「进入 Buddy 应用」事件链（已验证可点亮）',
+  'Buddy_APP_Click': '上报「体验发现应用」事件链（buddyapp 五连，与 Buddy_App 同一组事件）',
   'automation_1': '上报「定时任务创建」事件（已验证可点亮）',
   'Library_read': '上报「读资料库介绍」事件（已验证可点亮）',
   'template_5': '上报「使用模板创建任务」事件组 ×5（三账号实测点亮）',
