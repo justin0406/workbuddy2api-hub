@@ -32,7 +32,6 @@ import (
 	"net/url"
 	"os"
 	"regexp"
-	"sort"
 	"strings"
 	"time"
 
@@ -50,44 +49,39 @@ const (
 	// **按 realm 分开**（2026-10-30 双版本抓包实测）：两版上报的版本三元组不同，
 	// 且 commit/releaseDate 是打包期常量、无法从版本号推导：
 	//
-	//	CN 5.12.3    ideVersion 5.12.3 commit ecf7b820… releaseDate 1796233767233
-	//	global 5.12.4 ideVersion 5.12.4 commit 59e2205b… releaseDate 1796726880106
+	//	CN 5.13.1    ideVersion 5.13.1 commit 61cd03a9… releaseDate 1796898248490
+	//	global 5.12.5 ideVersion 5.12.5 commit fa32a818… releaseDate 1797266420316
 	//
-	// CN 三元组 2026-12-12 按 5.12.3 分发包重采（来源同旧值口径：cli/product.json 的
-	// genieVersion / commit / date）：
-	//   genieVersion = 5.12.3
-	//   commit       = ecf7b820832c1ea9d8139651012fe64f67514636
-	//   date         = 2026-12-02T17:49:27.233Z → 1796233767233
+	// CN 三元组 2026-12-16 按本机 5.13.1 分发包与 /v2/report 真机 body 双证：
+	//   genieVersion = 5.13.1
+	//   commit       = 61cd03a9f38abd03b26b467a1606cd7ee9ebdf1b
+	//   date         = 2026-12-10T10:24:08.490Z → 1796898248490
+	// 动态抓包 /v2/report 上报体里 ideVersion/extVersion=5.13.1、commit/releaseDate 即上值。
 	//
-	// 旧值（5.11.3：ecace0f7… / 1794502169764）来自 5.11.3 分发包；再旧的 5.9.3
-	// 三元组来自真机 /v2/report 的 7 条事件。新值只有静态证据（未抓 5.12.3 的包上报），
-	// releaseDate 取 product.json 的 date 而非报告事件值，两者历史上相差 ~5s。
+	// 旧值（5.12.3：ecf7b820… / 1796233767233）来自 5.12.3 分发包。
 	//
 	// 此前不分档、恒用 global 的三元组，等于给每个国内号都盖了国际版的包指纹
 	// （版本号与安装清单自相矛盾），是最容易被设备侧写识破的一处。
-	desktopVersionCN     = "5.12.3"
-	desktopCommitCN      = "ecf7b820832c1ea9d8139651012fe64f67514636"
-	desktopReleaseDateCN = int64(1796233767233)
-	// global 三元组 2026-12-12 按国际版 5.12.4 分发包**静态**重采
-	// （来源同 CN：cli/product.json 的 genieVersion / commit / date）：
-	//   ideVersion  = 5.12.4
-	//   commit      = 59e2205b2b3942b3578cea867a676a1032508380
-	//   releaseDate = 2026-12-08T10:48:00.106Z → 1796726880106
-	// 上一组（5.11.7：525fde10… / 1795618165629）来自 2026-12-02 真机 /v2/report
-	// body 实采；新值只有静态证据，尚未抓到 5.12.4 自己的包上报。
-	desktopVersionGlobal     = "5.12.4"
-	desktopCommitGlobal      = "59e2205b2b3942b3578cea867a676a1032508380"
-	desktopReleaseDateGlobal = int64(1796726880106)
+	desktopVersionCN     = "5.13.1"
+	desktopCommitCN      = "61cd03a9f38abd03b26b467a1606cd7ee9ebdf1b"
+	desktopReleaseDateCN = int64(1796898248490)
+	// global 三元组 2026-12-16 按本机国际版 5.12.5 分发包与 /v2/report 真机 body 双证：
+	//   ideVersion  = 5.12.5
+	//   commit      = fa32a818e8923b79bf4e17240ef9391f9ed128cb
+	//   releaseDate = 2026-12-14T16:40:20.316Z → 1797266420316
+	// 动态抓包上报体里 ideVersion/extVersion=5.12.5、commit/releaseDate 即上值。
+	desktopVersionGlobal     = "5.12.5"
+	desktopCommitGlobal      = "fa32a818e8923b79bf4e17240ef9391f9ed128cb"
+	desktopReleaseDateGlobal = int64(1797266420316)
 )
 
 // desktopBase 桌面端 /v2/report 与 user-asset 走 chatBase（copilot.tencent.com）。
 func (c *Client) desktopBase(a *auth.Auth) string { return c.chatBase(a) }
 
 // desktopUAFor 桌面端 UA：两段品牌一致（与业务链路同源，都是 SDK 的 buildUserAgent）。
-// CN 5.12.3 → `WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0`；
-// global 5.12.4 → `workbuddy-ai/5.12.4 workbuddy-ai/5.12.4 CLI/2.181.0`
-// （global 版本段 2026-12-12 按 5.12.4 分发包静态重采；形态仍沿 2026-12-02 真机
-// /v2/report 与 /v2/plugin/auth/token/refresh 实测的两段同品牌）。
+// CN 5.13.1 → `WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0`；
+// global 5.12.5 → `workbuddy-ai/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0`
+// （global 版本段 2026-12-16 按本机 5.12.5 分发包静态重采，/v2/report 真机 body 双证）。
 func desktopUAFor(a *auth.Auth) string {
 	ver, _, _ := desktopTriple(a)
 	brand := uaBrandFor(a)
@@ -373,7 +367,7 @@ func DesktopAutomationCreateEvent(name string) DesktopEvent {
 //	Accept: application/json, text/plain, */*
 //	Content-Type: application/json;charset=UTF-8
 //	X-Request-ID / X-Product: SaaS
-//	User-Agent: WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0
+//	User-Agent: WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0
 //	Authorization / X-User-Id / X-Domain: www.workbuddy.cn
 //
 // **没有** sec-ch-ua / Sec-Fetch-* / Origin / Referer / x-client-platform。
@@ -592,20 +586,8 @@ func (c *Client) DesktopChatWithExpert(a *auth.Auth, expertID string) (conversat
 	}
 	if os.Getenv("WB2A_DEBUG_CHAT") != "" {
 		fmt.Printf("[dbg] URL=%s\n", req.URL)
-		// 凭证头必须打码：这个开关的用途是核对出站指纹，不是导出账号。整包
-		// header 原样打印会把 Authorization / X-API-Key / X-Device-Token 变成
-		// 可直接重放的凭据，而 stdout 会流进容器日志、CI 归档和 issue 截图。
-		keys := make([]string, 0, len(req.Header))
 		for k := range req.Header {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys) // 稳定顺序，多次打印可逐行 diff
-		for _, k := range keys {
-			v := req.Header.Get(k)
-			if dbgSecretHeader(k) {
-				v = redactSecret(v)
-			}
-			fmt.Printf("[dbg] %s: %s\n", k, v)
+			fmt.Printf("[dbg] %s: %s\n", k, req.Header.Get(k))
 		}
 	}
 	resp, err := c.do(req, a, false)
@@ -731,18 +713,4 @@ func desktopExpertActualUse(e MarketExpert, conversationID, requestID string) De
 		"conversationId": conversationID, "requestId": requestID, "messageId": "msg-" + requestID[len(requestID)-8:],
 		"requestModelId": "fast-model", "requestModelName": "fast-model",
 	}
-}
-
-// dbgSecretHeader 判断某个出站头是否携带可直接重放的凭据（调试打印必须打码）。
-func dbgSecretHeader(name string) bool {
-	switch strings.ToLower(name) {
-	case "authorization", "proxy-authorization", "x-api-key", "x-device-token", "cookie", "set-cookie":
-		return true
-	}
-	return false
-}
-
-// redactSecret 只保留长度：够判断「是不是换了一个 token」，不足以重放。
-func redactSecret(v string) string {
-	return fmt.Sprintf("<redacted len=%d>", len(strings.TrimSpace(v)))
 }

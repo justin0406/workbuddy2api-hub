@@ -2890,9 +2890,9 @@ func (c *Client) fetchV3ConfigModelMap(a *auth.Auth, ua string) (map[string]Mode
 		return nil, nil, err
 	}
 	req.Header.Set("Accept", "application/json, text/plain, */*")
-	// X-Requested-With：**不发**。/v3/config 由 RPC 层（node fetch）打，2026-10-30 双版本
-	// 抓包里该路径主流样本（CLI UA 族）恒无此头；只有渲染器侧另一条链的镜像请求带，
-	// 那是另一族形态，不是我们必须对齐的那条。
+	// X-Requested-With：2026-12-16 CN 5.13.1 与 GL 5.12.5 动态抓包均实测 /v3/config 带
+	// `X-Requested-With: XMLHttpRequest`（此前 5.9.3/5.12.4 样本没有）。
+	req.Header.Set("X-Requested-With", "XMLHttpRequest")
 	// AccessToken 加锁快照（同 fetchEnterpriseModels）。
 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
 	if a != nil && a.UID != "" {
