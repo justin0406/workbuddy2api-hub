@@ -462,6 +462,15 @@ type Config struct {
 		// 就停」，同一请求不再多付一次整段 prompt。热生效（livecfg 快照）。
 		NarrationEnabled bool `json:"narration_enabled"`
 
+		// HostedWebSearchEnabled 托管 web_search 的总开关（/v1/responses 的
+		// {"type":"web_search"} 与 /v1/messages 的 web_search_20250305），缺省 true。
+		//
+		// 开着时网关替客户端执行（探测→检索→结果注入），代价是每轮多一次非流式上游
+		// 调用——Codex 默认每轮都声明 web_search，不需要搜索的轮次等于双跑一遍、积分
+		// 翻倍、客户端首字被探测轮整段拖住（issue #396）。关掉后不探测不检索不注入，
+		// 直接按普通对话跑，模型靠自身知识回答。热生效（livecfg 快照，取反成 WebSearchOff）。
+		HostedWebSearchEnabled bool `json:"hosted_web_search_enabled"`
+
 		// BusyRetry 6020/6021 渠道排队时，先在网关内按上游 retry_after 等一轮再试一次，
 		// 避免把「等 40 秒就好」的排队当成不可重试错误甩给客户端（默认 true）。
 		BusyRetry bool `json:"busy_retry"`
@@ -778,6 +787,11 @@ type Config struct {
 		ForTicks            int    `json:"for_ticks"`
 		ClearTicks          int    `json:"clear_ticks"`
 		SendResolve         bool   `json:"send_resolve"`
+		// PoolPctThreshold 额度池使用率告警阈值（issue #400，model_limits 的
+		// pool.pct）；<= 0 = 关闭（默认关：pct 是推算额度，可能长时间 > 1）。
+		PoolPctThreshold float64 `json:"pool_pct_threshold"`
+		// PoolPctModels 逗号分隔模型全名（如 cn:deepseek-v4.1-flash）；空 = 全部行。
+		PoolPctModels string `json:"pool_pct_models"`
 	} `json:"alerting"`
 
 	// Watchdog 上游目录改版监控：定期对 /v1/models 结果取指纹，变了经告警 webhook 通知。
@@ -903,6 +917,8 @@ func Default() *Config {
 	c.Features.BusyWaitSeconds = 60
 	// 预告式收尾救援缺省开启（issue #245 的长会话断写靠它）；agent 客户端可关（#273）。
 	c.Features.NarrationEnabled = true
+	// 托管 web_search 缺省开启（Claude Code / Codex 的联网能力靠它）；嫌探测轮太贵的可关（#396）。
+	c.Features.HostedWebSearchEnabled = true
 	// 加号绑定号池出口缺省开启：登录也走代理，落盘后钉成该号的固定绑定。
 	// 显式 false 回到「登录直连」，供出口不支持登录域名的部署（如只放行 workbuddy.cn
 	// 的线路登录 codebuddy.ai 站点会 503）按需关掉。
@@ -1306,6 +1322,14 @@ func applyEnv(c *Config) {
 	if v := os.Getenv("WB2A_ALERTING_WEBHOOK_URL"); v != "" {
 		c.Alerting.WebhookURL = v
 	}
+	if v := os.Getenv("WB2A_ALERTING_POOL_PCT_THRESHOLD"); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			c.Alerting.PoolPctThreshold = f
+		}
+	}
+	if v := os.Getenv("WB2A_ALERTING_POOL_PCT_MODELS"); v != "" {
+		c.Alerting.PoolPctModels = v
+	}
 	if v := os.Getenv("WB2A_PREFER_EXPIRING"); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
 			c.Pool.PreferExpiring = b
@@ -1347,6 +1371,8 @@ func (c *Config) EnvironmentManagedFields() []string {
 		{"WB2A_BUDGET_DAILY_CREDIT_LIMIT", "budget.daily_credit_limit", "float"},
 		{"WB2A_BUDGET_SHADOW", "budget.shadow", "bool"},
 		{"WB2A_ALERTING_ENABLED", "alerting.enabled", "bool"}, {"WB2A_ALERTING_WEBHOOK_URL", "alerting.webhook_url", ""},
+		{"WB2A_ALERTING_POOL_PCT_THRESHOLD", "alerting.pool_pct_threshold", "float"},
+		{"WB2A_ALERTING_POOL_PCT_MODELS", "alerting.pool_pct_models", ""},
 	}
 	var out []string
 	for _, field := range fields {
@@ -2108,7 +2134,7 @@ func (c *Config) normalizeAlerting() error {
 	a := &c.Alerting
 	if a.IntervalSeconds < 0 || a.TimeoutSeconds < 0 || a.StartupGraceSeconds < 0 ||
 		a.MinHealthyCN < 0 || a.MinHealthyGlobal < 0 || a.RecoverHealthy < 0 ||
-		a.BreakerThreshold < 0 || a.ForTicks < 0 || a.ClearTicks < 0 {
+		a.BreakerThreshold < 0 || a.ForTicks < 0 || a.ClearTicks < 0 || a.PoolPctThreshold < 0 {
 		return fmt.Errorf("alerting: 数值不得为负")
 	}
 	if a.IntervalSeconds == 0 {

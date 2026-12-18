@@ -524,6 +524,7 @@ func main() {
 		TTSEnabled:            cfg.Features.TTSEnabled,
 		ASREnabled:            cfg.Features.ASREnabled,
 		NarrationOff:          !cfg.Features.NarrationEnabled,
+		WebSearchOff:          !cfg.Features.HostedWebSearchEnabled,
 		LoginBindOff:          !cfg.Features.LoginBindProxy,
 		WatermarkStripEnabled: cfg.Features.WatermarkStripEnabled,
 		ThreeDEnabled:         cfg.Features.ThreeDEnabled,
@@ -880,7 +881,9 @@ func main() {
 			ForTicks:         cfg.Alerting.ForTicks,
 			ClearTicks:       cfg.Alerting.ClearTicks,
 			SendResolve:      cfg.Alerting.SendResolve,
-		}, alertSource{pool: p, h: gw})
+			PoolPctThreshold: cfg.Alerting.PoolPctThreshold,
+			PoolPctModels:    cfg.Alerting.PoolPctModels,
+		}, alertSource{pool: p, h: gw, modelLimits: modelLimits})
 		go mon.Run(ctx)
 		// 排程轮次结果汇总的推送出口（告警 webhook 同一条管道；未启用则只落面板日志）。
 		auditMon = mon
@@ -1210,6 +1213,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		TTSEnabled:            newCfg.Features.TTSEnabled,
 		ASREnabled:            newCfg.Features.ASREnabled,
 		NarrationOff:          !newCfg.Features.NarrationEnabled,
+		WebSearchOff:          !newCfg.Features.HostedWebSearchEnabled,
 		LoginBindOff:          !newCfg.Features.LoginBindProxy,
 		WatermarkStripEnabled: newCfg.Features.WatermarkStripEnabled,
 		ThreeDEnabled:         newCfg.Features.ThreeDEnabled,
