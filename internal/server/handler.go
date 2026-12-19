@@ -2860,7 +2860,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// max_tokens 补回可用值（与出站抬额度同一口径、按目录封顶，见 upstream.OutputBudgetFloor）。
 			cont := newContinueReaderWithFloor(r.Context(), h.cfg.Upstream, acct, body, clientIP, chatMeta, rc,
 				h.cfg.Upstream.OutputBudgetFloor(acct.Realm(), curModel, hopTiming.Effort))
-			cont.narrationOff = h.loadLive().NarrationOff
+			live := h.loadLive()
+			cont.narrationOff = live.NarrationOff
+			cont.toolOnlyOff = live.ToolOnlyOff
 			// defer 在下面可能发生的一次「首包后卡死重开」之后再登记：
 			// 重开会换掉 cont，提前 defer 只会关掉旧的那条。
 			stats := newChatStatsReaderSince(cont, st.start)
@@ -2908,7 +2910,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					st.effort, st.effortReq = hopTiming.Effort, hopTiming.RequestedEffort
 					cont = newContinueReaderWithFloor(r.Context(), h.cfg.Upstream, acct, body, clientIP, chatMeta, rc,
 						h.cfg.Upstream.OutputBudgetFloor(acct.Realm(), curModel, hopTiming.Effort))
-					cont.narrationOff = h.loadLive().NarrationOff
+					live := h.loadLive()
+					cont.narrationOff = live.NarrationOff
+					cont.toolOnlyOff = live.ToolOnlyOff
 					stats = newChatStatsReaderSince(cont, st.start)
 					repair = upstream.NewMarkupRepair(declaredTools, true)
 					sErr = upstream.StreamHint(w, stats, upstream.FrameHintFunc(func() upstream.HintContext {
@@ -3212,7 +3216,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			st.status = http.StatusOK
 			cont := newContinueReaderWithFloor(r.Context(), h.cfg.Upstream, acct, body, clientIP, chatMeta, rc,
 				h.cfg.Upstream.OutputBudgetFloor(acct.Realm(), curModel, hopTiming.Effort))
-			cont.narrationOff = h.loadLive().NarrationOff
+			live := h.loadLive()
+			cont.narrationOff = live.NarrationOff
+			cont.toolOnlyOff = live.ToolOnlyOff
 			cont.pseudo = true
 			stats := newChatStatsReaderSince(cont, st.start)
 			stopKeepalive := upstream.PseudoKeepalive(w, h.cfg.HeadKeepalive)
