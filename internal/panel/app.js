@@ -2414,6 +2414,7 @@ const CFG_MAP = {
   merge_aliases_in_usage: ['models', 'merge_aliases_in_usage'],
   image_format_convert: ['features', 'image_format_convert'],
   prefer_expiring: ['pool', 'prefer_expiring'], expiring_soon: ['pool', 'expiring_soon'],
+  expiring_today_first: ['pool', 'expiring_today_first'],
   soft_rate: ['cooldown', 'soft_rate'], soft_rate_max: ['cooldown', 'soft_rate_max'],
   breaker_cooldown: ['pool', 'breaker_cooldown'], breaker_cooldown_max: ['pool', 'breaker_cooldown_max'],
   idle_weight_per_hour: ['pool', 'idle_weight_per_hour'], idle_weight_max: ['pool', 'idle_weight_max'],
