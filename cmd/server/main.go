@@ -18,6 +18,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -1410,7 +1411,12 @@ func restartRequiredFields(current, next *Config) []string {
 	// 实际扫描没起、也没有任何提示。
 	changed("pool.quota_scan_enabled", current.Pool.QuotaScanEnabled, next.Pool.QuotaScanEnabled)
 	// 模型白名单与开关同形：只在装配期注入 scheduler（没有热改入口），改完要重启。
-	changed("pool.quota_scan_models", current.Pool.QuotaScanModels, next.Pool.QuotaScanModels)
+	// 用 slices.Equal 而不是 reflect.DeepEqual：旧配置缺键/null 反序列化为 nil，
+	// 面板表单空输入提交 []（非 nil 空切片），两者语义完全一样（都不限白名单）；
+	// DeepEqual 会把它们判成变化，导致每次保存都误报需要重启。
+	if !slices.Equal(current.Pool.QuotaScanModels, next.Pool.QuotaScanModels) {
+		out = append(out, "pool.quota_scan_models")
+	}
 	changed("admin", current.Admin, next.Admin)
 	changed("metrics", current.Metrics, next.Metrics)
 	changed("alerting", current.Alerting, next.Alerting)
