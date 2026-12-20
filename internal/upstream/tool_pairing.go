@@ -312,6 +312,9 @@ func declaredToolCallIDs(raw any) []string {
 //   - 一批 assistant.tool_calls 按 keepCalls 对称裁剪：只留有结果配对的调用（部分保留
 //     不会留下无结果的 tool_call），过滤后为空才删掉整个 tool_calls 键；
 //   - role:tool 只在对应 tool_call 被保留时才保留，否则删除整条消息；
+//   - arguments 是非空但解析不了的半截 JSON（截断的历史 tool_call）同样成对剔除；
+//     若 assistant 的 tool_calls 全被剔且没有实质正文，整条 assistant 也删掉
+//     （上游对这类历史判 400/11133，见 truncated_history_test.go）；
 //   - 无任何工具流量 → 原 slice 原样返回，changed=false（零分配零改动）。
 //
 // 这是「让请求通过」的安全网：只要存在合法配对就整段保留这些字段，绝不吞掉正确配对。
@@ -323,6 +326,7 @@ func cleanupOrphanToolCalls(messages []any) ([]any, bool) {
 	callIDs := map[string]bool{}
 	resultIDs := map[string]bool{}
 	nameBadIDs := map[string]bool{}
+	truncatedIDs := map[string]bool{}
 	hasTraffic := false
 	for _, m := range messages {
 		msg, ok := m.(map[string]any)
@@ -347,6 +351,9 @@ func cleanupOrphanToolCalls(messages []any) ([]any, bool) {
 						if toolCallNameMissing(tc) {
 							nameBadIDs[id] = true
 						}
+						if toolCallArgumentsTruncated(tc) {
+							truncatedIDs[id] = true
+						}
 						hasTraffic = true
 					}
 				}
@@ -365,7 +372,7 @@ func cleanupOrphanToolCalls(messages []any) ([]any, bool) {
 	// 完全复用两侧对称裁剪（调用与其结果成对剔除），配对对称不变式照常成立。
 	keepCalls := map[string]bool{}
 	for id := range callIDs {
-		if nameBadIDs[id] {
+		if nameBadIDs[id] || truncatedIDs[id] {
 			continue
 		}
 		if resultIDs[id] {
@@ -373,6 +380,7 @@ func cleanupOrphanToolCalls(messages []any) ([]any, bool) {
 		}
 	}
 	changed := false
+	dropAssistant := map[int]bool{}
 	// 1) assistant.tool_calls：按 keepCalls 对称裁剪——只留有结果的调用，过滤后为空则删键。
 	//
 	// 历史实现是「批内每个 id 都齐才整批保留，否则删掉整个 tool_calls 键」。那会留下
@@ -381,7 +389,7 @@ func cleanupOrphanToolCalls(messages []any) ([]any, bool) {
 	// 上游判 11148（tool calls and tool results do not match）并顶死整条会话。
 	// 现在两侧共用同一份 keepCalls 按 id 对称裁剪（与 2) 的删除侧同口径），
 	// 任何输入都不会再产生半截配对。
-	for _, m := range messages {
+	for i, m := range messages {
 		msg, ok := m.(map[string]any)
 		if !ok {
 			continue
@@ -394,13 +402,17 @@ func cleanupOrphanToolCalls(messages []any) ([]any, bool) {
 			continue
 		}
 		keptCalls := make([]any, 0, len(tcs))
+		hadTruncated := false
 		for _, tci := range tcs {
 			tc, ok := tci.(map[string]any)
 			if !ok {
 				continue
 			}
-			if id, _ := tc["id"].(string); keepCalls[id] {
+			id, _ := tc["id"].(string)
+			if keepCalls[id] {
 				keptCalls = append(keptCalls, tc)
+			} else if truncatedIDs[id] {
+				hadTruncated = true
 			}
 		}
 		if len(keptCalls) == len(tcs) {
@@ -409,6 +421,10 @@ func cleanupOrphanToolCalls(messages []any) ([]any, bool) {
 		changed = true
 		if len(keptCalls) == 0 {
 			delete(msg, "tool_calls")
+			if hadTruncated && !assistantContentMeaningful(msg["content"]) {
+				// 截断调用全被剔、又没有实质正文：整条 assistant 也删（否则留下空壳消息）。
+				dropAssistant[i] = true
+			}
 			continue
 		}
 		msg["tool_calls"] = keptCalls
@@ -417,7 +433,10 @@ func cleanupOrphanToolCalls(messages []any) ([]any, bool) {
 	// 同一 call_id 的重复结果只留第一条（上游一个调用只认一条结果，多出来的判 11148）。
 	kept := make([]any, 0, len(messages))
 	seenResult := map[string]bool{}
-	for _, m := range messages {
+	for i, m := range messages {
+		if dropAssistant[i] {
+			continue
+		}
 		msg, ok := m.(map[string]any)
 		if !ok {
 			kept = append(kept, m)
@@ -458,4 +477,43 @@ func toolCallNameMissing(tc map[string]any) bool {
 		return true
 	}
 	return strings.TrimSpace(name) == ""
+}
+
+// toolCallArgumentsTruncated 判历史 tool_call 的 arguments 是否因截断而是残缺 JSON。
+// 只认字符串型 arguments：空/空白是合法无参工具，非字符串不在本判据范围（原样保留）。
+func toolCallArgumentsTruncated(tc map[string]any) bool {
+	fn, _ := tc["function"].(map[string]any)
+	if fn == nil {
+		return false
+	}
+	args, ok := fn["arguments"].(string)
+	if !ok {
+		return false
+	}
+	return isTruncatedArguments(args)
+}
+
+// assistantContentMeaningful 报告 assistant.content 是否有实质内容：非空文本，
+// 或数组里任一非 text 的 part（图片等）或非空 text。用于截断调用被全部剔除后
+// 决定是否整条删消息（空串、空白、只有空 text part 都算无正文）。
+func assistantContentMeaningful(v any) bool {
+	switch c := v.(type) {
+	case string:
+		return strings.TrimSpace(c) != ""
+	case []any:
+		for _, raw := range c {
+			part, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			typ, _ := part["type"].(string)
+			if typ != "" && typ != "text" {
+				return true
+			}
+			if text, ok := part["text"].(string); ok && strings.TrimSpace(text) != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
