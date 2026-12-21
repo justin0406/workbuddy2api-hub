@@ -219,3 +219,41 @@ func TestNoteModelCostTokenlessDeductsBalanceAndExpiryBucket(t *testing.T) {
 		t.Fatalf("tokens=0 实扣应按 FEFO 扣桶：earliest=%d buckets=%+v", earliestRemaining, buckets)
 	}
 }
+
+// TestHasExpiringTodayFirstCandidate：handler 用来判断「本次是否真的会走硬路由」的
+// 只读检测必须与 pickCost 的候选收集同口径：开关、今日到期桶、保留积分忽略、
+// 在途/健康门禁都一致。
+func TestHasExpiringTodayFirstCandidate(t *testing.T) {
+	withNoPickGap(t)
+	_, aAt, _, tomorrowAt := todayBucketsOrSkip(t)
+	p := New("")
+	p.Add(&auth.Auth{UID: "a"})
+	p.Add(&auth.Auth{UID: "b"})
+	p.SetCreditsSnapshot("a", todaySnapshot(5, 5, aAt, 0, time.Time{}))              // 余额 5 低于保留线 10
+	p.SetCreditsSnapshot("b", todaySnapshot(1000, 0, time.Time{}, 1000, tomorrowAt)) // 只有明日桶
+	p.SetReserveCredits(10)
+
+	if p.HasExpiringFirstCandidate("", "") {
+		t.Fatal("开关关闭时不应报告硬路由候选")
+	}
+	p.SetExpiringTodayFirst(true)
+	if !p.HasExpiringFirstCandidate("", "") {
+		t.Fatal("a 有今日桶时应命中候选（保留积分忽略）")
+	}
+
+	// 在途满：唯一候选 a 被排除，b 只有明日桶在今日窗口外 → 无候选。
+	p.SetMaxInFlight(1)
+	if !p.Acquire("a") {
+		t.Fatal("a 首个在途名额应可获取")
+	}
+	if p.HasExpiringFirstCandidate("", "") {
+		t.Fatal("a 在途满且 b 无今日桶时不应报告候选")
+	}
+	p.Release("a")
+
+	// a 冷却后不可选 → 无候选。
+	p.Cooldown("a", CoolSoft, time.Hour, "test")
+	if p.HasExpiringFirstCandidate("", "") {
+		t.Fatal("a 冷却后不应报告候选")
+	}
+}

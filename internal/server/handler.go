@@ -1838,11 +1838,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		stickyModel = "global:" + bareModel
 	}
 	stickyUID := ""
-	// 今日到期积分优先清仓（硬路由）开启期间绕过会话粘性：请求每次按池内今日到期
-	// 顺序重新选号（含切号导致的前缀缓存失效），不再把会话钉在旧绑定号上。
-	// 关闭后粘性自动恢复；已存在的绑定保留到 TTL 过期。
-	followExpiringToday := h.cfg.Pool.ExpiringTodayFirst()
-	if stickAllowed && h.cfg.Session != nil && bindKey != "" && !followExpiringToday {
+	// 到期积分优先清仓（硬路由）：仅当本次确实存在今日到期候选、选号会走硬路由时
+	// 才绕过会话粘性；今日无候选时会回退普通加权/策略路由，粘性照常解析/生效
+	// （不再因为开关开启就全程禁用粘性）。请求成功仍照常 Bind（粘性跟随最终成功号），
+	// 硬路由结束后可直接接回最近暖号。
+	if stickAllowed && h.cfg.Session != nil && bindKey != "" && !h.cfg.Pool.HasExpiringFirstCandidate(curModel, realm) {
 		// 按模型解析：绑定号在**当前模型**被 6004 限额时视为不可用 → 重新分配，
 		// 而不是钉在限额号上反复失败（"限额后换不动号"的正解）。
 		// 用 routeModel 而非 peek.Model（issue #30）：映射后必须按真实模型的
@@ -1857,7 +1857,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 的两个入口（tryPoolQuotaFallback / 无号降级分支）按新模型重解析：绑定号对
 	// 降级模型仍可用 → 原地保号；不可用 → 重新分配并重绑，与「一开始就请求
 	// 降级模型」的粘性语义一致。model-first 同账号重试路径刻意不调：那里的既定
-	// 语义是 sticky 保持、不重绑。到期硬路由期间绕过粘性（followExpiringToday）不变。
+	// 语义是 sticky 保持、不重绑。到期硬路由仅在命中候选时绕过粘性。
 	stickyModelFor := func(m string) string {
 		if realm == "global" && !strings.Contains(m, ":") {
 			return "global:" + m
@@ -1865,10 +1865,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return m
 	}
 	resolveSticky := func() {
-		if !stickAllowed || h.cfg.Session == nil || bindKey == "" || followExpiringToday {
+		if !stickAllowed || h.cfg.Session == nil || bindKey == "" {
 			return
 		}
 		stickyUID = ""
+		// 降级换模型后按新模型判断硬路由候选：新模型上有今日到期候选时仍走硬路由，
+		// 不解析粘性；没有时按新模型正常解析粘性（#407）。
+		if h.cfg.Pool.HasExpiringFirstCandidate(curModel, realm) {
+			return
+		}
 		if uid, ok := h.cfg.Session.ResolveForModel(bindKey, stickyModelFor(curModel)); ok {
 			stickyUID = uid
 		}
@@ -2950,8 +2955,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			h.cfg.Pool.BlockModelClear(acct.UID, curModel)
 			// 粘性跟随最终成功号：本轮成功的账号成为该会话的粘性绑定（覆盖旧绑定）。
 			// 若 sticky 号失败、轮换到别的号成功，这里把会话重绑到新号，多轮对话下一跳不再随机抽。
-			// 今日到期硬路由开启期间不写绑定（下次请求仍按池内今日到期顺序选号）。
-			if stickAllowed && bindKey != "" && h.cfg.Session != nil && !followExpiringToday {
+			// 到期硬路由绕过粘性解析期间也照常记录（不影响硬路由选号；今日桶烧完后粘性可
+			// 直接接回最近成功的暖号，且面板「粘性会话」计数反映真实绑定）。
+			if stickAllowed && bindKey != "" && h.cfg.Session != nil {
 				h.cfg.Session.Bind(bindKey, acct.UID)
 			}
 		}
