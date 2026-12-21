@@ -19,6 +19,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"sort"
 	"strconv"
@@ -443,6 +444,14 @@ var publicPanelPaths = map[string]struct{}{
 //   - 未配置 → 维持旧行为：认 api_key 的 Bearer（前端零改动，向后兼容）。
 func (p *Panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	setSecurityHeaders(w)
+	// 跨站写闸：浏览器对任何跨站 POST 必带 Origin（fetch/XHR/表单 text/plain 一样）
+	// 或 Sec-Fetch-Site: cross-site；拦掉即可挡住「空 api_key 部署」下的 CSRF——
+	// 恶意网页用 no-cors POST 也带不上 Authorization，带 key 的部署本就过不了鉴权。
+	// 脚本/curl 不带这些头，照常工作。
+	if r.Method != http.MethodGet && r.Method != http.MethodHead && crossSiteRequest(r) {
+		writeErr(w, http.StatusForbidden, "cross_site_request_blocked")
+		return
+	}
 	if _, ok := publicPanelPaths[r.URL.Path]; !ok {
 		// 限速只在口令模式下生效：api_key 是机器生成的高熵凭据，逐条爆破不可行；
 		// 且基座面板/客户端在 401 后会原样重试，按 key 计失败会把正常重试也拦住。
@@ -523,6 +532,33 @@ func remoteIP(r *http.Request) string {
 		}
 	}
 	return host
+}
+
+// crossSiteRequest 判定是否浏览器跨站写请求：只认浏览器必带的跨站证据
+// （Sec-Fetch-Site / Origin / Referer 与 Host 不符），证据缺失不拦。
+//
+// Sec-Fetch-Site 存在时以它为准、不再比对 Origin 与 r.Host：浏览器对同源请求必带
+// same-origin，而反代改写 Host（nginx 默认 $proxy_host）时 Origin 与 r.Host 天然不等，
+// 再比会把正常的同源保存全部 403。
+func crossSiteRequest(r *http.Request) bool {
+	if fs := r.Header.Get("Sec-Fetch-Site"); fs != "" {
+		return fs != "same-origin" && fs != "same-site" && fs != "none"
+	}
+	if o := r.Header.Get("Origin"); o != "" {
+		// sandboxed iframe / file:// 页面会发 "null"：无法与 Host 比对，按跨站处理。
+		if o == "null" {
+			return true
+		}
+		if u, err := url.Parse(o); err == nil && u.Host != "" && u.Host != r.Host {
+			return true
+		}
+	}
+	if ref := r.Header.Get("Referer"); ref != "" {
+		if u, err := url.Parse(ref); err == nil && u.Host != "" && u.Host != r.Host {
+			return true
+		}
+	}
+	return false
 }
 
 // apiKey 当前生效密钥（Live 优先，回落静态字段）。
