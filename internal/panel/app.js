@@ -2437,6 +2437,8 @@ const CFG_MAP = {
   response_identity_restore: ['features', 'response_identity_restore'],
   embeddings_enabled: ['features', 'embeddings_enabled'],
   embeddings_cache: ['features', 'embeddings_cache'],
+  tts_enabled: ['features', 'tts_enabled'],
+  asr_enabled: ['features', 'asr_enabled'],
   three_d_enabled: ['features', 'three_d_enabled'],
   hosted_web_search_enabled: ['features', 'hosted_web_search_enabled'],
   session_sticky_enabled: ['session_sticky', 'enabled'],
