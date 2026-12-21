@@ -17,8 +17,10 @@ package quotascan
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
+	"io/fs"
 	"log"
 	"math/rand/v2"
 	"os"
@@ -26,6 +28,8 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/justin0406/workbuddy2api-hub/internal/safefile"
 )
 
 const (
@@ -86,9 +90,11 @@ type file struct {
 
 // Recorder 并发安全的扫描状态记录器（仿 internal/balance.Recorder 的形状）。
 type Recorder struct {
-	mu   sync.Mutex
-	path string
-	rows map[string]*Row // key = uid + "\x1f" + model
+	mu sync.Mutex
+	// flushMu 串行化落盘（快照→写盘→rename 整段）：后台 flusher 与 Close() 可并发进 flush。
+	flushMu sync.Mutex
+	path    string
+	rows    map[string]*Row // key = uid + "\x1f" + model
 
 	interval time.Duration
 	batch    int
@@ -130,9 +136,9 @@ func (r *Recorder) load() {
 	if r == nil {
 		return
 	}
-	b, err := os.ReadFile(r.path)
+	b, err := safefile.Read(r.path, nil)
 	if err != nil {
-		if !os.IsNotExist(err) {
+		if !errors.Is(err, fs.ErrNotExist) {
 			log.Printf("WARN: [quotascan] 读取状态失败: %v", err)
 		}
 		return
@@ -404,6 +410,8 @@ func (r *Recorder) flusher() {
 }
 
 func (r *Recorder) flush() {
+	r.flushMu.Lock()
+	defer r.flushMu.Unlock()
 	r.mu.Lock()
 	if !r.dirty {
 		r.mu.Unlock()
@@ -419,22 +427,19 @@ func (r *Recorder) flush() {
 
 	f := file{Version: 1, Saved: r.clock().Format(time.RFC3339), Rows: rows}
 	b, err := json.MarshalIndent(f, "", "  ")
+	if err == nil {
+		err = os.MkdirAll(filepath.Dir(r.path), 0o700)
+	}
+	if err == nil {
+		// safefile.WriteKeep：唯一临时名 + fsync + 留 .bak，半截/全 0 文件可回退。
+		err = safefile.WriteKeep(r.path, b, 0o600)
+	}
 	if err != nil {
-		log.Printf("WARN: [quotascan] 序列化失败: %v", err)
-		return
-	}
-	// 原子替换：先写临时文件再 rename。半截文件会让下次启动丢掉全部进度。
-	tmp := r.path + ".tmp"
-	if err := os.MkdirAll(filepath.Dir(r.path), 0o700); err != nil {
-		log.Printf("WARN: [quotascan] 建目录失败: %v", err)
-		return
-	}
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		log.Printf("WARN: [quotascan] 写临时文件失败: %v", err)
-		return
-	}
-	if err := os.Rename(tmp, r.path); err != nil {
+		// 写失败恢复 dirty：否则进度要等下一次状态变化才会再尝试落盘。
 		log.Printf("WARN: [quotascan] 落盘失败: %v", err)
+		r.mu.Lock()
+		r.dirty = true
+		r.mu.Unlock()
 	}
 }
 

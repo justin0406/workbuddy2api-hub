@@ -7,6 +7,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+
+	"github.com/justin0406/workbuddy2api-hub/internal/safefile"
 )
 
 // policyVersion 是策略文件格式版本。加字段不用升版本（读到零值即「未设置」），
@@ -29,7 +31,8 @@ func LoadPolicy(path string) (Policy, error) {
 	if path == "" {
 		return DefaultPolicy(), nil
 	}
-	b, err := os.ReadFile(path)
+	// safefile.Read：正文坏时回退 .bak，不把唯一策略当默认覆盖。
+	b, err := safefile.Read(path, nil)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return DefaultPolicy(), nil
@@ -75,40 +78,9 @@ func SavePolicy(path string, p Policy) error {
 		return fmt.Errorf("序列化模型限流映射策略: %w", err)
 	}
 	b = append(b, ' ')
-	// 临时文件名必须每次唯一：固定 path+".tmp" 时两个并发写（面板两次点击、
-	// 面板与命令行）会往同一个文件里交错写，rename 出去的是半截 JSON。
 	// 0o600：策略里含运营的预算口径，不是秘密但也不必外泄。
-	dir := filepath.Dir(path)
-	if dir == "" {
-		dir = "."
-	}
-	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*.tmp")
-	if err != nil {
-		return fmt.Errorf("创建策略临时文件: %w", err)
-	}
-	tmp := f.Name()
-	cleanup := func() { _ = os.Remove(tmp) }
-	if err := f.Chmod(0o600); err != nil {
-		f.Close()
-		cleanup()
-		return fmt.Errorf("策略临时文件权限: %w", err)
-	}
-	if _, err := f.Write(b); err != nil {
-		f.Close()
-		cleanup()
-		return fmt.Errorf("写入策略临时文件 %s: %w", tmp, err)
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		cleanup()
-		return fmt.Errorf("落盘策略临时文件 %s: %w", tmp, err)
-	}
-	if err := f.Close(); err != nil {
-		cleanup()
-		return fmt.Errorf("关闭策略临时文件 %s: %w", tmp, err)
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		cleanup()
+	// safefile.WriteKeep：唯一临时名 + fsync + 留 .bak（并发保存不再共用 path+".tmp"）。
+	if err := safefile.WriteKeep(path, b, 0o600); err != nil {
 		return fmt.Errorf("替换策略文件 %s: %w", path, err)
 	}
 	return nil
