@@ -86,6 +86,9 @@ func TestAgentConfigFrontendWiring(t *testing.T) {
 
 	// 绑定必须在函数体外，否则按钮永远不会被挂上 onclick。
 	genBody, _ := agentFuncBody(src, "genAgentConfig")
+	if !strings.Contains(genBody, "&models=") || !strings.Contains(genBody, "'opencode'") {
+		t.Error("genAgentConfig 没有为 opencode 带上 models 列表（2.x 自定义 provider 需要显式模型段）")
+	}
 	idx := strings.Index(src, "$('btnAcGen').onclick")
 	if idx < 0 {
 		t.Fatal("找不到 btnAcGen 的 onclick 绑定")
