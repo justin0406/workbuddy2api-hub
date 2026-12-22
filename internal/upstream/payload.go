@@ -26,12 +26,15 @@ var nulPattern = regexp.MustCompile(`\\x\{0+\}|\\x00|\\u0{4}|\\u\{0+\}`)
 // re2Pattern 把 JS 正则里 RE2 不认的 \u 转义译成 \x{...}，并验证能编译。
 // 不含 \u 时原样返回（正常 pattern 零额外开销）；译后仍编不过返回 false，由调用方丢弃。
 func re2Pattern(p string) (string, bool) {
-	if !strings.Contains(p, `\u`) {
-		return p, true
+	q := p
+	if strings.Contains(p, `\u`) {
+		q = reuEscape.ReplaceAllStringFunc(p, func(m string) string {
+			return `\x{` + strings.Trim(m[2:], "{}") + `}`
+		})
 	}
-	q := reuEscape.ReplaceAllStringFunc(p, func(m string) string {
-		return `\x{` + strings.Trim(m[2:], "{}") + `}`
-	})
+	// 无条件按 RE2（Go regexp）编译校验：不只含 \u 的 pattern 才校验——不含 \u 的
+	// JS/Python 扩展语法（前后瞻、反向引用、\K/\R/\h/\G/\Z、(?#)/(?x) 等）上游 RE2
+	// 同样拒收 400/11133/400001；编不过就丢弃这一条（放宽一条正则好过整包工具作废）。
 	if _, err := regexp.Compile(q); err != nil {
 		return "", false
 	}

@@ -975,3 +975,77 @@ func TestNormalizeToolPatternsDropsNulCodePoint(t *testing.T) {
 		})
 	}
 }
+
+// TestNormalizeToolPatternsRE2UnsupportedWithoutUnicode：不含 \u 的 RE2 不兼容语法
+// （前后瞻、反向引用、PCRE 锚点/转义/注释/flag）也要在出站前丢弃——上游按 RE2 解析
+// 会以 400/11133/400001 拒绝整包 tools。此前 re2Pattern 只要没 \u 就直接放过。
+func TestNormalizeToolPatternsRE2UnsupportedWithoutUnicode(t *testing.T) {
+	cases := []struct {
+		name    string
+		pattern string
+		keep    bool
+		want    string // keep 时的期望 pattern（空 = 与输入相同）
+	}{
+		{name: "lookahead", pattern: `(?=a)b`},
+		{name: "negative lookahead", pattern: `a(?!b)`},
+		{name: "lookbehind", pattern: `(?<=a)b`},
+		{name: "backreference", pattern: `(a)\1`},
+		{name: "named backreference", pattern: `(?P<id>a)(?P=id)`},
+		{name: "pcre comment", pattern: `(?#c)a`},
+		{name: "extended flag", pattern: `(?x)a b`},
+		{name: "anchor G", pattern: `\Ga`},
+		{name: "anchor Z", pattern: `a\Z`},
+		{name: "line break R", pattern: `a\Rb`},
+		{name: "horiz ws h", pattern: `a\hb`},
+		{name: "reset K", pattern: `a\Kb`},
+		{name: "escaped class then lookahead", pattern: `[\a](?=b)`},
+		{name: "valid basic", pattern: `^[a-z0-9_]+$`, keep: true},
+		{name: "valid escaped dash in class", pattern: `^[a-z\-]+$`, keep: true},
+		{name: "valid unicode translated", pattern: `^[^\uD800-\uDFFF]*$`, keep: true, want: `^[^\x{D800}-\x{DFFF}]*$`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body, err := json.Marshal(map[string]any{
+				"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+				"tools": []any{map[string]any{"type": "function", "function": map[string]any{
+					"name": "t", "parameters": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"p": map[string]any{"type": "string", "pattern": tc.pattern},
+						},
+					},
+				}}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := PrepareBodyOptWithEfforts(body, false, nil)
+			var obj map[string]any
+			if err := json.Unmarshal(out, &obj); err != nil {
+				t.Fatalf("out not json: %v", err)
+			}
+			props := obj["tools"].([]any)[0].(map[string]any)["function"].(map[string]any)["parameters"].(map[string]any)["properties"].(map[string]any)
+			p := props["p"].(map[string]any)
+			got, has := p["pattern"].(string)
+			if !tc.keep {
+				if has {
+					t.Fatalf("RE2 不支持的 pattern %q 应被丢弃，实际保留 %q", tc.pattern, got)
+				}
+				if p["type"] != "string" {
+					t.Fatalf("sibling field disturbed: %v", p)
+				}
+				return
+			}
+			if !has {
+				t.Fatalf("合法 pattern %q 不应被丢弃", tc.pattern)
+			}
+			want := tc.pattern
+			if tc.want != "" {
+				want = tc.want
+			}
+			if got != want {
+				t.Fatalf("pattern = %q want %q", got, want)
+			}
+		})
+	}
+}
