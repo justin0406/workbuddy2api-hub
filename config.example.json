@@ -13,6 +13,7 @@
     "head_keepalive": "1500ms"
   },
   "panel": {
+    "path": "/panel",
     "package_detail_limit": 5,
     "poll_interval_sec": 0,
     "password_hash": ""
