@@ -42,7 +42,7 @@ func TestTouchMirrorThrottled(t *testing.T) {
 	e.lastMirror = time.Now().Add(-touchMirrorInterval - time.Second)
 	r.entries[key] = e
 	r.mu.Unlock()
-	r.touch(key, uid, time.Now())
+	r.touch(key, uid, time.Now(), "")
 	st.mu.Lock()
 	after := st.setBinds
 	st.mu.Unlock()

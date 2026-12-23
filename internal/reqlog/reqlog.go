@@ -186,6 +186,9 @@ type Recorder struct {
 	recentNext  int // 下一次写入的位置
 	recentCount int // 已存条数（<= recentLimit）
 	archive     *archiveWriter
+	// observer 请求完成事件的同步观察者（可选，如模型缓存时间统计）。
+	// 在 Record 完成记账后、锁外调用；观察者不得阻塞请求路径。
+	observer func(Event)
 }
 
 // New 创建记录器；Dir 为空或 Enabled=false 时只启用内存指标。
@@ -208,6 +211,16 @@ func (r *Recorder) Begin() {
 	}
 	r.mu.Lock()
 	r.inFlight++
+	r.mu.Unlock()
+}
+
+// SetObserver 设置请求完成事件的同步观察者（nil 清除）。可在运行期热替换。
+func (r *Recorder) SetObserver(fn func(Event)) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.observer = fn
 	r.mu.Unlock()
 }
 
@@ -244,7 +257,11 @@ func (r *Recorder) Record(e Event) {
 	if r.recentCount < recentLimit {
 		r.recentCount++
 	}
+	obs := r.observer
 	r.mu.Unlock()
+	if obs != nil {
+		obs(e)
+	}
 	if r.archive != nil {
 		r.archive.enqueue(e)
 	}

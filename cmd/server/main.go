@@ -29,6 +29,7 @@ import (
 	"github.com/justin0406/workbuddy2api-hub/internal/alert"
 	"github.com/justin0406/workbuddy2api-hub/internal/auth"
 	"github.com/justin0406/workbuddy2api-hub/internal/balance"
+	"github.com/justin0406/workbuddy2api-hub/internal/cachestat"
 	"github.com/justin0406/workbuddy2api-hub/internal/credithist"
 	"github.com/justin0406/workbuddy2api-hub/internal/httpauth"
 	"github.com/justin0406/workbuddy2api-hub/internal/livecfg"
@@ -611,6 +612,8 @@ func main() {
 		ThinkingClientPriority: cfg.Thinking.ClientPriority,
 		ThinkingOverrideScope:  cfg.Thinking.OverrideScope,
 		ThinkingModelDefaults:  cfg.Thinking.ModelDefaults,
+		// 会话粘性按模型自动调参（config session_sticky 节）。
+		SessionTuning: sessionTuningOf(cfg),
 	})
 	// 用量记录器：与 state 文件同目录，随 state_file 配置一起搬移。
 	// datapath 由 state 文件路径推出，避免再加一个配置项。
@@ -681,6 +684,33 @@ func main() {
 		log.Printf("[reqlog] 请求指标已启用；JSONL 归档已关闭")
 	}
 
+	// 模型缓存时间统计：从实时请求事件推断每个模型的前缀缓存存活时长，给出会话
+	// 粘性 TTL 建议值；smart_ttl 开启时自动应用（按间隔与变化阈值节流）。
+	cacheStats := cachestat.New(cachestat.Config{
+		Path: stateSibling(cfg.StateFile, "cache-stats.json"),
+		Settings: func() cachestat.Settings {
+			st := live.Load().SessionTuning
+			return cachestat.Settings{
+				SmartTTL:               st.SmartTTL,
+				GlobalTTL:              st.GlobalTTL,
+				ModelTTL:               st.ModelTTL,
+				AutoInterval:           st.AutoInterval,
+				EvalInterval:           st.EvalInterval,
+				SampleWindow:           st.SampleWindow,
+				MinSamples:             st.MinSamples,
+				ChangeThresholdPercent: st.ChangeThresholdPercent,
+			}
+		},
+	})
+	requestLog.SetObserver(cacheStats.Observe)
+	if sessRouter != nil {
+		sessRouter.SetTTLFor(cacheStats.TTLFor)
+	}
+	cacheStats.Start()
+	defer cacheStats.Stop()
+	log.Printf("[cachestat] 模型缓存时间统计已启用: %s（智能设定会话粘性=%v）",
+		stateSibling(cfg.StateFile, "cache-stats.json"), cfg.SessionSticky.SmartTTL)
+
 	var gw *server.Handler
 	// configSaveMu 串行化面板配置保存（并发两次保存会在读-改-写文件与热应用之间互踩）。
 	var configSaveMu sync.Mutex
@@ -738,11 +768,13 @@ func main() {
 		PasswordHash:     cfg.Panel.PasswordHash,
 		RedisMode:        redisMode,
 		StickyCount:      sessCount,
-		RescueToday:      server.RescueToday,
-		Version:          appVersion,
-		Updater:          updateManager,
-		PollIntervalSec:  cfg.Panel.PollIntervalSec,
-		Live:             live,
+		// 模型缓存时间统计快照（面板「配置」页展示）。
+		CacheStats:      func() any { return cacheStats.Snapshot() },
+		RescueToday:     server.RescueToday,
+		Version:         appVersion,
+		Updater:         updateManager,
+		PollIntervalSec: cfg.Panel.PollIntervalSec,
+		Live:            live,
 		// 模型上限探测数据（scripts/probe_max_tokens.py --panel-out 写入）：
 		// 与 state 文件同目录，缺省 data/output_probes.json。
 		ProbeFile: stateSibling(cfg.StateFile, "output_probes.json"),
@@ -1228,6 +1260,16 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	if err := json.Unmarshal(raw, &incoming); err != nil {
 		return nil, fmt.Errorf("parse submitted config: %w", err)
 	}
+	// session_sticky.model_ttl 是用户可编辑的映射：面板提交即整体替换（删掉某个模型
+	// 要真正生效）。mergeConfigMaps 对嵌套对象做深合并，会保留被删掉的键，故先清掉
+	// 磁盘上的旧值再合并（null / 空对象都得到空配置）。
+	if incomingSS, ok := incoming["session_sticky"].(map[string]any); ok {
+		if _, has := incomingSS["model_ttl"]; has {
+			if curSS, ok := cur["session_sticky"].(map[string]any); ok {
+				delete(curSS, "model_ttl")
+			}
+		}
+	}
 	merged := mergeConfigMaps(cur, incoming)
 
 	// 2) 校验（与启动同一套 Default+normalize），失败直接返回、不落盘。
@@ -1299,6 +1341,8 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		ModelAliases:     livecfg.NormalizeModelAliases(newCfg.Models.Aliases),
 		// 统计层模型别名归并开关（聚合时读快照，保存即生效）。
 		MergeAliasesInUsage: newCfg.Models.MergeAliasesInUsage,
+		// 会话粘性按模型自动调参（session_sticky 节）：保存即生效。
+		SessionTuning: sessionTuningOf(newCfg),
 		// 裸名域偏好热生效（issue #320）：面板保存即重建快照。
 		BareRealm:   newCfg.Models.BareRealm,
 		ModelRoutes: newCfg.ModelRoutes(),
@@ -1440,6 +1484,21 @@ func applyCNChatBase(up *upstream.Client, cfg *Config) {
 // 为磁盘旧值），只报告「确实变化且无法热生效」的字段——第二次保存不再重复携带上
 // 一处的待重启项、改回原值即自动清除（无独立的 pending 集合）。移植上游 PR #104；
 // 字段集保留本 fork 自有项（admin/metrics/alerting 整块）。
+// sessionTuningOf 把 session_sticky 节的解析结果映射成 livecfg 的会话粘性热配置。
+// 供初始快照与面板保存后热替换共用，避免两处字段漂移。
+func sessionTuningOf(c *Config) livecfg.SessionTuning {
+	return livecfg.SessionTuning{
+		SmartTTL:               c.SessionSticky.SmartTTL,
+		GlobalTTL:              c.SessionTTL,
+		ModelTTL:               c.SessionModelTTL,
+		AutoInterval:           c.SessionAutoInterval,
+		EvalInterval:           c.SessionEvalInterval,
+		SampleWindow:           c.SessionSampleWindow,
+		MinSamples:             c.SessionSticky.MinSamples,
+		ChangeThresholdPercent: c.SessionSticky.ChangeThresholdPercent,
+	}
+}
+
 func restartRequiredFields(current, next *Config) []string {
 	var out []string
 	changed := func(name string, before, after any) {
@@ -1479,7 +1538,6 @@ func restartRequiredFields(current, next *Config) []string {
 	changed("upstash.url", current.Upstash.URL, next.Upstash.URL)
 	changed("upstash.token", current.Upstash.Token, next.Upstash.Token)
 	changed("session_sticky.enabled", current.SessionSticky.Enabled, next.SessionSticky.Enabled)
-	changed("session_sticky.ttl", current.SessionTTL, next.SessionTTL)
 	changed("session_sticky.gc_interval", current.SessionGCInterval, next.SessionGCInterval)
 	// 这两项只在装配期读取（session.New / NewHandler），热更新不会生效，必须提示重启。
 	changed("session_sticky.history_depth", current.SessionSticky.HistoryDepth, next.SessionSticky.HistoryDepth)

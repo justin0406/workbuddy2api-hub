@@ -38,6 +38,9 @@ type entry struct {
 	lastActive time.Time
 	// lastMirror 上次把这条绑定镜像进 Redis 的时刻（节流用，见 touchMirrorInterval）。
 	lastMirror time.Time
+	// model 最近一次使用该绑定时的模型键（规范化 "cn:x"/"global:x"）。按模型 TTL
+	// 判过期/GC 时用它选对应模型的 TTL；空 = 未知（老绑定/测试），回落全局 TTL。
+	model string
 }
 
 // touchMirrorInterval 绑定镜像的最小间隔：绑定值没变时，Redis 里的 TTL 只需要
@@ -72,7 +75,10 @@ func (e entry) has(uid string) bool {
 // Config 路由依赖；Available 返回"可用账号"（healthy 且未占满在途）的有序 uid 列表，
 // 由 pool.AvailableUIDs 提供。Store 可为 redisstore.Noop（纯内存）。
 type Config struct {
-	TTL        time.Duration
+	TTL time.Duration
+	// TTLFor 按模型返回粘性 TTL（如按模型缓存有效期自动调参）；nil 或返回 <=0
+	// 时回落 TTL。可在运行期经 SetTTLFor 热替换。
+	TTLFor     func(model string) time.Duration
 	GCInterval time.Duration
 	Store      redisstore.Store
 	Available  func() []string
@@ -291,6 +297,36 @@ func (r *Router) Resolve(key string) (string, bool) {
 	return r.ResolveForModel(key, "")
 }
 
+// SetTTLFor 替换按模型 TTL 解析函数（热更新；nil = 回落固定 TTL）。
+func (r *Router) SetTTLFor(fn func(model string) time.Duration) {
+	r.mu.Lock()
+	r.cfg.TTLFor = fn
+	r.mu.Unlock()
+}
+
+// ttlForModel 按模型取 TTL。调用方必须持有 r.mu（读锁或写锁）。
+func (r *Router) ttlForModel(model string) time.Duration {
+	if r.cfg.TTLFor != nil {
+		if d := r.cfg.TTLFor(model); d > 0 {
+			return d
+		}
+	}
+	return r.cfg.TTL
+}
+
+// ModelKey 把粘性路由使用的模型名归一化为 "cn:x" / "global:x"。
+// 裸名按 cn（与 handler 的 resolveModel 默认域一致）；已带合法域前缀的原样返回。
+func ModelKey(model string) string {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if m == "" {
+		return ""
+	}
+	if strings.HasPrefix(m, "cn:") || strings.HasPrefix(m, "global:") {
+		return m
+	}
+	return "cn:" + m
+}
+
 // ResolveForModel 返回会话 key 在该模型上应绑定的账号 uid。
 // 命中且账号在该模型可用 → 滚动 lastActive 并直接返回；否则（绑定号已冷却/占满/
 // 被该模型限流）走重新分配。
@@ -310,10 +346,11 @@ func (r *Router) ResolveForModel(key, model string) (string, bool) {
 	// ── Fast path: RLock 快查 ──────────────────────────────
 	r.mu.RLock()
 	e, found := r.entries[key]
+	ttl := r.ttlForModel(model)
 	r.mu.RUnlock()
-	if found && !expired(e, now, r.cfg.TTL) {
+	if found && !expired(e, now, ttl) {
 		if lead := e.lead(); lead != "" && available[lead] {
-			r.touch(key, lead, now)
+			r.touch(key, lead, now, model)
 			return lead, true
 		}
 		// 首位不可用 → 落入慢路径，按 MRU 历史依次探测其余号（降级回暖号）。
@@ -322,11 +359,12 @@ func (r *Router) ResolveForModel(key, model string) (string, bool) {
 	// ── Slow path: 写锁 re-check 后分配 ────────────────────
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	ttl = r.ttlForModel(model)
 
 	// fallbackUids 非空 = 上一个 entry 的候选全不可用；新选中的号前置、老候选后置保留。
 	var fallbackUids []string
 	// re-check：并发同 key 可能已被其他 goroutine 分配好。
-	if e2, found2 := r.entries[key]; found2 && !expired(e2, now, r.cfg.TTL) {
+	if e2, found2 := r.entries[key]; found2 && !expired(e2, now, ttl) {
 		// 按 MRU 顺序探测历史候选：首位不可用时，后面的号可能还握着这段会话的
 		// 前缀缓存（只是刚才被软冷却/占满）。命中谁就把谁提到首位——原首位留在
 		// 列表里当 fallback，等它恢复后仍可原地复用缓存。
@@ -336,8 +374,8 @@ func (r *Router) ResolveForModel(key, model string) (string, bool) {
 			}
 			promoted := promote(e2.uids, uid)
 			// lastMirror：这次镜像就是最新一次（否则紧随其后的 touch 会再镜像一遍）。
-			r.putEntryLocked(key, entry{uids: promoted, lastActive: now, lastMirror: now})
-			r.cfg.Store.SetBind(key, promoted[0], r.cfg.TTL)
+			r.putEntryLocked(key, entry{uids: promoted, lastActive: now, lastMirror: now, model: model})
+			r.cfg.Store.SetBind(key, promoted[0], ttl)
 			return uid, true
 		}
 		// 全部候选「此刻」都不可用（典型：2~3 个暖号同时 inFlightFull，或一起落在
@@ -387,12 +425,12 @@ func (r *Router) ResolveForModel(key, model string) (string, bool) {
 	if len(fallbackUids) > 0 {
 		next = r.clampDepth(next)
 	}
-	r.putEntryLocked(key, entry{uids: next, lastActive: now, lastMirror: now})
+	r.putEntryLocked(key, entry{uids: next, lastActive: now, lastMirror: now, model: model})
 	// 条数硬上限：插入后按 lastActive 淘汰最旧的（新条目 lastActive 最新，不会被误淘）。
 	for _, k := range r.evictOldestLocked() {
 		r.cfg.Store.DelBind(k)
 	}
-	r.cfg.Store.SetBind(key, uid, r.cfg.TTL)
+	r.cfg.Store.SetBind(key, uid, ttl)
 	return uid, true
 }
 
@@ -466,7 +504,7 @@ func (r *Router) clampDepth(uids []string) []string {
 // 慢路径重分配都可能已改写绑定——无条件回写会把刚解绑的失败号复活、把粘性跟
 // 随的成功号冲回旧号，且镜像进 Redis 后连重启都恢复成错误绑定。uid 不匹配时
 // 放弃本次 touch（以先落地的显式操作为准）。
-func (r *Router) touch(key, uid string, now time.Time) {
+func (r *Router) touch(key, uid string, now time.Time, model string) {
 	r.mu.Lock()
 	e, found := r.entries[key]
 	// CAS 只认"首位"：迟到 touch 携带的是被降级/被替换掉的旧号时，必须整体放弃。
@@ -482,15 +520,17 @@ func (r *Router) touch(key, uid string, now time.Time) {
 	if t.After(e.lastActive) {
 		e.lastActive = t
 	}
+	e.model = model
 	// 绑定值没变：镜像只是给 Redis 续 TTL，按 touchMirrorInterval 节流（#P1）。
 	mirror := e.shouldMirror(t)
 	if mirror {
 		e.lastMirror = t
 	}
 	r.putEntryLocked(key, e)
+	ttl := r.ttlForModel(model)
 	r.mu.Unlock()
 	if mirror {
-		r.cfg.Store.SetBind(key, uid, r.cfg.TTL)
+		r.cfg.Store.SetBind(key, uid, ttl)
 	}
 }
 
@@ -501,6 +541,11 @@ func (r *Router) touch(key, uid string, now time.Time) {
 // uid 已在候选列表内时提升为 MRU 首位而不是重建列表——保住其余暖号，
 // 否则每次成功都退化成单值绑定，刚降级的号就再也回不来了。
 func (r *Router) Bind(key, uid string) {
+	r.BindForModel(key, uid, "")
+}
+
+// BindForModel 与 Bind 相同，但记录本次使用的模型，用于按模型取 TTL。
+func (r *Router) BindForModel(key, uid, model string) {
 	if key == "" || uid == "" {
 		return
 	}
@@ -508,10 +553,12 @@ func (r *Router) Bind(key, uid string) {
 	now := time.Now()
 	r.maybeGC(now)
 	r.mu.Lock()
+	ttl := r.ttlForModel(model)
 	prev, found := r.entries[key]
 	if found && prev.lead() == uid {
 		// 已经是 lead：只滚动时间戳，跳过切片分配 + promote（每请求都会走到这里）。
 		prev.lastActive = now
+		prev.model = model
 		// 绑定值没变：镜像按 touchMirrorInterval 节流（#P1）。
 		mirror := prev.shouldMirror(now)
 		if mirror {
@@ -520,7 +567,7 @@ func (r *Router) Bind(key, uid string) {
 		r.putEntryLocked(key, prev)
 		r.mu.Unlock()
 		if mirror {
-			r.cfg.Store.SetBind(key, uid, r.cfg.TTL)
+			r.cfg.Store.SetBind(key, uid, ttl)
 		}
 		return
 	}
@@ -533,12 +580,12 @@ func (r *Router) Bind(key, uid string) {
 	} else {
 		uids = []string{uid}
 	}
-	r.putEntryLocked(key, entry{uids: uids, lastActive: now, lastMirror: now})
+	r.putEntryLocked(key, entry{uids: uids, lastActive: now, lastMirror: now, model: model})
 	for _, k := range r.evictOldestLocked() {
 		r.cfg.Store.DelBind(k)
 	}
 	r.mu.Unlock()
-	r.cfg.Store.SetBind(key, uid, r.cfg.TTL)
+	r.cfg.Store.SetBind(key, uid, ttl)
 }
 
 // Demote 把 uid 从会话的 MRU 首位降级（后移），但**保留在候选列表里**。
@@ -578,8 +625,9 @@ func (r *Router) Demote(key, uid string) bool {
 		e.lastActive = now
 		r.putEntryLocked(key, e)
 		lead := e.lead()
+		ttl := r.ttlForModel(e.model)
 		r.mu.Unlock()
-		r.cfg.Store.SetBind(key, lead, r.cfg.TTL)
+		r.cfg.Store.SetBind(key, lead, ttl)
 		return true
 	}
 	demoted := make([]string, 0, len(e.uids))
@@ -588,8 +636,9 @@ func (r *Router) Demote(key, uid string) bool {
 	}
 	demoted = append(demoted, uid)
 	// mirror 为假时不记 lastMirror：下一个 touch 会立刻补一次镜像。
-	r.putEntryLocked(key, entry{uids: demoted, lastActive: now, lastMirror: now})
+	r.putEntryLocked(key, entry{uids: demoted, lastActive: now, lastMirror: now, model: e.model})
 	lead := demoted[0]
+	ttl := r.ttlForModel(e.model)
 	// 新首位此刻如果本身也不可用（典型：两个暖号同时进软冷却），就别把它镜像成
 	// "该用的号"——否则 Redis 里存着一个死号，且下一个请求的 Resolve 又会把真正的
 	// 可用号提回首位再写一次，一个请求两次 SetBind，列表在 Redis 里来回抖。
@@ -608,7 +657,7 @@ func (r *Router) Demote(key, uid string) bool {
 	}
 	r.mu.Unlock()
 	if mirror {
-		r.cfg.Store.SetBind(key, lead, r.cfg.TTL)
+		r.cfg.Store.SetBind(key, lead, ttl)
 	}
 	return true
 }
@@ -645,7 +694,7 @@ func (r *Router) gcOnce(now time.Time) int {
 	r.lastGC = now
 	var expiredKeys []string
 	for key, e := range r.entries {
-		if now.Sub(e.lastActive) > r.cfg.TTL {
+		if now.Sub(e.lastActive) > r.ttlForModel(e.model) {
 			expiredKeys = append(expiredKeys, key)
 		}
 	}
