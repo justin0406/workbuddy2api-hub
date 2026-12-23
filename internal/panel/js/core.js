@@ -33,6 +33,7 @@ globalThis.prefSet = prefSet; /* wb-export */
 /* wb-state */ globalThis.proxyLoading = false;
 /* wb-state */ globalThis.proxyEditID = null;
 /* wb-state */ globalThis.proxySettingsDirty = false;
+/* wb-state */ globalThis.proxyRegion = '';
 /* wb-state */ globalThis.theme = localStorage.getItem(LS_THEME) || 'auto';   // auto | light | dark
 /* wb-state */ globalThis.view = 'accounts';
 /* wb-state */ globalThis.overviewData = null;

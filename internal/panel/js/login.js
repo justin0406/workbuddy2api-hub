@@ -19,6 +19,10 @@ function openAdd() {
   $('apiKeyDone').hidden = true; $('apiKeyErr').hidden = true;
   $('btnCopyUrl').hidden = true; $('btnOpenUrl').hidden = true;
   $('addQr').hidden = true; $('addQr').innerHTML = ''; // 上一次的 state 已作废，二维码不留
+  $('addRoute').hidden = true; $('addRoute').textContent = '';
+  if ($('addProxy')) $('addProxy').value = 'auto';
+  fillAddProxyOptions();
+  api('proxies').then(d => { proxyData = d; fillAddProxyOptions(); }).catch(() => {});
   $('btnStartLogin').hidden = false; $('btnStartLogin').disabled = false;
   $('btnAddApiKey').hidden = true;
   stopPoll();
@@ -43,9 +47,11 @@ function startAddLogin() {
   // 站点（官方域表 cn/intl/workbuddy）：面板只传 site，realm 由后端按站点表决定，
   // 避免前端自己维护一份域表。
   const site = (document.querySelector('input[name="addSite"]:checked') || {}).value || 'cn';
+  // 出口：auto = 后端随机挑可用代理；direct = 直连；region:<key> = 按地区分配；其余为指定节点 ID。
+  const proxy = ($('addProxy') && $('addProxy').value) || 'auto';
   $('btnStartLogin').disabled = true;
-  $('addLoad').hidden = false; $('addErr').hidden = true;
-  api('login/start', { method: 'POST', body: JSON.stringify({ site }) }).then(r => {
+  $('addLoad').hidden = false; $('addErr').hidden = true; $('addRoute').hidden = true;
+  api('login/start', { method: 'POST', body: JSON.stringify({ site, proxy }) }).then(r => {
     loginState = r.state;
     loginStartAt = Date.now();
     $('addUrl').textContent = r.url;
@@ -64,6 +70,8 @@ function startAddLogin() {
     }
     $('addPick').hidden = true; // 选域锁定（会话已按该域发起）
     $('addLoad').hidden = true; $('addReady').hidden = false;
+    $('addRoute').hidden = false;
+    $('addRoute').textContent = '本次登录出口：' + (r.proxy || '直连');
     $('btnStartLogin').hidden = true;
     $('btnCopyUrl').hidden = false; $('btnOpenUrl').hidden = false;
     pollFails = 0;
@@ -102,7 +110,8 @@ async function pollLogin() {
       $('addReady').hidden = true;
       $('addDone').hidden = false;
       const warn = r.balance_error ? '；但余额校验失败：' + r.balance_error + '（若持续 401，请在浏览器退出腾讯账号后重登）' : '';
-      $('addDone').textContent = '已添加 ' + remarkText(r.uid, r.nickname || r.uid) + (r.realm === 'global' ? '（国际版）' : '') + (r.credits >= 0 ? ' · 积分 ' + r.credits + (r.credits_total > 0 ? '/' + r.credits_total : '') : '') + '，账号已载入池中' + warn;
+      const via = r.proxy ? ' · 出口 ' + r.proxy : '';
+      $('addDone').textContent = '已添加 ' + remarkText(r.uid, r.nickname || r.uid) + (r.realm === 'global' ? '（国际版）' : '') + (r.credits >= 0 ? ' · 积分 ' + r.credits + (r.credits_total > 0 ? '/' + r.credits_total : '') : '') + via + '，账号已载入池中' + warn;
       invalidatePackages(); // 凭据换新：缓存里的旧 401 行必须作废
       setTimeout(() => { closeAdd(); loadOverview(true); }, 1600);
     }

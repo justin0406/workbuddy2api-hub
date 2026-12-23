@@ -137,7 +137,7 @@
     "response_identity_restore": false,
     "image_format_convert": true,
     "login_bind_proxy": true,
-    "proxy_exit_lookup": false,
+    "proxy_exit_lookup": true,
     "embeddings_enabled": false,
     "embeddings_cache": false,
     "tts_enabled": false,
