@@ -63,13 +63,20 @@ func TestImportPersistenceAndRedaction(t *testing.T) {
 		t.Fatalf("snapshot leaked password: %s", snapshot)
 	}
 	stored, _ := os.ReadFile(path)
-	if !strings.Contains(string(stored), "TOPSECRET") {
-		t.Fatal("blank edit lost stored password")
+	if strings.Contains(string(stored), "TOPSECRET") || strings.Contains(string(stored), "user@") {
+		t.Fatalf("main state file leaked credentials: %s", stored)
+	}
+	creds, ok, err := readProxySecret(path)
+	if err != nil || !ok || creds[results[0].ID].Password != "TOPSECRET" || !creds[results[0].ID].PasswordSet {
+		t.Fatalf("blank edit lost stored password: ok=%v creds=%+v err=%v", ok, creds, err)
 	}
 	reloaded := testManager(t, path)
 	s := reloaded.Snapshot()
 	if len(s.Proxies) != 2 || s.Proxies[0].Name != "Office" || s.Proxies[0].Status != "pending" || s.Bindings["account"].ProxyID != id {
 		t.Fatalf("reload=%+v", s)
+	}
+	if s.Proxies[0].URL != "http://user@localhost:8080" || !s.Proxies[0].PasswordSet {
+		t.Fatalf("reload lost redacted credential metadata: %+v", s.Proxies[0])
 	}
 	if err := m.Delete(id); !errors.Is(err, ErrBound) {
 		t.Fatalf("bound deletion=%v", err)

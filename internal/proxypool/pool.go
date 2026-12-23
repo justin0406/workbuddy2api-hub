@@ -197,9 +197,12 @@ type ImportResult struct {
 }
 
 type Manager struct {
-	mu         sync.Mutex
-	path       string
-	data       disk
+	mu   sync.Mutex
+	path string
+	data disk
+	// mainLegacy 表示磁盘上的主状态文件仍是旧格式（节点 URL 带 userinfo）。
+	// 迁移写成功前一直为 true：期间不能走 WriteKeep，否则旧明文会被轮换进 .bak。
+	mainLegacy bool
 	health     map[string]health
 	generation map[string]uint64
 	checking   map[string]bool
@@ -239,14 +242,50 @@ func New(path string, base *http.Transport, dialer *net.Dialer) (*Manager, error
 		transports: map[string]*http.Transport{}, wake: make(chan struct{}, 1), slots: make(chan struct{}, 8),
 		exit: map[string]ExitInfo{}, firstProbe: make(chan struct{}),
 	}
+	mainLoaded := false
+	hadSecret := false
 	if path != "" {
 		raw, err := safefile.Read(path, nil)
 		if err != nil && !os.IsNotExist(err) {
 			return nil, err
 		}
 		if err == nil {
+			mainLoaded = true
 			if err := json.Unmarshal(raw, &m.data); err != nil {
 				return nil, fmt.Errorf("parse proxy pool: %w", err)
+			}
+			// 旧格式：主文件节点 URL 里带 userinfo。先记下来，校验通过后再迁出凭据。
+			for _, n := range m.data.Nodes {
+				u, perr := url.Parse(strings.TrimSpace(n.URL))
+				if perr == nil && u != nil && u.User != nil {
+					m.mainLegacy = true
+					break
+				}
+			}
+			// 新格式：secret 文件按节点 ID 提供 userinfo；主文件 URL 已无凭据。
+			// 若 secret 缺某个节点（如上次写主文件失败留下的旧主文件），保留主文件 URL 里的
+			// userinfo 作为兼容回落，并在下面的迁移写里补齐。
+			creds, haveSecret, err := readProxySecret(path)
+			if err != nil {
+				return nil, err
+			}
+			hadSecret = haveSecret
+			if haveSecret {
+				for i := range m.data.Nodes {
+					n := &m.data.Nodes[i]
+					c, ok := creds[n.ID]
+					if !ok {
+						continue
+					}
+					u, perr := parseURL(n.URL)
+					if perr != nil {
+						continue // 下面的统一校验会报通用错误，不在这里回显 URL/凭据
+					}
+					if err := applyProxyCredential(u, c); err != nil {
+						return nil, err
+					}
+					n.URL = u.String()
+				}
 			}
 		}
 	}
@@ -270,6 +309,17 @@ func New(path string, base *http.Transport, dialer *net.Dialer) (*Manager, error
 	for _, b := range m.data.Bindings {
 		if err := m.validateBindingLocked(b); err != nil {
 			return nil, err
+		}
+	}
+	if path != "" && mainLoaded {
+		if m.mainLegacy || (!hadSecret && len(credentialsOfDisk(m.data)) > 0) {
+			if err := m.migrateLocked(); err != nil {
+				// 迁移失败不能阻止启动（否则只是文件权限问题就会让旧部署起不来），
+				// 旧主文件保持原样，内存里仍用完整 URL；下一次保存会再试新格式。
+				log.Printf("WARN: [proxypool] 代理凭据迁移到独立文件失败（%v）；主文件保留旧格式，本次以内存态继续运行", err)
+			}
+		} else {
+			m.scrubLegacyBackup()
 		}
 	}
 	return m, nil
@@ -321,19 +371,103 @@ func (m *Manager) commitLocked(d disk) error {
 		return errors.New("proxy pool is closed")
 	}
 	if m.path != "" {
-		raw, err := json.MarshalIndent(d, "", "  ")
-		if err != nil {
-			return err
-		}
-		if err := os.MkdirAll(filepath.Dir(m.path), 0o700); err != nil {
-			return err
-		}
-		if err := safefile.WriteKeep(m.path, raw, 0o600); err != nil {
+		if err := m.persistLocked(d); err != nil {
 			return err
 		}
 	}
 	m.data = d
 	m.signal()
+	return nil
+}
+
+// persistLocked 把主状态与独立凭据文件落盘。主文件只含脱敏后的节点 URL，凭据（含
+// 用户名）写 proxy-pool.secret.json。顺序固定先 secret 后主文件：主文件成功替换前
+// 运行态不更新（commitLocked 只在 nil 返回后才 m.data = d）。
+func (m *Manager) persistLocked(d disk) error {
+	if err := os.MkdirAll(filepath.Dir(m.path), 0o700); err != nil {
+		return err
+	}
+	redacted, err := redactDisk(d)
+	if err != nil {
+		return err
+	}
+	mainRaw, err := json.MarshalIndent(redacted, "", "  ")
+	if err != nil {
+		return err
+	}
+	secretRaw, err := m.encodeProxySecret(credentialsOfDisk(d))
+	if err != nil {
+		return err
+	}
+	secretPath := proxySecretPath(m.path)
+	previousSecret, prevErr := os.ReadFile(secretPath)
+	if prevErr != nil && !os.IsNotExist(prevErr) {
+		return prevErr
+	}
+	if err := safefile.WriteKeep(secretPath, secretRaw, 0o600); err != nil {
+		return err
+	}
+	var mainErr error
+	if m.mainLegacy {
+		// 旧主文件里仍有明文 userinfo：不能走 WriteKeep，否则 keep() 会把带凭据的旧
+		// 主文件轮换进 .bak。先把脱敏后的新状态写成 .bak，再原子替换主文件。
+		if err := safefile.Write(safefile.Bak(m.path), mainRaw, 0o600); err != nil {
+			mainErr = err
+		} else if err := safefile.Write(m.path, mainRaw, 0o600); err != nil {
+			mainErr = err
+		} else {
+			m.mainLegacy = false
+		}
+	} else {
+		mainErr = safefile.WriteKeep(m.path, mainRaw, 0o600)
+	}
+	if mainErr != nil {
+		// 两个文件不是一个原子事务：主文件替换失败时尽量把 secret 回滚到旧内容，避免
+		// 把一次「保存失败」变成只生效了一半的凭据变更。回滚也失败只能告警（数据在
+		// secret 新内容里仍可读，但此时磁盘两侧不一致）。
+		if prevErr == nil {
+			if err := safefile.Write(secretPath, previousSecret, 0o600); err != nil {
+				log.Printf("WARN: [proxypool] 主状态写入失败后回滚凭据文件失败: %v", err)
+			}
+		} else if err := os.Remove(secretPath); err != nil && !os.IsNotExist(err) {
+			log.Printf("WARN: [proxypool] 主状态写入失败后删除新凭据文件失败: %v", err)
+		}
+		return mainErr
+	}
+	m.scrubPlaintextSecretBackup(secretRaw)
+	return nil
+}
+
+// migrateLocked 把旧格式（主文件 URL 带 userinfo）在线迁移成新格式。只由 New 在全部
+// 校验通过后调用；任何一步失败都返回错误且主文件保持旧格式，数据仍在，调用方只记 WARN。
+func (m *Manager) migrateLocked() error {
+	if err := os.MkdirAll(filepath.Dir(m.path), 0o700); err != nil {
+		return err
+	}
+	secretRaw, err := m.encodeProxySecret(credentialsOfDisk(m.data))
+	if err != nil {
+		return err
+	}
+	redacted, err := redactDisk(m.data)
+	if err != nil {
+		return err
+	}
+	mainRaw, err := json.MarshalIndent(redacted, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := safefile.Write(proxySecretPath(m.path), secretRaw, 0o600); err != nil {
+		return err
+	}
+	// 旧主文件的明文不能留在 .bak：直接写入脱敏后的状态，再原子替换主文件。
+	if err := safefile.Write(safefile.Bak(m.path), mainRaw, 0o600); err != nil {
+		return err
+	}
+	if err := safefile.Write(m.path, mainRaw, 0o600); err != nil {
+		return err
+	}
+	m.mainLegacy = false
+	m.scrubPlaintextSecretBackup(secretRaw)
 	return nil
 }
 
@@ -366,6 +500,10 @@ func (m *Manager) Snapshot() Snapshot {
 		}
 		u, _ := parseURL(n.URL)
 		passwordSet := false
+		// View.URL 和此前一样只去掉密码、保留用户名：面板用它回填编辑框，空密码提交时
+		// Update 靠 URL 里的用户名识别「保留原密码」；把用户名也从 View 抹掉会改坏这个
+		// 既有交互（以及「从 URL 删掉用户名 = 移除认证」的语义）。磁盘上的主状态文件
+		// 则连用户名一起外置到 secret 文件（见 credentials.go）。
 		if u.User != nil {
 			_, passwordSet = u.User.Password()
 			u.User = url.User(u.User.Username())
