@@ -18,12 +18,10 @@
 
 ---
 
-> **血缘**：本仓是 `Sliverkiss/workbuddy2api`（已删库）→ `linguo2625469/workbuddy2api-panel`（2026-10-21 停更）→ `misakano7545/workbuddy2api-panel`（活跃延续）→ **本仓** 的第四棒；同时融合了 [niyouqianma/workbuddy2api-hub](https://github.com/niyouqianma/workbuddy2api-hub)（Python 血脉）的三个独门能力：**剩余配额窗口预测降权**、**出站头逐路径审计纪律**、**发布校验和 / OpenWrt ipk 发布矩阵**。完整的双仓对决与移植取舍见 LICENSE 血缘链与 [docs/audit/](docs/audit/)。
+> **血缘**：本仓是 `Sliverkiss/workbuddy2api`（已删库）→ `linguo2625469/workbuddy2api-panel`（2026-10-21 停更）→ `misakano7545/workbuddy2api-panel`（活跃延续）→ **本仓** 的第四棒；同时融合了 [niyouqianma/workbuddy2api-hub](https://github.com/niyouqianma/workbuddy2api-hub)（Python 血脉）的三个独门能力：**剩余配额窗口预测降权**、**出站头逐路径审计纪律**、**发布校验和 / OpenWrt ipk 发布矩阵**。完整的双仓对决与移植取舍见 LICENSE 血缘链。
 >
 > 感谢 Sliverkiss / linguo2625469 / misakano7545 / niyouqianma 四位维护者——没有这条互相借鉴的链路，就没有本仓。
 >
-> [English](README.en.md)
-
 > [!IMPORTANT]
 > **风险自评（如实）**：本仓是**非官方**网关；源头仓库已删库、直接上游已停更，**每一环都没有官方支持与后续保障**。上游（腾讯）自 2026-10-23 起持续收紧对非官方客户端的识别与拦截——**通道可能随时不可用，账号风控/封禁由使用者自行承担**。本仓维护者精力有限，更新随缘、响应不定，不构成任何 SLA。
 >
@@ -600,7 +598,6 @@ DMG 未公证，首次打开需要右键 →「打开」。
 | **主备入口自动切换** | `internal/upstream/hosts.go`：连接层失败按 host 标记 5 分钟，chatBase/billingBase 自动改走备源（CN 缺省 = 官方 NetworkFailover 的 copilot.tencent.com）；`upstream.httpdns_url` 可选 HTTPDNS 兜底直拨（借鉴 yreidev 血脉）。另加 `cn.billing_fallback`（默认空 = 关）：CN billing 主域回 **401 + session 失效** 时依次换同族官方域重试（凭证会发到备用主机，所以不替运维默认打开）；显式 `cn.billing_base` 时强制清空候选 |
 | **面板口令分离** | `-set-panel-password` 交互式写 PBKDF2 信封（stdlib `crypto/pbkdf2`，修正 Python 血脉无盐 SHA-256 的不足）；IP 滑窗限速 + 已验证 token 内存摘要缓存 |
 | **OpenWrt ipk 发布** | `scripts/pack_ipk.py`（纯 Python ar/tar，BSD/GNU ar 兼容）出 unified ipk，procd 托管 + conffiles 保护配置；release 附 sha256sums.txt |
-| **审计与复盘制度** | `docs/audit/`：出站头逐路径审计（证据分级：参考线索 ≠ 逐字节验证）+ 事故复盘索引（每场事故必须留下一行代码或一条测试）+ 11-128 渠道校验排障手册 |
 | **一键部署** | `scripts/quick-deploy.sh`：Docker compose 一键起（卷路径与仓内真实 compose 对齐），公网模式内置面板口令/TLS 提醒 |
 | **响应身份还原** | `internal/upstream/identity_restore.go`：出站把品牌词改成 `DeepSeekRuntime`（`sanitize_brand_scope`），回包/思考里的这个名字再还原成 `DeepSeek Harness`，让客户端看到的身份与出站改写严格互逆。流式按字节分片还原（规则跨帧也不会漏字），URL/域名/文件路径/代码标识符里的同名字串不动。`features.response_identity_restore` 默认关，热生效 |
 
@@ -608,5 +605,5 @@ DMG 未公证，首次打开需要右键 →「打开」。
 
 - **非官方网关**：使用腾讯 CodeBuddy / WorkBuddy 账号作为上游，官方不提供 OpenAI 形态的开放 API。**仅限本人授权账号、本机 / 私有环境测试**；不要使用主账号，不要共享账号，不要用于商业转售。
 - **账号风险自担**：因使用非官方客户端造成的风控、限流或封禁，由使用者自行承担（上游自 2026-10-23 起持续收紧识别）。
-- **凭证不出本机**：运行时读取的账号凭证只保存在本机 `auths/` 目录，落盘走 AES-256-GCM 信封；本仓无任何凭证上报/遥测端点（`docs/audit/` 的审计口径同样覆盖这一条）。若怀疑泄漏：立即关闭公网暴露 → 联系官方吊销全部 OAuth/设备授权 → 确认旧 token 返回 401 后再重新授权。
+- **凭证不出本机**：运行时读取的账号凭证只保存在本机 `auths/` 目录，落盘走 AES-256-GCM 信封；本仓无任何凭证上报/遥测端点。若怀疑泄漏：立即关闭公网暴露 → 联系官方吊销全部 OAuth/设备授权 → 确认旧 token 返回 401 后再重新授权。
 - **公开部署三件套**：改掉默认 `api_key`、`-set-panel-password` 设面板口令、前置 TLS 反代。
