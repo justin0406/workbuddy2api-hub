@@ -1705,23 +1705,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	poolQuotaPair := func(to string) bool {
 		return curModel == "deepseek-v4.1-flash" && to == "deepseek-v4-flash"
 	}
-	// fallbackTried 按账号记录本请求**已试过的降级目标**，防 A→B→A 循环。
-	// 不能全局一张表：A 在 M 上 6004 后把 T1/T2 都试过，B 在 M 上再 6004 时
-	// 如果共用这张表，B 会跳过全部备用模型。key 为空串表示“还没选中账号”的
+	// 轮转状态集中到 rotateState（见 rotate_state.go）：已试账号 tried、已试降级
+	// 目标 fallbackTried / activeFallbackTried、pinUID / paramInvalidRetryUID、
+	// 先换号预算、上游尝试硬闸与退避序号都由 rot 持有。fallbackTried 按账号记录
+	// 本请求**已试过的降级目标**，防 A→B→A 循环；key 为空串表示“还没选中账号”的
 	// 预检查/无号 fallback 路径。
-	fallbackTried := map[string]map[string]bool{}
-	fallbackTriedFor := func(uid string) map[string]bool {
-		m := fallbackTried[uid]
-		if m == nil {
-			m = map[string]bool{}
-			fallbackTried[uid] = m
-		}
-		return m
-	}
-	// activeFallbackTried 指向“当前正在尝试的账号”的去重表：选中账号后切到该
-	// 账号的表；还没选号（本地预检查）或暂时选不到号时沿用上一张表。这样既不会
-	// 让 A 试过的备用模型挡住 B，也不会在 6004 多级降级里 A→B→A 打转。
-	activeFallbackTried := fallbackTriedFor("")
+	rot := newRotateState(h.cfg.MaxRotate)
 	// fallbackTo 返回**原请求模型** bareModel 的等价模型（未配置 / 已试过 / 自指 → 空）。
 	// 链必须锚在 bareModel，而不是 curModel：多级降级后 curModel 已经是链上的目标，
 	// 再拿它查链会查不到（目标模型通常没有自己的链），于是“先换模型”走完一级就原地
@@ -1734,7 +1723,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				return ""
 			}
 		}
-		tried := activeFallbackTried
+		tried := rot.activeFallbackTried
 		// 当前模型也算“已经走过”：B 第一次在 m2 上 6004 时，B 的去重表是空的，
 		// 链的第一项正好是 m2；只有把 m2 放进查询用的临时表，NextChainTarget
 		// 才会继续返回 m3，而不是被 to == curModel 判空后误以为链已走完。
@@ -1802,7 +1791,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if to == "" {
 			return false
 		}
-		activeFallbackTried[to] = true
+		rot.markFallbackTried(to)
 		// 这里不打日志：三个调用点的措辞不一样（6004 冷却、无号可接、本地配额降级），
 		// 各自打自己的那行，免得这里写死一种原因把别的场景说错。
 		return setOutboundModel(to)
@@ -1948,7 +1937,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 显式意图（本地配额吃紧就换模型），跟上游有没有 6004 无关；套上去会让
 				// 「本地配额超了但还没人撞过 6004」的部署彻底不降级，等于把这条链关掉。
 				for hop := 0; hop < modelLimitDegradeHops; hop++ {
-					if d.Target == "" || activeFallbackTried[d.Target] ||
+					if d.Target == "" || rot.activeFallbackTried[d.Target] ||
 						!h.allowedModel(realm, d.Target) || h.hiddenModel(realm, d.Target) {
 						break
 					}
@@ -1966,15 +1955,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	tried := map[string]map[string]bool{}
-	triedFor := func(model string) map[string]bool {
-		m := tried[model]
-		if m == nil {
-			m = map[string]bool{}
-			tried[model] = m
-		}
-		return m
-	}
+	// tried（model -> 已试账号集合）由 rotateState 持有，用 rot.triedFor / markTried /
+	// untry / isTried 访问（见 rotate_state.go）。
 	var lastErr error
 	// modelBlock 记录本次是否因「模型级冷却」而选不到号（下方 acct==nil 分支填充）。
 	// 默认零值 Blocked=false = 按既有的"没有可用账号"口径报错。
@@ -1991,16 +1973,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	queueWaited := false
 	// slotWaited 本次请求是否已经为「号都在途占满」等过一轮名额（issue #117）。
 	slotWaited := false
-	// paramInvalidRetried 本次请求是否已为 11133（模型供应商拒绝参数）同号重试过一次。
-	// 11133 的既定口径是请求级 fail-fast（同 body 换号也拒），但线上实测它也会偶发：
-	// 2026-12-18 postlook-client 会话 13:46:17 被 11133 拒，19s 后下一轮（236K 前缀与
-	// 3 张图完全相同）就成功了，且上游拒前已烧 7.4s（不像参数校验的秒拒）。故给一次
-	// 同号重试（保住账号级前缀缓存，不换号不罚号、不占 MaxRotate 槽位），仍 11133
-	// 才按原样 400 透传。
-	paramInvalidRetried := false
-	// paramInvalidRetryUID 非空 = 下一轮要钉死用这个账号重试（11133 偶发重试：同号才能
-	// 保住账号级前缀缓存，换号就是几十万 token 的全量 miss）。
-	paramInvalidRetryUID := ""
+	// 11133 偶发重试的一次性状态（paramInvalidRetried / paramInvalidRetryUID）由
+	// rotateState 持有。11133 的既定口径是请求级 fail-fast（同 body 换号也拒），
+	// 但线上实测它也会偶发：2026-12-18 postlook-client 会话 13:46:17 被 11133 拒，
+	// 19s 后下一轮（236K 前缀与 3 张图完全相同）就成功了，且上游拒前已烧 7.4s
+	// （不像参数校验的秒拒）。故给一次同号重试（保住账号级前缀缓存，不换号不罚号、
+	// 不占 MaxRotate 槽位），仍 11133 才按原样 400 透传。
 	// afterToolsApplied 本次请求是否已做过 11153 修复（工具结果与尾部 user 之间
 	// 插空 assistant，见 upstream/aftertools.go）。只做一次：形态修过仍被拒就是
 	// 同一形态的确定性拒绝，重复插只会改坏历史。
@@ -2372,8 +2350,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		chatMeta.RootRequestID = session.RequestIDForKey("root:" + sessKey)
 	}
 
-	accountTries := 0
-	accountBudgetSpent := false
 	tryPoolQuotaFallback := func(to string) bool {
 		if !poolQuotaPair(to) || !modelBlockAllQuota(h.cfg.Pool.ModelBlockedForRealm(curModel, realm)) {
 			return false
@@ -2381,7 +2357,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		log.Printf("model fallback: %s -> %s (all accounts model quota limited, realm=%s)", curModel, to, realm)
 		applyFallback(to)
 		st.modelEff = to
-		clear(tried)
+		rot.clearTried()
 		resolveSticky()
 		return true
 	}
@@ -2389,7 +2365,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// **同账号换模型**（换模型比换号代价小）；旧实现只 releaseHeld 后 continue，下一轮
 	// 靠普通轮换重新选号，非粘性请求可能直接落到另一个号上，降级链与 tried 归属都会错。
 	// 下一轮优先它；选不到（新模型上冷却/占满/域不符）才回落到粘性/普通轮换。消费即清。
-	pinUID := ""
+	// pinUID 由 rotateState 持有（rot.pinUID / takePinUID）。
 	// settleModelRateLimit 统一处置 6004（模型级限流）之后的路由决策。
 	//
 	// 为什么必须共用：同一个上游错误有两种信封——HTTP ≥400，以及「HTTP 200 + 首帧
@@ -2401,7 +2377,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 调用方职责：已完成 applyErrorPolicy（按本轮**实际出站模型**罚号/记冷却）与
 	// lastErr 赋值。本函数只回答「下一步怎么办」，返回 true 表示本轮已重排，
 	// 调用方应 i--; continue（重排不消耗 MaxRotate）。
-	settleModelRateLimit := func(a *auth.Auth, payload string, retryAfter time.Duration, order string, budget int) bool {
+	settleModelRateLimit := func(a *auth.Auth, payload string, retryAfter time.Duration, order string) bool {
 		// 上游重置时刻回写本地额度账本：本地 24h 窗口与上游冷却窗口不一定同长，
 		// 短冷却结束后旧账本会把已恢复的号继续挡住。记录后 Build 从 resetAt 起算。
 		if tr := h.cfg.ModelLimits; tr != nil {
@@ -2436,9 +2412,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 						st.modelEff = to
 						// 同账号重试：把该账号从（新模型的）tried 移除，并用 pinUID 保证
 						// 下一轮先试回同一个号——否则「先换模型」会退化成随机换号。
-						delete(triedFor(curModel), a.UID)
+						rot.untry(a.UID, curModel)
 						releaseHeld()
-						pinUID = a.UID
+						rot.pinUID = a.UID
 						log.Printf("model fallback: %s -> %s (6004 model rate limit, model-first, uid=%s)", from, to, a.UID)
 						return true
 					}
@@ -2466,14 +2442,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if to := fallbackTo(); to != "" && tryPoolQuotaFallback(to) {
 			return true
 		}
-		accountTries++
-		log.Printf("model rate limit: %s (6004, account-first, uid=%s, account_try=%d/%d)", from, a.UID, accountTries, budget)
-		if accountTries >= budget {
-			// 预算用完也必须再进一轮：让 acct==nil 的 fallback/429 分支有机会执行。
-			// 否则最后一个号 6004 会直接退出 for 循环，备用模型永远走不到。
-			// accountBudgetSpent 会阻止下一轮再选新号。
-			accountBudgetSpent = true
-		}
+		// 预算用完也必须再进一轮：让 acct==nil 的 fallback/429 分支有机会执行。
+		// 否则最后一个号 6004 会直接退出 for 循环，备用模型永远走不到。
+		// bumpAccountTry 会置 accountBudgetSpent，阻止下一轮再选新号。
+		tries := rot.bumpAccountTry()
+		log.Printf("model rate limit: %s (6004, account-first, uid=%s, account_try=%d/%d)", from, a.UID, tries, rot.accountBudget)
 		return true
 	}
 	// 11115 降额重试只做一次（每请求）：同一份 body 只压一次 max_tokens 才有意义，
@@ -2481,28 +2454,22 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	promptTooLongRetried := false
 	// 轮转硬闸（P1）：for 条件里的 i 会被十几处 i-- 退回（重排/等待不占槽位），
 	// 循环真正的终止条件退化成「账号被试完」，退避也因 i 不前进而恒回落 500ms。
-	// 下面两个闸门与 i 无关，任一到点即 break 走末端错误：
+	// 下面两个闸门与 i 无关，任一到点即 break 走末端错误（状态与判定都在
+	// rotateState：upstreamTries / maxUpstreamTries / rotateStarted /
+	// hardGateTripped；退避序号 rotateStep 也在那边，独立于 i）：
 	//   - upstreamTries：本请求真实发出的上游调用总数（含同号重试/降级链/救援重发）；
 	//   - rotateStarted：轮转的墙钟预算（单次上游调用本身仍只受首字节超时约束，不被打断）。
-	upstreamTries := 0
-	maxUpstreamTries := h.cfg.MaxRotate + rotateTryBudgetExtra
-	rotateStarted := time.Now()
-	// 退避阶梯用独立序号：i 不前进时 backoffAfter(i) 恒为基数（500ms），指数退避失效。
-	rotateStep := 0
-	nextBackoff := func() bool {
-		n := rotateStep
-		rotateStep++
-		return rotateBackoff(n, r.Context())
-	}
+	// 墙钟起点必须在进入循环前、与原实现同一位置记下（前面本地校验的耗时不入预算）。
+	rot.markStart(time.Now())
 	// chatStreamTry 与直接调用等价，只多记一次上游尝试计数（硬闸用）。
 	chatStreamTry := func(acct *auth.Auth, body []byte, ip string, meta upstream.ChatMeta, timing *upstream.ChatTiming) (io.ReadCloser, int, []byte, error) {
-		upstreamTries++
+		rot.bumpUpstreamTry()
 		return h.cfg.Upstream.ChatStreamContext(r.Context(), acct, body, ip, meta, timing)
 	}
 	for i := 0; i < h.cfg.MaxRotate; i++ {
-		if upstreamTries >= maxUpstreamTries || time.Since(rotateStarted) >= rotateWallBudget {
+		if rot.hardGateTripped(time.Now()) {
 			log.Printf("WARN: [server] rotate hard gate: tries=%d/%d elapsed=%s model=%s -> terminal error",
-				upstreamTries, maxUpstreamTries, time.Since(rotateStarted).Round(time.Millisecond), bareModel)
+				rot.upstreamTries, rot.maxUpstreamTries, time.Since(rot.rotateStarted).Round(time.Millisecond), bareModel)
 			break
 		}
 		// 上一轮降级改的是顶层 model：进入本轮先把待定改写落到 body（无待定时零开销），
@@ -2514,47 +2481,42 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		limitOrder := ratelimit.OrderAccountFirst
 		var quotaExcluded map[string]bool
 		// 先换号的换号预算：0 配置语义 = 当前模型可路由账号数，不额外封顶。
-		// 未装配限流 tracker 时退回旧的 MaxRotate 预算。
-		accountBudget := h.cfg.MaxRotate
+		// 未装配限流 tracker 时退回旧的 MaxRotate 预算。预算与计数在 rotateState。
+		rot.setAccountBudget(h.cfg.MaxRotate)
 		if tr := h.cfg.ModelLimits; tr != nil {
 			limitOrder = tr.LimitOrder(realm, bareModel)
 			quotaExcluded = tr.ExcludedAccounts(realm, curModel)
 			if n := tr.RoutableAccounts(realm, curModel); n > 0 {
-				accountBudget = n
+				rot.setAccountBudget(n)
 			}
 		}
-		if accountBudget <= 0 {
-			accountBudget = 1
-		}
 		// 选号：粘性号优先（PickByUIDForModel 已校验该模型可用性 + 在途未满），否则普通轮换。
-		// 先换号预算用完时 accountBudgetSpent=true：下一轮不再选新号，只走
+		// 先换号预算用完时 rot.accountBudgetSpent=true：下一轮不再选新号，只走
 		// acct==nil 的 fallback/429 出口。这保证「最后一个号 6004」也能进入备用模型，
 		// 不会因为 for i < MaxRotate 的条件先退出循环。
 		var acct *auth.Auth
 		// 11133 偶发重试：钉死同号（不走 sticky / tried 路径）。该号若已不可用
 		// （冷却 / 在途占满 / 模型限额）→ PickByUIDForModel 返回 nil，下面照常回落常规选号。
-		paramInvalidRetryPinned := paramInvalidRetryUID != ""
+		paramInvalidRetryUID, paramInvalidRetryPinned := rot.takeParamInvalidRetry()
 		if paramInvalidRetryPinned {
 			acct = h.cfg.Pool.PickByUIDForModel(paramInvalidRetryUID, curModel)
-			paramInvalidRetryUID = ""
 			if acct != nil && realm != "" && acct.Realm() != realm {
 				acct = nil
 			}
 		}
 		// model_first 降级后必须回到同一个号（同账号换模型）：pinUID 是一次性提示，
 		// 选不到（新模型上冷却/占满/域不符）才回落到粘性/普通轮换。
-		if !paramInvalidRetryPinned && !accountBudgetSpent && pinUID != "" {
-			pin := pinUID
-			pinUID = ""
+		if !paramInvalidRetryPinned && !rot.accountBudgetSpent && rot.pinUID != "" {
+			pin := rot.takePinUID()
 			// 本地配额是选号前判据，pin 也不能绕过：号在目标模型上已到线时，
 			// 回到它身上只会立刻撞 429（还会把降级链误当成走通）。
-			if !quotaExcluded[pin] && !triedFor(curModel)[pin] {
+			if !quotaExcluded[pin] && !rot.isTried(pin, curModel) {
 				if acct = h.cfg.Pool.PickByUIDForModel(pin, curModel); acct != nil && realm != "" && acct.Realm() != realm {
 					acct = nil
 				}
 			}
 		}
-		if !paramInvalidRetryPinned && !accountBudgetSpent && acct == nil && stickyUID != "" {
+		if !paramInvalidRetryPinned && !rot.accountBudgetSpent && acct == nil && stickyUID != "" {
 			// 本地配额是选号前判据：粘性号到线也必须让路，不能因为「粘性」绕过。
 			// ★这里用 Unbind 而不是 Demote：配额是按天（到 reset 才恢复）的结构性
 			// 不可用，到 reset 时前缀缓存早已过期，「保留暖号」收益接近零，却会长期
@@ -2565,23 +2527,23 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			} else {
 				acct = h.cfg.Pool.PickByUIDForModel(stickyUID, curModel)
 			}
-			if !accountBudgetSpent && (acct == nil || (realm != "" && acct.Realm() != realm)) {
+			if !rot.accountBudgetSpent && (acct == nil || (realm != "" && acct.Realm() != realm)) {
 				// 粘性号在当前模型不可用（冷却/占满/该模型被 6004 限额）或 realm 不符 → 解绑，
 				// 本次回落普通轮换。
 				demoteSticky()
 				acct = nil
 			}
 		}
-		if acct == nil && !accountBudgetSpent {
+		if acct == nil && !rot.accountBudgetSpent {
 			// 模型感知 + realm 感知选号：模型非空时启用 6004 模型级冷却豁免
 			// （healthyForModel），realm 谓词过滤跨域账号。
 			//
 			// 本地配额到线的账号在**选号前**排除：不先选中再 429，因此不消耗
 			// MaxRotate/换号预算；全满时 pick 返回 nil，走 fallback/429。
-			pickSkip := triedFor(curModel)
+			pickSkip := rot.triedFor(curModel)
 			if len(quotaExcluded) > 0 {
 				pickSkip = make(map[string]bool, len(pickSkip)+len(quotaExcluded))
-				for uid := range triedFor(curModel) {
+				for uid := range rot.triedFor(curModel) {
 					pickSkip[uid] = true
 				}
 				for uid := range quotaExcluded {
@@ -2593,7 +2555,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if acct != nil {
 			// 去重表跟着当前账号走：A 试过的降级目标不能挡住 B；同一账号内
 			// A→B→A 仍会被这张表拦住。
-			activeFallbackTried = fallbackTriedFor(acct.UID)
+			rot.setActiveAccount(acct.UID)
 		}
 		if acct == nil {
 			// ⭐ 模型降级兜底（20261021 补的真实缺口）：全池该模型都处于 6004 冷却时，
@@ -2611,8 +2573,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					st.modelEff = to
 					resolveSticky()
 					// 新模型有自己的一张 tried 表；原模型上试过的账号不会带过去。
-					accountTries = 0
-					accountBudgetSpent = false
+					rot.resetAccountTries()
 					i-- // fallback 不消耗 MaxRotate：下一轮要能真正选到新模型
 					continue
 				}
@@ -2627,8 +2588,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					st.modelEff = bareModel
 					// M 自己的 tried 表仍保留：M 上已 6004 的号不会重试；
 					// 链尾模型上试过的号也不会污染 M。
-					accountTries = 0
-					accountBudgetSpent = false
+					rot.resetAccountTries()
 					i-- // fallback 不消耗 MaxRotate：下一轮要能真正选到新模型
 					continue
 				}
@@ -2723,7 +2683,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 在这里取一次快照，供下方错误构造区分；按 realm 统计，否则另一域的
 			// 健康号会把「本域全被模型级冷却挡住」掩盖成还有号可服务。
 			modelBlock = h.cfg.Pool.ModelBlockedForRealm(curModel, realm)
-			noPick = h.cfg.Pool.NoPickForRealm(curModel, realm, triedFor(curModel))
+			noPick = h.cfg.Pool.NoPickForRealm(curModel, realm, rot.triedFor(curModel))
 			noPickFailed = true
 			break
 		}
@@ -2731,7 +2691,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 同步昵称：请求流水行只写 uid8 时无法直观看是哪一号，昵称随本次选号带入日志行。
 		st.nick = acct.Nickname
 		st.realm = acct.Realm()
-		triedFor(curModel)[acct.UID] = true
+		rot.markTried(acct.UID, curModel)
 
 		// 占用在途名额：Pick 已跳过满额账号，此处 CAS 兜底并发抢名额的竞态。
 		// 预扣 TPM：按 body 字节粗估 prompt token（字节/4），让在途请求也占额度；
@@ -2742,7 +2702,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if stickyUID != "" && acct.UID == stickyUID {
 				demoteSticky()
 			}
-			if !nextBackoff() {
+			if !rot.nextBackoff(r.Context()) {
 				// 客户端已断连：换号重试无意义，终止轮转走末端错误透传。
 				break
 			}
@@ -2779,7 +2739,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 						h.cfg.Pool.NoteError(acct.UID)
 					}
 					fail(acct.UID)
-					if !nextBackoff() {
+					if !rot.nextBackoff(r.Context()) {
 						break // ctx 取消：终止轮转（refresh 失败换号退避）
 					}
 					continue
@@ -2933,7 +2893,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					body = fixed
 					afterToolsApplied = true
 					upstream.RememberAfterTools(bareModel)
-					delete(triedFor(curModel), acct.UID)
+					rot.untry(acct.UID, curModel)
 					failKeepBinding(acct.UID)
 					log.Printf("WARN: [server] 11153 acct=%s model=%s: inserted empty assistant between tool result and user message, retry once",
 						logfmt.Label(acct.UID, acct.Nickname), bareModel)
@@ -2971,7 +2931,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				lastErr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody), RetryAfter: uerr.RetryAfter}
 				// 路由决策交给与首帧否决共用的 settleModelRateLimit：先换号/先换模型、
 				// v4.1→v4 全池改道、重置时刻回写本地账本，两份信封同一套口径。
-				settleModelRateLimit(acct, string(respBody), uerr.RetryAfter, limitOrder, accountBudget)
+				settleModelRateLimit(acct, string(respBody), uerr.RetryAfter, limitOrder)
 				i--
 				continue
 			}
@@ -2980,7 +2940,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 每一层都只在本来就会失败的请求上多花一次上游调用，正常流量零影响。
 			// 内容问题非账号问题：applyErrorPolicy 不罚账号（见 ErrContentBlocked 分支）。
 			if kind == upstream.ErrContentBlocked && rescueBlocked() {
-				delete(triedFor(curModel), acct.UID)
+				rot.untry(acct.UID, curModel)
 				releaseHeld()
 				i--
 				continue
@@ -3083,13 +3043,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 							break // 客户端已断连：不必再等
 						}
 						queueWaited = true
-						delete(triedFor(curModel), acct.UID) // 排队不是账号过错：等完允许再试同一个号
-						i--                                  // 等待不算一次换号：槽位留给真正的尝试
+						rot.untry(acct.UID, curModel) // 排队不是账号过错：等完允许再试同一个号
+						i--                           // 等待不算一次换号：槽位留给真正的尝试
 						continue
 					}
 					break
 				}
-				if !nextBackoff() {
+				if !rot.nextBackoff(r.Context()) {
 					break // ctx 取消：终止轮转（排队满载换号退避）
 				}
 				continue
@@ -3125,17 +3085,17 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 「全号轮转同样被拒」；11151 的空段本该在出站前就补掉，走到这里是兜底；
 			// 11102 见 issue #280：模型 id 不存在时三个号 4.1s 一字不差）
 			if kind == upstream.ErrBadParams || kind == upstream.ErrModelParamInvalid || kind == upstream.ErrEmptyContent || kind == upstream.ErrModelMissing {
-				// 11133 偶发：同号重试一次（见 paramInvalidRetried 注释）。
-				if kind == upstream.ErrModelParamInvalid && upstream.IsModelParamInvalid(string(respBody)) && !paramInvalidRetried {
-					paramInvalidRetried = true
+				// 11133 偶发：同号重试一次（见 rotateState.paramInvalidRetried 注释）。
+				if kind == upstream.ErrModelParamInvalid && upstream.IsModelParamInvalid(string(respBody)) && !rot.paramInvalidRetried {
+					rot.paramInvalidRetried = true
 					log.Printf("retry: model=%s acct=%s upstream 11133 model_param_invalid（疑似偶发），%s 后同号重试一次",
 						bareModel, acct.UID, paramInvalidRetryWait)
 					if !sleepCtx(r.Context(), paramInvalidRetryWait) {
 						break // 客户端已断连：不必再试
 					}
 					failKeepBinding(acct.UID)
-					paramInvalidRetryUID = acct.UID // 下一轮钉死同号（保住前缀缓存）
-					i--                             // 重试不消耗 MaxRotate 槽位
+					rot.paramInvalidRetryUID = acct.UID // 下一轮钉死同号（保住前缀缓存）
+					i--                                 // 重试不消耗 MaxRotate 槽位
 					continue
 				}
 				code, fallback := "bad_params", "chat request body was rejected by upstream"
@@ -3196,7 +3156,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if kind == upstream.ErrWafBlock && h.wafIP.noteWaf(acct.UID) {
 				break
 			}
-			if !nextBackoff() {
+			if !rot.nextBackoff(r.Context()) {
 				break // ctx 取消：终止轮转（分类错误换号退避）
 			}
 			continue
@@ -3325,7 +3285,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					// 抢救阶梯（拆分/下移 system、最后整段改写）仍可重发。此前这里
 					// 直接 forget + 400，同样的误报在流式请求上就没有第二次机会。
 					if rescueBlocked() {
-						delete(triedFor(curModel), acct.UID)
+						rot.untry(acct.UID, curModel)
 						releaseHeld()
 						i--
 						continue
@@ -3367,7 +3327,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					}
 					if kind == upstream.ErrSoftRate && upstream.IsModelRateLimit(hv.Payload) &&
 						!upstream.IsModelBusy(hv.Payload) &&
-						settleModelRateLimit(acct, hv.Payload, 0, limitOrder, accountBudget) {
+						settleModelRateLimit(acct, hv.Payload, 0, limitOrder) {
 						i--
 						continue
 					}
@@ -3392,7 +3352,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 						break
 					}
 				}
-				if !nextBackoff() {
+				if !rot.nextBackoff(r.Context()) {
 					break // ctx 取消：终止轮转（首帧否决换号退避）
 				}
 				continue
@@ -3663,7 +3623,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					}
 					if kind == upstream.ErrSoftRate && upstream.IsModelRateLimit(fe.Payload) &&
 						!upstream.IsModelBusy(fe.Payload) &&
-						settleModelRateLimit(acct, fe.Payload, 0, limitOrder, accountBudget) {
+						settleModelRateLimit(acct, fe.Payload, 0, limitOrder) {
 						i--
 						continue
 					}
@@ -3675,7 +3635,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					if h.noteRestriction(acct, kind, fe.Payload) {
 						break
 					}
-					if !nextBackoff() {
+					if !rot.nextBackoff(r.Context()) {
 						break // ctx 取消：终止轮转（流内错误帧换号退避）
 					}
 					continue
@@ -3684,7 +3644,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				fail(acct.UID)
 				log.Printf("WARN: [server] pseudo-stream acct=%s model=%s: 聚合失败（客户端零内容）换号: %s",
 					logfmt.Label(acct.UID, acct.Nickname), bareModel, logfmt.Truncate(aerr.Error(), 200))
-				if !nextBackoff() {
+				if !rot.nextBackoff(r.Context()) {
 					break
 				}
 				continue
@@ -3697,7 +3657,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				fail(acct.UID)
 				log.Printf("WARN: [server] pseudo-stream acct=%s model=%s: 空完成（零正文/零工具）换号",
 					logfmt.Label(acct.UID, acct.Nickname), bareModel)
-				if !nextBackoff() {
+				if !rot.nextBackoff(r.Context()) {
 					break
 				}
 				continue
@@ -3779,7 +3739,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					}
 					if kind == upstream.ErrSoftRate && upstream.IsModelRateLimit(fe.Payload) &&
 						!upstream.IsModelBusy(fe.Payload) &&
-						settleModelRateLimit(acct, fe.Payload, 0, limitOrder, accountBudget) {
+						settleModelRateLimit(acct, fe.Payload, 0, limitOrder) {
 						i--
 						continue
 					}
@@ -3791,7 +3751,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					if h.noteRestriction(acct, kind, fe.Payload) {
 						break
 					}
-					if !nextBackoff() {
+					if !rot.nextBackoff(r.Context()) {
 						break // ctx 取消：终止轮转（流内错误帧换号退避）
 					}
 					continue
