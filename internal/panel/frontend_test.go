@@ -1380,6 +1380,20 @@ assert.equal(els.glV.textContent, '500');
 assert.equal(els.glE.textContent, '7日内到期 0');
 assert.equal(els.glE.className, 'rexp');
 
+// 已禁用账号（含冻结到期桶/余额/不限量标记）不进入顶部汇总；已暂停账号照常计入。
+const filtered = ctx.sum([
+  { realm: 'cn', credits: 100, credits_expiry_buckets: [{ date: '2026-12-06', remain: 10 }] },
+  { realm: 'cn', paused: true, credits: 50, credits_expiry_buckets: [{ date: '2026-12-06', remain: 5 }] },
+  { realm: 'cn', disabled: true, credits: 999, credits_total: -1, credits_expiry_buckets: [{ date: '2026-12-05', remain: 322 }] },
+], nowMs);
+assert.equal(filtered.cn.count, 2);
+assert.equal(filtered.cn.rem, 150);
+assert.equal(filtered.cn.unlimited, 0);
+assert.equal(filtered.cn.exp7, 15);
+assert.equal(filtered.cn.earliestDate, '2026-12-06');
+assert.equal(filtered.cn.earliestAmt, 15);
+assert.equal(filtered.total.exp7, 15);
+
 const empty = ctx.sum([], nowMs);
 assert.equal(ctx.fmt(empty.total, true), '0');
 assert.equal(ctx.fmt(empty.global, false), '—');
