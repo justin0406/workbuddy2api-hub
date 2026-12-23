@@ -63,6 +63,21 @@ func TestAggregateErrorsCacheRecompute(t *testing.T) {
 	}
 }
 
+// 同一聚合行里样本/上游码应跟随最近一次发生（上游原因可能变化，第一条会过期）。
+func TestAggregateErrorsSampleFollowsLatest(t *testing.T) {
+	ts := time.Date(2026, 12, 23, 10, 0, 0, 0, time.Local)
+	got := AggregateErrors([]LogLine{
+		{Text: `WARN: [upstream] chat_stream acct=示例号(00000002): upstream 500 server body={"msg":"old reason"}`, TS: ts},
+		{Text: `WARN: [upstream] chat_stream acct=示例号(00000002): upstream 502 server body={"msg":"new reason"}`, TS: ts.Add(time.Minute)},
+	})
+	if len(got) != 1 {
+		t.Fatalf("应合并为 1 行：%+v", got)
+	}
+	if got[0].Code != "502" || !strings.Contains(got[0].SampleFull, "new reason") {
+		t.Errorf("样本/状态码应取最近一次：%+v", got[0])
+	}
+}
+
 // 正文截断与上游断流各自成类：两者都是「回答没写完」，但原因与处置不同
 // （额度用尽 vs 上游链路断了），混进「其他（未归类）」就分不出来。
 func TestAggregateErrorsTruncationKinds(t *testing.T) {

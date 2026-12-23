@@ -2017,11 +2017,12 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 			// 这一行是排查「上游到底回了什么」的唯一入口，但上游 body 可能带模型
 			// 输出/用户数据（审核拦截会回显原文），整段进 stdout 等于把对话内容落进
 			// 日志采集。缺省只打长度 + 前 32 字节的不可逆摘要（bodyForLog）；
-			// 需要原文时显式开 WB2A_DEBUG_UPSTREAM_BODY=1（截断 512：200 字符时连
-			// `retry_policy:{retry:true,retry_af…` 都截在值前面，#188 实案）。
+			// 需要原文时显式开 WB2A_DEBUG_UPSTREAM_BODY=1（1024 能把业务码、文案、
+			// retry_policy 与 requestId 一起带出来，也覆盖带嵌套 data/error 对象的
+			// 较长信封，又不至于把日志冲成一片）。
 			// Error.Msg 仍按 200 截断——那条会透传给客户端，不跟着放大。
 			log.Printf("WARN: [upstream] chat_stream acct=%s: upstream %d %s body=%s",
-				logfmt.Label(a.UID, a.Nickname), resp.StatusCode, kind, bodyForLog(raw, 512))
+				logfmt.Label(a.UID, a.Nickname), resp.StatusCode, kind, bodyForLog(raw, 1024))
 			// ≥400 直接返回（#119 后 global 单路径 /v2，chat 层无 fallback 链）。
 			// 分类一次、随 Kind 信封返回（含 Retry-After 头解析）：
 			// ErrNone 是防御分支（≥400 不应产生 None），返回原文让 handler 兜底。

@@ -57,7 +57,7 @@ type ErrStat struct {
 
 const (
 	sampleBytes     = 160  // 表格正文上限
-	sampleFullBytes = 1024 // title 全文上限：够装上游 body JSON，又不让 5s 轮询载荷失控
+	sampleFullBytes = 2048 // title 全文上限：装得下 1024 字节上游 body + 行前缀，又不让 5s 轮询载荷失控
 )
 
 const (
@@ -88,6 +88,9 @@ const (
 
 // scopeOf 把「人话类型」映射到问题域。
 func scopeOf(kind string) string {
+	if strings.HasPrefix(kind, "缓存重算") {
+		return scopeGateway
+	}
 	switch kind {
 	case "限流/额度", "会话失效", "WAF 拦截", "账号授权/配额故障":
 		return scopeAccount
@@ -99,7 +102,7 @@ func scopeOf(kind string) string {
 	case "上游 5xx", "传输失败", "响应体读取失败", "上游超时（未罚号）", "WAF IP 级拦截",
 		"上游空流", "首帧否决（换号）", "上游流解析失败", "上游断流（已补 error 帧）", "上游 404":
 		return scopeUpstream
-	case "凭证落盘失败", "模型目录拉取异常", "缓存重算（费用）", "续写降级",
+	case "凭证落盘失败", "模型目录拉取异常", "续写降级",
 		"续写救援（预告句）", "续写救援（说一句就停）", "续写救援（思考吃光预算）",
 		"积分保底让位", "轮转退避中止", "活跃自检未对上（上报已 200）", "其他（未归类）":
 		return scopeGateway
@@ -436,6 +439,13 @@ func AggregateErrorsRange(lines []LogLine, r ErrRange) []ErrStat {
 		if ln.TS.Unix() >= st.LastUnix {
 			st.LastUnix = ln.TS.Unix()
 			st.Last = formatErrTime(ln.TS)
+			// 样本/上游码跟随最近一次发生：同一类错误里上游文案或状态码可能变化，
+			// 保留第一条会让人看到过期的原因（「最近」列却已是新时刻）。
+			st.Sample = logfmt.Truncate(txt, sampleBytes)
+			st.SampleFull = logfmt.Truncate(txt, sampleFullBytes)
+			if code != "" {
+				st.Code = code
+			}
 		}
 		bi := int(ln.TS.Sub(r.From) / bucketDur)
 		if bi < 0 {
