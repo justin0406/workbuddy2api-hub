@@ -3173,9 +3173,21 @@ const packageEndLayout = "2006-01-02 15:04:05"
 
 // parsePackageEndTime 统一解析上游套餐到期时间。空值、格式异常返回 false，
 // 调用方据此保守地不把该包计入最早到期路由。
+//
+// 带显式时区偏移的 ISO-8601 / RFC3339（`2026-12-31T23:59:59+08:00`、`…Z`）优先按
+// 自带偏移解析：偏移是绝对时刻的一部分，按 UTC+8 字面解释会差出数小时；无偏移的
+// 墙钟（`YYYY-MM-DD[ T]HH:MM:SS`）仍固定按 UTC+8（上游文案口径，与宿主时区无关）。
+// 对齐 niyou v2.8.4 `_package_expire_epoch` 的修复。
 func parsePackageEndTime(raw string) (time.Time, bool) {
+	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return time.Time{}, false
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t.In(softRateResetLoc), true
+	}
+	if t, err := time.ParseInLocation("2006-01-02T15:04:05", raw, softRateResetLoc); err == nil {
+		return t, true
 	}
 	t, err := time.ParseInLocation(packageEndLayout, raw, softRateResetLoc)
 	if err != nil {

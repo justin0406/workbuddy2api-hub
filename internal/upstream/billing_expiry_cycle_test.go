@@ -271,6 +271,38 @@ func TestPackageEndAtExMarksCycleFallback(t *testing.T) {
 	}
 }
 
+// 套餐到期时间带显式时区偏移（RFC3339/ISO-8601）时按偏移解析，不能按 UTC+8 字面硬套；
+// 无偏移的墙钟（空格或 T 分隔）仍按 UTC+8。对齐 niyou v2.8.4 _package_expire_epoch。
+func TestParsePackageEndTimeExplicitOffset(t *testing.T) {
+	// 同一绝对时刻（UTC 12-31 15:59:59 = UTC+8 23:59:59）。
+	want := time.Date(2026, 12, 31, 15, 59, 59, 0, time.UTC)
+	cases := []struct {
+		name string
+		raw  string
+		want time.Time
+	}{
+		{"RFC3339 +08:00", "2026-12-31T23:59:59+08:00", want},
+		{"RFC3339 Z", "2026-12-31T15:59:59Z", want},
+		{"RFC3339 其他偏移", "2026-12-31T10:59:59-05:00", want},
+		{"ISO 无偏移按 UTC+8", "2026-12-31T23:59:59", want},
+		{"空格墙钟按 UTC+8", "2026-12-31 23:59:59", want},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := parsePackageEndTime(tc.raw)
+			if !ok {
+				t.Fatalf("parsePackageEndTime(%q) 解析失败", tc.raw)
+			}
+			if !got.Equal(tc.want) {
+				t.Fatalf("parsePackageEndTime(%q) = %v, want %v", tc.raw, got.UTC(), tc.want)
+			}
+		})
+	}
+	if _, ok := parsePackageEndTime("not-a-time"); ok {
+		t.Fatal("非法时间应返回 false")
+	}
+}
+
 // 明细里同一批同时出现在 paid / free 两条端点时只计一次（取剩余更大的那条）。
 func TestGlobalExpiryDedupesSameCycleAcrossEndpoints(t *testing.T) {
 	// 用同一个 end 的两条同码行模拟两条端点重复下发。
