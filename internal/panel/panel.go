@@ -15,6 +15,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"math"
 	"net"
@@ -32,6 +33,7 @@ import (
 	"github.com/justin0406/workbuddy2api-hub/internal/auth"
 	"github.com/justin0406/workbuddy2api-hub/internal/balance"
 	"github.com/justin0406/workbuddy2api-hub/internal/credithist"
+	"github.com/justin0406/workbuddy2api-hub/internal/cst"
 	"github.com/justin0406/workbuddy2api-hub/internal/httpauth"
 	"github.com/justin0406/workbuddy2api-hub/internal/livecfg"
 	"github.com/justin0406/workbuddy2api-hub/internal/pool"
@@ -119,6 +121,9 @@ type Config struct {
 	// 写入；空或文件不存在 = model_probes 端点返回空集，面板不显示任何实测标注）。
 	// 只读展示：网关不解析、不依赖其内容做任何路由/出站决策。
 	ProbeFile string
+	// ErrorAckFile 错误汇总「确认」状态文件（服务端持久化，跨浏览器一致）。
+	// 空 = 仅内存（进程重启后确认状态丢失）。
+	ErrorAckFile string
 	// Balance 余额趋势采样记录器（nil = 该视图返回 501）
 	Balance *balance.Recorder
 	// ModelFallback 模型降级路由表（读 live 快照，支持热更）。nil = 未配置。
@@ -140,6 +145,9 @@ type Panel struct {
 	mux            *http.ServeMux
 	started        time.Time
 	logs           *Ring
+	errAcks        *ErrorAckStore
+	errCacheMu     sync.Mutex
+	errCache       map[string]*errSummaryCache
 	// login 面板登录失败限速（只在 passwordHash 模式生效，见 loginlimit.go）。
 	login *loginLimiter
 	// passwordHash 面板口令 PBKDF2 信封（启动时从 Config 拷贝；面板保存配置后由
@@ -303,6 +311,8 @@ func New(cfg Config) *Panel {
 		started:      time.Now(),
 		logs:         NewRing(500),
 		logins:       map[string]loginSession{},
+		errAcks:      NewErrorAckStore(cfg.ErrorAckFile),
+		errCache:     map[string]*errSummaryCache{},
 		login:        newLoginLimiter(),
 		passwordHash: cfg.PasswordHash,
 		verified:     map[[32]byte]struct{}{},
@@ -353,6 +363,8 @@ func (p *Panel) routes() {
 	// 落盘日志按区间导出（zip）：事故复盘「把最近三天发我」不必 SSH 上去翻文件。
 	p.mux.HandleFunc("GET /panel/api/logs/export", p.logsExportHandler)
 	p.mux.HandleFunc("GET /panel/api/error_summary", p.errorSummary)
+	// 错误汇总「确认」（服务端持久化，见 errorack.go）：单行确认/取消、整表确认都走它。
+	p.mux.HandleFunc("POST /panel/api/error_ack", p.errorAck)
 	p.mux.HandleFunc("GET /panel/api/request_metrics", p.requestMetrics)
 	p.mux.HandleFunc("GET /panel/api/request_logs", p.requestLogs)
 	// 清空请求事件归档（issue #160）：日志留存归运营自己管，别只能等定期 prune。
@@ -877,19 +889,155 @@ func parseSinceParam(raw string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-// errorSummary 把日志环里的 WARN/ERR 按「账号 × 类型」聚合（见 errors.go）。
-// 与日志同源、零新增存储：环里有几行就聚合几行。
+// 错误汇总的时间窗口选项（?window=）。
+var errWindows = map[string]time.Duration{
+	"1h":  time.Hour,
+	"6h":  6 * time.Hour,
+	"24h": 24 * time.Hour,
+	"7d":  7 * 24 * time.Hour,
+}
+
+// errSummaryCacheTTL 聚合结果缓存时长：面板每 5 秒轮询一次，24h/7d 窗口每次重扫
+// 落盘日志太浪费；缓存 30 秒，确认状态不在缓存里（响应时实时合并，点确认立刻生效）。
+const errSummaryCacheTTL = 30 * time.Second
+
+// errSummaryCache 一个窗口的聚合结果（不含确认状态）。
+type errSummaryCache struct {
+	at          time.Time
+	from, to    time.Time
+	rows        []ErrStat
+	scanned     int
+	source      string
+	coveredFrom time.Time
+	clamped     bool
+	prevOK      bool
+}
+
+// errorSummary 把窗口内的 WARN/ERR 按「账号 × 类型 × 模型」聚合（见 errors.go），
+// 同时给出按类型汇总（groups）与概览（totals）。
+//
+// 数据源：优先日志落盘（可覆盖 24h/7d，重启后仍在）；落盘未启用时退回内存环并标注
+// source=ring。窗口默认 24h，支持 1h/6h/24h/7d。上一窗口数据不完整时不返回对比
+// （prev_available=false）。
 func (p *Panel) errorSummary(w http.ResponseWriter, r *http.Request) {
-	entries := p.logs.Snapshot()
-	lines := make([]LogLine, 0, len(entries))
-	for _, e := range entries {
-		lines = append(lines, LogLine{Text: e.Text, TS: e.TS})
+	label := r.URL.Query().Get("window")
+	if label == "" {
+		label = "24h"
+	}
+	win, ok := errWindows[label]
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "window 只支持 1h / 6h / 24h / 7d")
+		return
+	}
+	c := p.errSummaryCached(label, win)
+	// 复制一份再合并确认状态：缓存里的 rows 是共享的，不能就地改。
+	rows := make([]ErrStat, len(c.rows))
+	copy(rows, c.rows)
+	for i := range rows {
+		rows[i].Acked = false
+		rows[i].AckedAt = ""
+		if at := p.errAcks.Get(rows[i].Key); at > 0 && rows[i].LastUnix > 0 && rows[i].LastUnix <= at {
+			rows[i].Acked = true
+			rows[i].AckedAt = formatErrTime(time.Unix(at, 0))
+		}
+	}
+	coveredAt := ""
+	if !c.coveredFrom.IsZero() {
+		coveredAt = formatErrTime(c.coveredFrom)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"rows":       AggregateErrors(lines),
-		"scanned":    len(entries),
-		"updated_at": time.Now().Format("15:04:05"),
+		"window":          label,
+		"from":            c.from.Unix(),
+		"to":              c.to.Unix(),
+		"from_at":         formatErrTime(c.from),
+		"to_at":           formatErrTime(c.to),
+		"source":          c.source,
+		"covered_from":    c.coveredFrom.Unix(),
+		"covered_from_at": coveredAt,
+		"clamped":         c.clamped,
+		"prev_available":  c.prevOK,
+		"scanned":         c.scanned,
+		"updated_at":      c.at.In(cst.Loc).Format("15:04:05"),
+		"rows":            rows,
+		"groups":          GroupErrors(rows),
+		"totals":          SumErrTotals(rows),
+		"ack_error":       p.errAcks.Error(),
 	})
+}
+
+// errSummaryCached 返回某窗口的聚合结果，30 秒内复用缓存。
+func (p *Panel) errSummaryCached(label string, win time.Duration) *errSummaryCache {
+	now := time.Now()
+	p.errCacheMu.Lock()
+	if c := p.errCache[label]; c != nil && now.Sub(c.at) < errSummaryCacheTTL {
+		p.errCacheMu.Unlock()
+		return c
+	}
+	p.errCacheMu.Unlock()
+
+	from, to := now.Add(-win), now
+	prevFrom, prevTo := from.Add(-win), from
+	var lines []LogLine
+	source, covered, scanned := p.logs.ScanRange(prevFrom, to, func(e LogEntry) {
+		lines = append(lines, LogLine{Text: e.Text, TS: e.TS})
+	})
+	prevOK := !covered.IsZero() && !covered.After(prevFrom)
+	clamped := !covered.IsZero() && covered.After(from)
+	rng := ErrRange{From: from, To: to}
+	if prevOK {
+		rng.PrevFrom, rng.PrevTo = prevFrom, prevTo
+	}
+	c := &errSummaryCache{
+		at:          now,
+		from:        from,
+		to:          to,
+		rows:        AggregateErrorsRange(lines, rng),
+		scanned:     scanned,
+		source:      source,
+		coveredFrom: covered,
+		clamped:     clamped,
+		prevOK:      prevOK,
+	}
+	p.errCacheMu.Lock()
+	p.errCache[label] = c
+	p.errCacheMu.Unlock()
+	return c
+}
+
+// errorAck 错误汇总「确认」：{"action":"ack"|"unack","keys":[...]}。
+// 服务端用自己的时钟写确认时刻（不信任浏览器时钟）；keys 由 summary 响应下发。
+func (p *Panel) errorAck(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Action string   `json:"action"`
+		Keys   []string `json:"keys"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体不是合法 JSON")
+		return
+	}
+	if len(req.Keys) == 0 {
+		writeErr(w, http.StatusBadRequest, "keys 不能为空")
+		return
+	}
+	if len(req.Keys) > 5000 {
+		writeErr(w, http.StatusBadRequest, "keys 过多")
+		return
+	}
+	var err error
+	switch req.Action {
+	case "", "ack":
+		err = p.errAcks.Ack(req.Keys, time.Now())
+	case "unack":
+		err = p.errAcks.Unack(req.Keys)
+	default:
+		writeErr(w, http.StatusBadRequest, "action 只支持 ack / unack")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "保存确认状态失败: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "acked": p.errAcks.Count()})
 }
 
 // requestMetrics 返回进程内请求指标、最近 100 条与归档状态。
