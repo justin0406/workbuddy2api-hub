@@ -8,9 +8,12 @@ package httpauth
 import (
 	"crypto/sha256"
 	"crypto/subtle"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
+	"sync/atomic"
 )
 
 // bearerPrefix 认证方案前缀（大小写敏感，与 HTTP 规范及既有实现一致）。
@@ -42,19 +45,51 @@ func RequestForwarded(r *http.Request) bool {
 	return false
 }
 
+// RemoteLoopback 报告 TCP 对端是否回环地址（只看 RemoteAddr，不信任任何转发头）。
+// 缺少 RemoteAddr 或解析失败时按非回环处理（保守）：此前只看转发头的盲区是
+// 「回环监听 + 端口转发（socat 等）」——流量并非来自本机，却没有任何转发头。
+func RemoteLoopback(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err != nil {
+		host = strings.TrimSpace(r.RemoteAddr)
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.IsLoopback()
+}
+
+// RequestExposed 报告请求是否来自「不可信本机」：经过反代（带任一转发头），
+// 或 TCP 对端不是回环（直连 / 端口转发等把外部流量送进来）。
+func RequestExposed(r *http.Request) bool {
+	return RequestForwarded(r) || !RemoteLoopback(r)
+}
+
+// peerLoopbackRequired 由真实监听入口（cmd/server/main.go）开启：把「非回环的
+// TCP 对端」也视为暴露面。默认关闭是为了库调用方与单测——httptest.NewRequest
+// 的 RemoteAddr 默认是 192.0.2.1:1234（不是真实对端），不能据此把本地单测全判 401。
+var peerLoopbackRequired atomic.Bool
+
+// RequirePeerLoopback 开启/关闭「非回环对端也按暴露面处理」的强化判定。
+// 真实服务启动时 main 会调用 RequirePeerLoopback(true)。
+func RequirePeerLoopback(on bool) { peerLoopbackRequired.Store(on) }
+
 // VerifyBearer 校验请求头是否携带正确的 Bearer 密钥。
 //
 // key 为空表示"未启用鉴权"，恒返回 true（调用方据此放行）；但**只在没有暴露面时**：
 // 请求带任一代理转发头（反代后面）时，弱凭据（空 / 样例 test_key）一律拒绝——
-// fail-closed。纯本机直连保持历史宽松行为（本地开发），逃生开关
-// WB2A_ALLOW_INSECURE=1 可整体退回旧行为。
+// fail-closed。真实监听入口还会开启 RequirePeerLoopback：端口转发（socat 等）让
+// 非回环对端进来但不带转发头时同样拒绝。纯本机回环直连保持历史宽松行为，
+// 逃生开关 WB2A_ALLOW_INSECURE=1 可整体退回旧行为。
 // 比较用 SHA-256 摘要 + subtle.ConstantTimeCompare：
 //   - 常量时间，不因前缀匹配长度而泄露信息；
 //   - 先摘要再比较，长度差异被吸收进摘要（不会因长度不同提前返回）；
 //   - 摘要本身不可逆，即便有侧信道也拿不到密钥原文。
 func VerifyBearer(r *http.Request, key string) bool {
-	if WeakKey(key) && !AllowInsecure() && RequestForwarded(r) {
-		// 反代后面的弱凭据：与「缺头」同口径拒绝（仍走一次摘要比较保持耗时形状）。
+	if WeakKey(key) && !AllowInsecure() &&
+		(RequestForwarded(r) || (peerLoopbackRequired.Load() && !RemoteLoopback(r))) {
+		// 有暴露面的弱凭据：与「缺头」同口径拒绝（仍走一次摘要比较保持耗时形状）。
 		subtle.ConstantTimeCompare(digest(""), digest(key))
 		return false
 	}

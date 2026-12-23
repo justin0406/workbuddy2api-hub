@@ -8,6 +8,9 @@ import (
 
 func req(authz string) *http.Request {
 	r := httptest.NewRequest("GET", "/", nil)
+	// 默认模拟本机回环直连；非回环用例自行改 RemoteAddr（httptest 默认是
+	// 192.0.2.1:1234，那会被 fail-closed 视为有暴露面）。
+	r.RemoteAddr = "127.0.0.1:1234"
 	if authz != "" {
 		r.Header.Set("Authorization", authz)
 	}
@@ -105,5 +108,72 @@ func TestWeakKey(t *testing.T) {
 	}
 	if WeakKey("sk-real") {
 		t.Fatal("真实 key 不应判为弱凭据")
+	}
+}
+
+// 非回环 RemoteAddr 且没有任何代理转发头（端口转发 / 直连）时弱凭据也必须拒绝；
+// 真实 key 不受影响，回环直连仍保持宽松。
+func TestVerifyBearerFailClosedNonLoopbackRemote(t *testing.T) {
+	RequirePeerLoopback(true)
+	defer RequirePeerLoopback(false)
+	for _, addr := range []string{"203.0.113.9:4321", "[2001:db8::1]:443", "192.168.1.50:5555"} {
+		t.Run(addr, func(t *testing.T) {
+			r := req("")
+			r.RemoteAddr = addr
+			if VerifyBearer(r, "") {
+				t.Fatalf("空 key + 非回环 %s 应拒绝", addr)
+			}
+			if VerifyBearer(r, SampleAPIKey) {
+				t.Fatalf("样例 key + 非回环 %s 应拒绝", addr)
+			}
+			r2 := req("Bearer sk-real")
+			r2.RemoteAddr = addr
+			if !VerifyBearer(r2, "sk-real") {
+				t.Fatalf("真实 key + 非回环 %s 应放行", addr)
+			}
+			if !VerifyBearer(req(""), "") {
+				t.Fatal("回环直连 + 空 key 应保持放行")
+			}
+		})
+	}
+}
+
+func TestRemoteLoopback(t *testing.T) {
+	cases := []struct {
+		addr string
+		want bool
+	}{
+		{"127.0.0.1:80", true},
+		{"127.0.0.9:5555", true},
+		{"[::1]:443", true},
+		{"192.0.2.1:1234", false},
+		{"[2001:db8::1]:443", false},
+		{"127.0.0.1", true},
+		{"", false},
+		{"not-an-addr", false},
+	}
+	for _, c := range cases {
+		r := &http.Request{RemoteAddr: c.addr}
+		if got := RemoteLoopback(r); got != c.want {
+			t.Errorf("RemoteLoopback(%q) = %v, want %v", c.addr, got, c.want)
+		}
+	}
+	if RemoteLoopback(nil) {
+		t.Error("nil 请求应按非回环处理")
+	}
+}
+
+func TestRequestExposed(t *testing.T) {
+	loop := &http.Request{RemoteAddr: "127.0.0.1:1000", Header: http.Header{}}
+	if RequestExposed(loop) {
+		t.Fatal("回环直连不应算暴露")
+	}
+	fwd := &http.Request{RemoteAddr: "127.0.0.1:1000", Header: http.Header{"X-Forwarded-For": {"203.0.113.9"}}}
+	if !RequestExposed(fwd) {
+		t.Fatal("带转发头应算暴露")
+	}
+	nonloop := &http.Request{RemoteAddr: "203.0.113.9:1000", Header: http.Header{}}
+	if !RequestExposed(nonloop) {
+		t.Fatal("非回环对端（无转发头）应算暴露")
 	}
 }

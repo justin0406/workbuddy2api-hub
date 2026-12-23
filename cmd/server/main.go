@@ -205,6 +205,10 @@ func main() {
 	if err := insecureKeyFatal(cfg.Listen, cfg.APIKey); err != nil {
 		log.Fatalf("拒绝启动：%v——请在配置里设一个真实的 api_key（或临时用 %s=1 逃生）", err, httpauth.InsecureEnv)
 	}
+	// 真实监听时把「非回环 TCP 对端」也当作暴露面：防「回环监听 + 端口转发
+	// （socat 等）」绕过（这种流量没有代理转发头）。测试/库调用方不经过 main，
+	// 默认保持旧语义（httptest.NewRequest 的 RemoteAddr 是 192.0.2.1，不是对端）。
+	httpauth.RequirePeerLoopback(true)
 
 	auths, err := auth.LoadDir(cfg.AuthDir)
 	if err != nil {
