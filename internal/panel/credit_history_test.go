@@ -21,7 +21,7 @@ func creditPanel(t *testing.T, ledger *credithist.Ledger) *Panel {
 
 func creditGet(t *testing.T, p *Panel, query string) (int, string) {
 	t.Helper()
-	req := httptest.NewRequest("GET", "/panel/api/credit_history"+query, nil)
+	req := newLoopbackRequest("GET", "/panel/api/credit_history"+query, nil)
 	req.Header.Set("Authorization", "Bearer test-key")
 	rr := httptest.NewRecorder()
 	p.ServeHTTP(rr, req)
@@ -160,7 +160,7 @@ func TestCreditHistoryNotConfigured(t *testing.T) {
 // 接口与其他 /panel/api/* 同口径鉴权：不带 key 必须 401。
 func TestCreditHistoryRequiresAuth(t *testing.T) {
 	p := creditPanel(t, credithist.New("", 100))
-	req := httptest.NewRequest("GET", "/panel/api/credit_history", nil)
+	req := newLoopbackRequest("GET", "/panel/api/credit_history", nil)
 	rr := httptest.NewRecorder()
 	p.ServeHTTP(rr, req)
 	if rr.Code != 401 {

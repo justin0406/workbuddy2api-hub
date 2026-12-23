@@ -19,11 +19,13 @@
 package predict
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -52,10 +54,13 @@ const keepDuration = 72 * time.Hour
 // 只在有样本的天之间归一——前天没撞线就不参与，不影响今天/昨天的占比。
 var dayWeights = [3]float64{6, 3, 1}
 
-// divSnapshotTTL 权重快照的重建间隔。Div 在选号热路径上逐候选调用，
-// 每次全量重算（扫一遍用量桶 + 遍历事件）代价太高；快照 15s 一换，
-// 对「小时级滚动的配额窗口」而言精度足够。
+// divSnapshotTTL 权重快照的重建间隔。快照由后台协程预计算（Start/Refresh），
+// Div 只做一次原子读——选号热路径绝不重建（重建要扫一遍用量桶 + 遍历事件，
+// 在 pool 写锁里做会阻塞全站选号）。15s 一换，对「小时级滚动的配额窗口」精度足够。
 const divSnapshotTTL = 15 * time.Second
+
+// divCheckInterval 后台协程的检查节拍：到期或事件簿变脏（NoteCap）就重建。
+const divCheckInterval = time.Second
 
 // 降权带的分母锚点（移植自上游 apply_remaining_weights）：
 //
@@ -96,10 +101,17 @@ type Tracker struct {
 
 	path string // 持久化文件（空 = 仅内存，测试用）
 
-	// div 除数快照：uid\x00model → 1..4。divAt 是快照构建时刻；
-	// div == nil 表示从未构建过（必然 stale）。
-	div   map[string]int
-	divAt time.Time
+	// divSnap 除数快照（uid\x00model → 1..4），后台预计算、热路径原子读。
+	// nil = 尚未构建（Div 返回 1，不猜）。
+	divSnap atomic.Pointer[divSnapshot]
+	// divDirty 事件簿变脏（NoteCap 之后）：后台协程下一拍立即重建。
+	divDirty atomic.Bool
+}
+
+// divSnapshot 一份除数快照。
+type divSnapshot struct {
+	at  time.Time
+	div map[string]int
 }
 
 // NewTracker 构造。path 为空时只跑内存（测试）；used 为 nil 时按「无用量账」
@@ -147,7 +159,7 @@ func (t *Tracker) NoteCap(ev Event) {
 		t.events = append(t.events, ev)
 	}
 	t.trimLocked(now)
-	t.divAt = time.Time{} // 事件簿变了：快照下次 Div 调用时重建
+	t.divDirty.Store(true) // 事件簿变了：后台协程下一拍重建快照（热路径不重建）
 	t.mu.Unlock()
 	if err := t.save(); err != nil {
 		// 持久化是优化不是正确性：丢了下次撞线重新学。调用方（请求路径）不打日志，
@@ -350,23 +362,54 @@ func (t *Tracker) Remaining(uid, model string) (used float64, b Budget, ok bool,
 	return t.remainingLocked(uid, model, t.now())
 }
 
-// Div 选号除数（1 = 不降权）。选号热路径调用：读 15s TTL 的快照，过期重建。
+// Div 选号除数（1 = 不降权）。选号热路径调用：**只做一次原子读**，绝不重建快照
+// （重建由后台协程 Start / Refresh 负责）；快照未就绪时返回 1（不猜）。
 func (t *Tracker) Div(uid, model string) int {
 	if !t.Enabled() {
 		return 1
 	}
-	now := t.now()
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.div == nil || now.Sub(t.divAt) > divSnapshotTTL {
-		t.div = t.buildDivLocked(now)
-		t.divAt = now
+	snap := t.divSnap.Load()
+	if snap == nil {
+		return 1
 	}
-	d, _ := t.div[uid+"\x00"+model]
+	d, _ := snap.div[uid+"\x00"+model]
 	if d < 1 {
 		return 1
 	}
 	return d
+}
+
+// Refresh 立即重建一次除数快照（启动预热 / 测试 / 事件簿刚变脏时用）。
+func (t *Tracker) Refresh() {
+	if !t.Enabled() {
+		t.divSnap.Store(nil)
+		return
+	}
+	now := t.now()
+	t.mu.Lock()
+	m := t.buildDivLocked(now)
+	t.mu.Unlock()
+	t.divSnap.Store(&divSnapshot{at: now, div: m})
+	t.divDirty.Store(false)
+}
+
+// Start 后台预计算除数快照：每 divCheckInterval 检查一次，快照过期（divSnapshotTTL）
+// 或事件簿变脏就重建。ctx 取消即退出。热路径（Div）因此永远只读原子指针。
+func (t *Tracker) Start(ctx context.Context) {
+	t.Refresh()
+	tk := time.NewTicker(divCheckInterval)
+	defer tk.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tk.C:
+			snap := t.divSnap.Load()
+			if t.divDirty.Load() || snap == nil || time.Since(snap.at) > divSnapshotTTL {
+				t.Refresh()
+			}
+		}
+	}
 }
 
 // buildDivLocked 全量重算除数快照（调用方持锁；内层走 remainingLocked，

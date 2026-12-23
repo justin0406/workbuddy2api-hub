@@ -224,7 +224,7 @@ func TestErrorSummaryEndpoint(t *testing.T) {
 	p := New(Config{})
 	p.Logs().Write([]byte("WARN: [upstream] chat_stream acct=a1b2c3d4: upstream 429 soft_rate body={\"code\":6004}\n"))
 	rec := httptest.NewRecorder()
-	p.errorSummary(rec, httptest.NewRequest("GET", "/panel/api/error_summary", nil))
+	p.errorSummary(rec, newLoopbackRequest("GET", "/panel/api/error_summary", nil))
 	var got struct {
 		Rows      []ErrStat `json:"rows"`
 		Scanned   int       `json:"scanned"`

@@ -1,6 +1,7 @@
 package predict
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"sync"
@@ -204,6 +205,9 @@ func TestDivEndToEnd(t *testing.T) {
 	tr.NoteCap(Event{UID: "hot", Model: "m", Realm: "cn", Reset: now.Add(6 * time.Hour), At: now.Add(-time.Hour)})
 	// 冷却中：reset 在未来。
 	tr.NoteCap(Event{UID: "cold", Model: "m", Realm: "cn", Reset: now.Add(2 * time.Hour), At: now.Add(-time.Minute)})
+	// 快照由后台预计算（main 起 go predictor.Start(ctx)）；热路径 Div 只读原子指针，
+	// 这里显式重建一次再断言。
+	tr.Refresh()
 	if got := tr.Div("hot", "m"); got != 4 {
 		t.Fatalf("hot div = %d, want 4", got)
 	}
@@ -225,9 +229,13 @@ func TestDivSnapshotCachedWithinTTL(t *testing.T) {
 	}
 	now := *cur
 	tr.NoteCap(Event{UID: "u", Model: "m", Reset: now.Add(time.Hour), At: now.Add(-time.Hour)})
-	first := tr.Div("u", "m")
+	tr.Refresh() // 后台预计算一次；之后 Div 永远只读快照
 	before := calls
-	_ = tr.Div("u", "m") // TTL 内第二次：不重算
+	first := tr.Div("u", "m")
+	if calls != before {
+		t.Fatalf("Div 不该在热路径重算: usage fn calls %d → %d", before, calls)
+	}
+	_ = tr.Div("u", "m") // 第二次同样不重算
 	if calls != before {
 		t.Fatalf("snapshot not cached: usage fn calls %d → %d", before, calls)
 	}
@@ -300,4 +308,53 @@ func TestStateSchemaRejectsUnknown(t *testing.T) {
 	if len(tr.Events()) != 0 {
 		t.Fatal("unknown schema events must not load")
 	}
+}
+
+// 选号热路径绝不重建快照：Div 只做原子读，快照未就绪返回 1（不猜）。
+// 重建（扫用量桶 + 遍历事件）只能由后台 Start / 显式 Refresh 触发。
+func TestDivNeverRebuildsOnHotPath(t *testing.T) {
+	tr, cur := newTestTracker(nil)
+	calls := 0
+	tr.used = func(uid, model, realm string, from, to time.Time) int64 {
+		calls++
+		return 950
+	}
+	now := *cur
+	tr.NoteCap(Event{UID: "u", Model: "m", Reset: now.Add(time.Hour), At: now.Add(-time.Hour)})
+	if got := tr.Div("u", "m"); got != 1 {
+		t.Fatalf("快照未就绪时 Div 应返回 1，得到 %d", got)
+	}
+	if calls != 0 {
+		t.Fatalf("Div 触发了用量闭包（%d 次）：热路径必须零重算", calls)
+	}
+	tr.Refresh()
+	if got := tr.Div("u", "m"); got != 4 {
+		t.Fatalf("Refresh 后 Div = %d, want 4", got)
+	}
+	before := calls
+	for i := 0; i < 100; i++ {
+		_ = tr.Div("u", "m")
+	}
+	if calls != before {
+		t.Fatalf("Div 重算了快照：usage fn calls %d → %d", before, calls)
+	}
+}
+
+// 后台协程：事件簿变脏（NoteCap）后下一拍自动重建。
+func TestStartRefreshesAfterNoteCap(t *testing.T) {
+	tr, cur := newTestTracker(nil)
+	tr.used = func(uid, model, realm string, from, to time.Time) int64 { return 950 }
+	now := *cur
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go tr.Start(ctx)
+	tr.NoteCap(Event{UID: "u", Model: "m", Reset: now.Add(time.Hour), At: now.Add(-time.Hour)})
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if tr.Div("u", "m") == 4 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("后台协程未在 NoteCap 后重建快照")
 }

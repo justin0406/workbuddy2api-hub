@@ -54,7 +54,7 @@ func TestChatStickyBindsUserIDOnlyClientByDerivedKey(t *testing.T) {
 	if len(binds) != 1 {
 		t.Fatalf("应只有一条绑定（派生键），got %v", binds)
 	}
-	if uid, ok := binds[derived]; !ok || (uid != "a" && uid != "b") {
+	if uid, ok := binds[session.StoreKey(derived)]; !ok || (uid != "a" && uid != "b") {
 		t.Fatalf("绑定键应为派生键 %q，got %v", derived, binds)
 	}
 }
@@ -100,7 +100,7 @@ func TestChatStickySurvivesCompactionWithSessionHeader(t *testing.T) {
 		t.Fatalf("应只有一条头派生绑定，got %v", binds)
 	}
 	want := session.ExtractKeyWithHeader([]byte(after), sid)
-	if _, ok := binds[want]; !ok {
+	if _, ok := binds[session.StoreKey(want)]; !ok {
 		t.Fatalf("绑定键应为 %q，got %v", want, binds)
 	}
 }

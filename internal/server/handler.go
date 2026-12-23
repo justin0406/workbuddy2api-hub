@@ -7,13 +7,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"net/http"
+	"runtime/debug"
 	"strconv"
 	"strings"
 
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/justin0406/workbuddy2api-hub/internal/auth"
@@ -47,6 +50,8 @@ type Config struct {
 	Session *session.Router
 	// StickyCount 返回当前粘性会话绑定数（供 /status）；nil 时报告 0。
 	StickyCount func() int
+	// StickyCap 会话表条数硬上限（供 /status 透出）；nil 时报告 0。
+	StickyCap func() int
 	// StickyMaxMessages 消息条数超过该值的请求不参与粘性绑定（0 = 不限，默认）。
 	// 见 session.TooLongForStick：超长 body 在长连接上更易断连，钉死同号会让重试
 	// 重演失败。默认关闭——开启后这类对话每轮 miss 前缀缓存。
@@ -168,9 +173,15 @@ type Config struct {
 	// 同上：Live 非 nil 时以热快照为准。
 	ThreeDEnabled bool
 
-	// MaxPayloadBytes 入站请求体安全上限（字节，server.max_payload_bytes，默认 64MiB）。
+	// MaxPayloadBytes 入站请求体安全上限（字节，server.max_payload_bytes，默认 8MiB）。
 	// 只挡「大到能把进程读死」的上传，不做大请求预拦截（见 bodylimit.go）。启动时读取。
 	MaxPayloadBytes int64
+	// MaxInflightBodyBytes 全局在途请求体字节预算（server.max_inflight_body_bytes）。
+	// 0 = 自动（4×MaxPayloadBytes，封顶 64MiB）。超预算的请求回 503，不静默排队到 OOM。
+	MaxInflightBodyBytes int64
+	// MaxConcurrentRequests 全局在途请求数上限（server.max_concurrent_requests）。
+	// 0 = 默认 256。SSE 写超时之外的第二道兜底：慢客户端/挂死上游不再无限占 goroutine。
+	MaxConcurrentRequests int
 	// RestrictionHold 11140 风控连坐的全池暂停时长（upstream.restriction_hold_seconds，
 	// 默认 1800s；0 = 只保留「命中即停手」）。见 restrict.go。启动时读取。
 	RestrictionHold time.Duration
@@ -319,6 +330,10 @@ type Handler struct {
 	// panelBase 面板对外路径前缀（无尾斜杠，cfg.Panel 为 nil 时为空）：外层挂载与
 	// IP 黑名单豁免都按它判。面板内部路由仍是 /panel/*。
 	panelBase string
+	// inflightBody 全局在途请求体字节数（原子预算，见 bodylimit.go）。
+	inflightBody atomic.Int64
+	// inflightReq 全局在途请求数（上限兜底，见 ServeHTTP）。
+	inflightReq atomic.Int64
 }
 
 // NewHandler 构建 handler。
@@ -522,19 +537,35 @@ func isChatEntry(path string) bool {
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// 全局在途请求上限（SSE 写超时之外的兜底）：慢客户端 / 挂死的上游不再无限占
+	// goroutine、上游连接与账号在途名额。/healthz 豁免，探活不能被业务流量挤掉。
+	if !h.admitRequest(w, r) {
+		return
+	}
+	defer h.inflightReq.Add(-1)
+	// 在途 body 字节记账：读到的 body 在整个请求期间都占预算，请求结束统一归还。
+	tr := &bodyTracker{}
+	r = r.WithContext(context.WithValue(r.Context(), bodyTrackerKey{}, tr))
+	defer h.releaseTrackedBody(tr)
+	// 统一包一层 observer：既给 reqlog 记状态码，也让 panic 兜底能判断「响应是否已提交」。
+	obs := &responseObserver{ResponseWriter: w}
+	// SSE 逐帧设了写截止时间（upstream.TouchWriteDeadline）；请求结束清掉，
+	// 免得同一条 keep-alive 连接上的下一个响应撞上残留的 deadline。
+	defer func() { _ = http.NewResponseController(obs.ResponseWriter).SetWriteDeadline(time.Time{}) }()
+
 	// 跨域：OPTIONS 预检就地应答（浏览器预检不带 Authorization，交给路由会被 401），
 	// 其余响应先打上允许头，401/500 的错误体浏览器也能读到。只对 /v1/ 生效。
 	corsAuth := h.corsAuthRequired()
-	if handleCORSPreflight(w, r, corsAuth) {
+	if handleCORSPreflight(obs, r, corsAuth) {
 		return
 	}
-	setCORSHeaders(w, r, corsAuth)
+	setCORSHeaders(obs, r, corsAuth)
 	// 入站 IP 黑名单（issue #244）：整站第一道闸，先于鉴权与请求日志——被拦的扫描
 	// 流量不选号、不写日志（要的就是不再刷屏，记下来正是要被清掉的那种噪音）。
 	// /healthz 与面板（无论挂在哪）豁免：坏规则不能让探活失败触发重启，也不能把
 	// 运维自己关在门外（面板是唯一的在线恢复入口）。
 	if p := r.URL.Path; p != "/healthz" && !strings.HasPrefix(p, "/healthz/") && !h.isPanelPath(p) && h.ipBlocked(r) {
-		writeOpenAIError(w, http.StatusForbidden, "ip_blocked", "client IP is blocked by gateway policy")
+		writeOpenAIError(obs, http.StatusForbidden, "ip_blocked", "client IP is blocked by gateway policy")
 		return
 	}
 	if h.cfg.RequestLog != nil && r.Method == http.MethodPost && isChatEntry(r.URL.Path) {
@@ -543,8 +574,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			trace.captureClientInfo(r)
 		}
 		r = r.WithContext(context.WithValue(r.Context(), requestTraceKey{}, trace))
-		obs := &responseObserver{ResponseWriter: w}
-		w.Header().Set("X-Request-Id", trace.id)
+		obs.Header().Set("X-Request-Id", trace.id)
 		h.cfg.RequestLog.Begin()
 		defer func() {
 			status := obs.status
@@ -553,9 +583,64 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			h.cfg.RequestLog.Record(trace.event(status))
 		}()
-		h.mux.ServeHTTP(obs, r)
+		h.serveWithRecover(obs, r, obs)
 		return
 	}
+	h.serveWithRecover(obs, r, obs)
+}
+
+// admitRequest 全局在途请求上限闸门。超限回 503 + Retry-After，不排队。
+func (h *Handler) admitRequest(w http.ResponseWriter, r *http.Request) bool {
+	limit := h.cfg.MaxConcurrentRequests
+	if limit <= 0 {
+		limit = defaultMaxConcurrentRequests
+	}
+	if p := r.URL.Path; p == "/healthz" || strings.HasPrefix(p, "/healthz/") {
+		return true
+	}
+	if cur := h.inflightReq.Add(1); cur > int64(limit) {
+		h.inflightReq.Add(-1)
+		w.Header().Set("Retry-After", "1")
+		writeOpenAIError(w, http.StatusServiceUnavailable, "server_overloaded", "too many in-flight requests")
+		return false
+	}
+	return true
+}
+
+// defaultMaxConcurrentRequests 全局在途请求数缺省上限。
+const defaultMaxConcurrentRequests = 256
+
+// serveWithRecover 分发到路由并在 panic 时兜底（请求链路零 panic 隔离）。
+//
+// handler 协程 panic 原本会：net/http 掐掉连接（客户端只看到 reset）、reqlog 把崩溃
+// 请求记成 200（status 缺省值）。这里统一：记 500 + stack；响应未提交就直接回 500，
+// 已提交（SSE 已开流）则补一条协议内 error 帧 + [DONE]，让客户端知道这轮失败了。
+func (h *Handler) serveWithRecover(w http.ResponseWriter, r *http.Request, obs *responseObserver) {
+	defer func() {
+		rec := recover()
+		if rec == nil {
+			return
+		}
+		if err, ok := rec.(error); ok && errors.Is(err, http.ErrAbortHandler) {
+			// 业务主动 abort（如视频成品超限后掐连接）：这是控制流不是崩溃，
+			// 交回 net/http 按原语义处理（不记 500、不补帧）。
+			panic(rec)
+		}
+		log.Printf("ERROR: [server] panic in %s %s: %v\n%s", r.Method, r.URL.Path, rec, debug.Stack())
+		committed := obs != nil && obs.status != 0
+		if obs != nil {
+			// 记账按失败：崩溃请求不得被记成 200。
+			obs.status = http.StatusInternalServerError
+		}
+		if !committed {
+			writeOpenAIError(w, http.StatusInternalServerError, "internal_error", "internal server error")
+			return
+		}
+		_, _ = io.WriteString(w, "data: {\"error\":{\"message\":\"internal server error\",\"type\":\"server_error\"}}\n\ndata: [DONE]\n\n")
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+	}()
 	h.mux.ServeHTTP(w, r)
 }
 
@@ -710,6 +795,10 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 	if h.cfg.StickyCount != nil {
 		sticky = h.cfg.StickyCount()
 	}
+	stickyCap := 0
+	if h.cfg.StickyCap != nil {
+		stickyCap = h.cfg.StickyCap()
+	}
 	redisMode := h.cfg.RedisMode
 	if redisMode == "" {
 		redisMode = "noop"
@@ -734,6 +823,9 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 			"global": countsMapFrom(h.cfg.Pool.CountsDetailedForRealm("global")),
 		},
 		"sticky_sessions": sticky,
+		// 会话表条数硬上限：键由客户端派生、超限按 lastActive 淘汰，运维要能一眼看到
+		// 「现在离上限多远」。
+		"sticky_sessions_cap": stickyCap,
 		// shape 段：大请求体图片整形的累计计数（默认关闭时全 0，只增键）。
 		"shape": ShapeStats(),
 		// credits 顶层积分汇总：把「可用量」直接摊到接口根部，外部集成（如面板/费用

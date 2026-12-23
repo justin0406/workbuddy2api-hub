@@ -15,7 +15,7 @@ func newAgentConfigPanel() *Panel {
 
 func agentConfigGet(t *testing.T, p *Panel, target string, header map[string]string) *httptest.ResponseRecorder {
 	t.Helper()
-	req := httptest.NewRequest("GET", target, nil)
+	req := newLoopbackRequest("GET", target, nil)
 	for k, v := range header {
 		if k == "Host" {
 			req.Host = v
@@ -108,7 +108,7 @@ func TestAgentConfigBadClient(t *testing.T) {
 
 func TestAgentConfigRequiresAuth(t *testing.T) {
 	p := newAgentConfigPanel()
-	req := httptest.NewRequest("GET", "/panel/api/agent_config?client=codex", nil)
+	req := newLoopbackRequest("GET", "/panel/api/agent_config?client=codex", nil)
 	rec := httptest.NewRecorder()
 	p.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
@@ -132,7 +132,7 @@ func TestRequestBaseURL(t *testing.T) {
 			map[string]string{"X-Forwarded-Host": "a.example.com, b.example.com"}, "http://a.example.com"},
 	}
 	for _, tc := range cases {
-		req := httptest.NewRequest("GET", tc.target, nil)
+		req := newLoopbackRequest("GET", tc.target, nil)
 		for k, v := range tc.header {
 			req.Header.Set(k, v)
 		}

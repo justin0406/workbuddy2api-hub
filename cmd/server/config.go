@@ -141,12 +141,19 @@ type Config struct {
 		// 等到整段生成完成（配合 server.head_keepalive 喂活连接）。缺省 false。
 		// 改动需重启进程。
 		PseudoStream bool `json:"pseudo_stream"`
-		// MaxPayloadBytes 入站请求体安全上限（字节），缺省 67108864（64 MiB）。
+		// MaxPayloadBytes 入站请求体安全上限（字节），缺省 8388608（8 MiB）。
 		// 这不是「大请求预拦截」：旧的 8 MB 紧上限因为多图/长会话被移除过（大请求
-		// 交上游自然响应）。这里只挡「大到能把进程读死」的上传——读体是 io.ReadAll
-		// 无界的，一次几百 MB 的 body 就能把网关 OOM 掉。允许范围 8–512 MiB；
-		// 改动需重启进程。超限回 413（OpenAI 形状 / Anthropic 形状各自适配）。
+		// 交上游自然响应）。这里挡的是「读体 + 后续多次 parse/marshal 的峰值（≈5×body）
+		// 能把进程读死」的上传——2C/407MB 的小机器上 64MiB 默认值 2 个并发就 OOM，
+		// 所以缺省收紧到 8MiB。允许范围仍是 8–512 MiB；改动需重启进程。
+		// 超限回 413（OpenAI 形状 / Anthropic 形状各自适配）。
 		MaxPayloadBytes int64 `json:"max_payload_bytes"`
+		// MaxInflightBodyBytes 全局在途请求体字节预算（0 = 自动：4×max_payload_bytes，
+		// 封顶 64MiB）。读到的 body 在整个请求期间都占预算，超预算回 503。改动需重启。
+		MaxInflightBodyBytes int64 `json:"max_inflight_body_bytes"`
+		// MaxConcurrentRequests 全局在途请求数上限（0 = 默认 256）。SSE 写超时之外的
+		// 兜底：慢客户端 / 挂死上游不再无限占 goroutine 与账号在途名额。改动需重启。
+		MaxConcurrentRequests int `json:"max_concurrent_requests"`
 	} `json:"server"`
 
 	Cooldown struct {
@@ -883,7 +890,7 @@ func Default() *Config {
 	c.Cooldown.SoftRateMax = "2h"
 	c.Server.ReadTimeout = "300s"
 	c.Server.ShutdownTimeout = "30s"
-	c.Server.MaxPayloadBytes = 64 << 20
+	c.Server.MaxPayloadBytes = 8 << 20
 	c.Upstream.RestrictionHoldSeconds = 1800
 	c.Panel.Path = "/panel"
 	c.Panel.PackageDetailLimit = 5
@@ -1637,10 +1644,20 @@ func (c *Config) normalize() error {
 	// 请求体安全上限（OOM 护栏，不是预拦截）：0 = 用默认；越界直接报错——静默钳
 	// 会让护栏悄悄换成另一个数，运维以为配上了其实没配上。
 	if c.Server.MaxPayloadBytes == 0 {
-		c.Server.MaxPayloadBytes = 64 << 20
+		c.Server.MaxPayloadBytes = 8 << 20
 	}
 	if c.Server.MaxPayloadBytes < 8<<20 || c.Server.MaxPayloadBytes > 512<<20 {
 		return fmt.Errorf("server.max_payload_bytes: %d 超出允许范围 8–512 MiB", c.Server.MaxPayloadBytes)
+	}
+	// 全局在途 body 预算：0 = 自动（4×单请求上限，封顶 64MiB）；显式值越界直接报错
+	// （静默钳会让护栏悄悄换成另一个数）。
+	if c.Server.MaxInflightBodyBytes != 0 &&
+		(c.Server.MaxInflightBodyBytes < 8<<20 || c.Server.MaxInflightBodyBytes > 1<<30) {
+		return fmt.Errorf("server.max_inflight_body_bytes: %d 超出允许范围 8 MiB–1 GiB（0 = 自动）", c.Server.MaxInflightBodyBytes)
+	}
+	// 全局在途请求数上限：0 = 默认 256；负值无意义。
+	if c.Server.MaxConcurrentRequests < 0 {
+		return fmt.Errorf("server.max_concurrent_requests: 负值 %d 无意义（0 = 默认 256）", c.Server.MaxConcurrentRequests)
 	}
 	// 11140 连坐暂停时长：0 = 关闭（只保留命中即停手），负值无意义。
 	if c.Upstream.RestrictionHoldSeconds < 0 {

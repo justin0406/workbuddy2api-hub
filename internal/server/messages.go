@@ -1353,6 +1353,7 @@ func (w *messagesWriter) emit(event string, payload map[string]any) error {
 		w.hdrSent = true
 		w.status = http.StatusOK
 	}
+	upstream.TouchWriteDeadline(w.ResponseWriter)
 	if _, err := io.WriteString(w.ResponseWriter, "event: "+event+"\ndata: "+string(raw)+"\n\n"); err != nil {
 		return err
 	}

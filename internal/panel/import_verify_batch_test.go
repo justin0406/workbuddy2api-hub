@@ -61,7 +61,7 @@ func importVerifyPost(t *testing.T, pn *Panel, n int) (imported, skipped int, wa
 	fw, _ := mw.CreateFormFile("file", "accounts.json")
 	fw.Write(raw)
 	mw.Close()
-	req := httptest.NewRequest("POST", "/panel/api/import/cockpit", &buf)
+	req := newLoopbackRequest("POST", "/panel/api/import/cockpit", &buf)
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	rec := httptest.NewRecorder()
 	pn.ServeHTTP(rec, req)

@@ -20,7 +20,7 @@ func TestUpdateAPIRequiresAuthentication(t *testing.T) {
 	} {
 		p := newTestPanel()
 		rec := httptest.NewRecorder()
-		req := httptest.NewRequest(endpoint.method, endpoint.path, nil)
+		req := newLoopbackRequest(endpoint.method, endpoint.path, nil)
 		p.ServeHTTP(rec, req)
 		if rec.Code != http.StatusUnauthorized {
 			t.Errorf("%s: got %d", endpoint.path, rec.Code)
@@ -36,7 +36,7 @@ func TestUpdateAPIRequiresAuthentication(t *testing.T) {
 
 func TestUpdateStatusAndUnsupportedInstall(t *testing.T) {
 	p := New(Config{APIKey: "test-key", Updater: updater.New("dev", "", "", updater.Settings{AutoEnabled: true, AutoTime: "06:30"})})
-	req := httptest.NewRequest(http.MethodGet, "/panel/api/update", nil)
+	req := newLoopbackRequest(http.MethodGet, "/panel/api/update", nil)
 	req.Header.Set("Authorization", "Bearer test-key")
 	rec := httptest.NewRecorder()
 	p.ServeHTTP(rec, req)
@@ -54,7 +54,7 @@ func TestUpdateStatusAndUnsupportedInstall(t *testing.T) {
 	if payload["current_known"] != false {
 		t.Fatalf("API must expose current_known=false: %s", rec.Body.String())
 	}
-	req = httptest.NewRequest(http.MethodPost, "/panel/api/update/install", nil)
+	req = newLoopbackRequest(http.MethodPost, "/panel/api/update/install", nil)
 	req.Header.Set("Authorization", "Bearer test-key")
 	rec = httptest.NewRecorder()
 	p.ServeHTTP(rec, req)

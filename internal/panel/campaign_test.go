@@ -72,7 +72,7 @@ func TestCampaignStatusExposesReady(t *testing.T) {
 	p := campaignPanel(t, &claimed)
 
 	rec := httptest.NewRecorder()
-	p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/panel/api/campaign", nil))
+	p.ServeHTTP(rec, newLoopbackRequest(http.MethodGet, "/panel/api/campaign", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 	}
@@ -111,7 +111,7 @@ func TestCampaignClaimDryRunByDefault(t *testing.T) {
 	p := campaignPanel(t, &claimed)
 
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/panel/api/campaign/claim", strings.NewReader(`{}`))
+	req := newLoopbackRequest(http.MethodPost, "/panel/api/campaign/claim", strings.NewReader(`{}`))
 	req.Header.Set("Content-Type", "application/json")
 	p.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -143,7 +143,7 @@ func TestCampaignClaimRealRunClaimsReadyOnly(t *testing.T) {
 	p := campaignPanel(t, &claimed)
 
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/panel/api/campaign/claim",
+	req := newLoopbackRequest(http.MethodPost, "/panel/api/campaign/claim",
 		strings.NewReader(`{"dry_run":false,"uids":["cn-1"]}`))
 	req.Header.Set("Content-Type", "application/json")
 	p.ServeHTTP(rec, req)
@@ -173,7 +173,7 @@ func TestCampaignStatusSerializedAndCached(t *testing.T) {
 	p := campaignPanel(t, &claimed)
 	get := func(q string) int {
 		rec := httptest.NewRecorder()
-		p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/panel/api/campaign"+q, nil))
+		p.ServeHTTP(rec, newLoopbackRequest(http.MethodGet, "/panel/api/campaign"+q, nil))
 		return rec.Code
 	}
 	if c := get(""); c != http.StatusOK {
@@ -191,7 +191,7 @@ func TestCampaignStatusSerializedAndCached(t *testing.T) {
 
 func postCampaignClaim(p *Panel, ctx context.Context, body string) *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/panel/api/campaign/claim", strings.NewReader(body)).WithContext(ctx)
+	req := newLoopbackRequest(http.MethodPost, "/panel/api/campaign/claim", strings.NewReader(body)).WithContext(ctx)
 	req.Header.Set("Content-Type", "application/json")
 	p.ServeHTTP(rec, req)
 	return rec
@@ -291,7 +291,7 @@ func TestCampaignStatusDiscoversBannerCode(t *testing.T) {
 
 	read := func(q string) string {
 		rec := httptest.NewRecorder()
-		p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/panel/api/campaign"+q, nil))
+		p.ServeHTTP(rec, newLoopbackRequest(http.MethodGet, "/panel/api/campaign"+q, nil))
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 		}
@@ -330,7 +330,7 @@ func TestCampaignStatusFallsBackToDefaultCode(t *testing.T) {
 	p := campaignPanel(t, &claimed) // 夹具对 /v2/activity/workbuddy/banner 回 404
 
 	rec := httptest.NewRecorder()
-	p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/panel/api/campaign", nil))
+	p.ServeHTTP(rec, newLoopbackRequest(http.MethodGet, "/panel/api/campaign", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 	}

@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	_ "net/http/pprof" // WB2API_PPROF 打开时提供 /debug/pprof（默认无监听）
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -29,6 +30,7 @@ import (
 	"github.com/justin0406/workbuddy2api-hub/internal/auth"
 	"github.com/justin0406/workbuddy2api-hub/internal/balance"
 	"github.com/justin0406/workbuddy2api-hub/internal/credithist"
+	"github.com/justin0406/workbuddy2api-hub/internal/httpauth"
 	"github.com/justin0406/workbuddy2api-hub/internal/livecfg"
 	"github.com/justin0406/workbuddy2api-hub/internal/panel"
 	"github.com/justin0406/workbuddy2api-hub/internal/pool"
@@ -57,25 +59,54 @@ var appRepository = "justin0406/workbuddy2api-hub"
 // "0.0.0.0:7863" 或 ":7863"）等于把网关与面板 API 暴露给整个内网/公网。返回非空告警文本供启动日志
 // 打印，安全状态返回空串。首启自动生成的随机 key 不会命中——这是给「照抄样例 /
 // 显式清空」的最后提醒，不阻塞启动。
+//
+// 注意：非回环监听 + 弱密钥现在由 insecureKeyFatal 直接**拒绝启动**（fail-closed）；
+// 本函数只负责回环监听等「不致命但值得提醒」的场景。
 func insecureKeyWarning(listen, apiKey string) string {
 	if apiKey != "" && apiKey != "test_key" {
 		return ""
 	}
-	host, _, err := net.SplitHostPort(listen)
-	if err != nil {
-		host = listen // 非 host:port 形态：按具名地址保守处理（继续告警）
-	}
-	switch {
-	case host == "", host == "0.0.0.0", host == "::":
-		// 空 host = 所有网卡，维持告警
-	case host == "127.0.0.1", host == "::1", strings.EqualFold(host, "localhost"):
-		return "" // 只听回环：暴露面有限，不打扰
+	if !listenExposed(listen) {
+		return ""
 	}
 	what := "为空（网关与面板完全不鉴权）"
 	if apiKey != "" {
 		what = "为样例占位符 test_key"
 	}
 	return fmt.Sprintf("api_key %s，且监听 %s 非回环地址——对外无有效鉴权，请尽快修改配置里的 api_key", what, listen)
+}
+
+// listenExposed 监听地址是否对外暴露（非回环）。解析不出 host:port 形态或具名地址时
+// 一律按「暴露」保守处理——宁可多拒一次启动，不可把弱凭据放上公网。
+func listenExposed(listen string) bool {
+	host, _, err := net.SplitHostPort(listen)
+	if err != nil {
+		return true // 非 host:port 形态：保守按暴露处理
+	}
+	switch {
+	case host == "", host == "0.0.0.0", host == "::":
+		return true // 空 host = 所有网卡
+	case host == "127.0.0.1", host == "::1", strings.EqualFold(host, "localhost"):
+		return false
+	}
+	if ip, perr := netip.ParseAddr(host); perr == nil {
+		return !ip.IsLoopback()
+	}
+	return true // 具名地址：保守按暴露处理
+}
+
+// insecureKeyFatal 启动闸门：弱凭据（空 / 样例 test_key）叠加非回环监听 → 拒绝启动。
+// 逃生开关 WB2A_ALLOW_INSECURE=1 时退回旧行为（只告警）。
+// 只听回环时返回 nil（本地开发保持宽松；反代后面的弱凭据由 httpauth 按请求头 fail-closed）。
+func insecureKeyFatal(listen, apiKey string) error {
+	if !httpauth.WeakKey(apiKey) || httpauth.AllowInsecure() || !listenExposed(listen) {
+		return nil
+	}
+	what := "为空（网关与面板完全不鉴权）"
+	if apiKey != "" {
+		what = "为样例占位符 test_key"
+	}
+	return fmt.Errorf("api_key %s，且监听 %s 非回环地址", what, listen)
 }
 
 // usagePathFor 由 state 文件路径推出用量文件路径：同目录、文件名 usage.json。
@@ -165,6 +196,16 @@ func main() {
 		}
 	}
 
+	// 启动闸门（fail-closed）：弱凭据（空 / 样例 test_key）+ 非回环监听 → 拒绝启动。
+	// 只听回环时放行（本地开发）；反代后面的弱凭据由 httpauth 按代理转发头逐请求拒绝。
+	// 逃生开关 WB2A_ALLOW_INSECURE=1 退回旧行为并打醒目 WARN。
+	if httpauth.AllowInsecure() {
+		log.Printf("WARN: %s=1 —— 已关闭启动鉴权闸门与反代 fail-closed 保护，弱凭据部署等于裸奔，仅限临时排障使用", httpauth.InsecureEnv)
+	}
+	if err := insecureKeyFatal(cfg.Listen, cfg.APIKey); err != nil {
+		log.Fatalf("拒绝启动：%v——请在配置里设一个真实的 api_key（或临时用 %s=1 逃生）", err, httpauth.InsecureEnv)
+	}
+
 	auths, err := auth.LoadDir(cfg.AuthDir)
 	if err != nil {
 		log.Fatalf("load auths: %v", err)
@@ -238,6 +279,12 @@ func main() {
 	sessCount := func() int {
 		if sessRouter != nil {
 			return sessRouter.Count()
+		}
+		return 0
+	}
+	sessCap := func() int {
+		if sessRouter != nil {
+			return sessRouter.Cap()
 		}
 		return 0
 	}
@@ -761,6 +808,7 @@ func main() {
 		APIKey:            cfg.APIKey,
 		Session:           sessRouter,
 		StickyCount:       sessCount,
+		StickyCap:         sessCap,
 		StickyMaxMessages: cfg.SessionSticky.MaxMessages,
 		RedisMode:         redisMode,
 		SoftCooldown:      cfg.SoftRateDur,
@@ -802,8 +850,10 @@ func main() {
 		BurstCreditLimit: cfg.Budget.BurstCreditLimit,
 		CacheLowRate:     cfg.Budget.CacheLowRate,
 		// 入站请求体 OOM 护栏 + 11140 连坐暂停（两处都只在启动时读，改完需重启）。
-		MaxPayloadBytes: cfg.Server.MaxPayloadBytes,
-		RestrictionHold: time.Duration(cfg.Upstream.RestrictionHoldSeconds) * time.Second,
+		MaxPayloadBytes:       cfg.Server.MaxPayloadBytes,
+		MaxInflightBodyBytes:  cfg.Server.MaxInflightBodyBytes,
+		MaxConcurrentRequests: cfg.Server.MaxConcurrentRequests,
+		RestrictionHold:       time.Duration(cfg.Upstream.RestrictionHoldSeconds) * time.Second,
 		// 大请求体图片整形（WB2A_SHAPE_*，默认关闭）：启动时读取，改完需重启。
 		Shape: server.ShapeOptionsFromEnv(),
 		// 等上游首帧期间的 SSE 注释帧间隔（server.head_keepalive，缺省 1.5s）。
@@ -824,6 +874,9 @@ func main() {
 	// 模型限流映射 tracker 的后台刷新（重算额度快照、落盘策略）挂在服务生命周期上：
 	// ctx 一取消就停，不留孤儿 goroutine。
 	modelLimits.Start(ctx)
+	// 剩余配额预测的除数快照：后台预计算（每 15s 重建一次，事件簿变脏则下一拍重建），
+	// 选号热路径（pool.pick 持写锁）只做一次原子读——全量用量聚合绝不进锁。
+	go predictor.Start(ctx)
 	proxyCtx, stopProxies := context.WithCancel(ctx)
 	proxyDone := make(chan struct{})
 	defer func() { stopProxies(); <-proxyDone }()
@@ -1334,6 +1387,13 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		gw.SetCallers(newCfg.Callers) // 具名调用方热重载：改名/换 key/调限流都不需要重启
 	}
 
+	// 面板口令热生效：Panel 启动时只从 Config 拷贝一次 passwordHash，不更新的话
+	// 面板改完口令仍按旧口令放行（前端还提示「已保存并立即生效」）。
+	// SetPasswordHash 同时清空已验证 token 缓存，旧口令的 Bearer 立刻失效。
+	if pn != nil {
+		pn.SetPasswordHash(newCfg.Panel.PasswordHash)
+	}
+
 	return restartRequiredFields(baseline, newCfg), nil
 }
 
@@ -1433,6 +1493,8 @@ func restartRequiredFields(current, next *Config) []string {
 	// 以下各项同样只在装配期注入（NewHandler/探针启动），saveConfig 不更新，漏列会让
 	// 面板报「已保存」而运行值没变。
 	changed("server.max_payload_bytes", current.Server.MaxPayloadBytes, next.Server.MaxPayloadBytes)
+	changed("server.max_inflight_body_bytes", current.Server.MaxInflightBodyBytes, next.Server.MaxInflightBodyBytes)
+	changed("server.max_concurrent_requests", current.Server.MaxConcurrentRequests, next.Server.MaxConcurrentRequests)
 	changed("server.head_keepalive", current.Server.HeadKeepalive, next.Server.HeadKeepalive)
 	changed("server.pseudo_stream", current.Server.PseudoStream, next.Server.PseudoStream)
 	if !maps.Equal(current.Upstream.ModelHeaderTimeoutSeconds, next.Upstream.ModelHeaderTimeoutSeconds) {

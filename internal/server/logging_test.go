@@ -148,6 +148,7 @@ func TestRequestMetricsCapturesClientInfo(t *testing.T) {
 	})
 	reqLog := reqlog.New(reqlog.Config{})
 	h := NewHandler(Config{
+		APIKey:           "k", // 反代后弱凭据 fail-closed，测试用真实 key
 		Pool:             testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999}),
 		Upstream:         up,
 		RequestLog:       reqLog,
@@ -157,6 +158,7 @@ func TestRequestMetricsCapturesClientInfo(t *testing.T) {
 		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[]}`))
 	// 反代与网关同机（Caddy 127.0.0.1）时才采信 XFF，见 requestClientIP。
 	req.RemoteAddr = "127.0.0.1:5000"
+	req.Header.Set("Authorization", "Bearer k")
 	req.Header.Set("X-Forwarded-For", "203.0.113.7, 10.0.0.1")
 	req.Header.Set("User-Agent", "python-requests/2.31.0")
 	rec := httptest.NewRecorder()
@@ -192,6 +194,7 @@ func TestRequestMetricsCoversAllProtocolEntries(t *testing.T) {
 			up := newFakeUpstream(t, func(string) (int, string, bool) { return 200, sseOK, true })
 			reqLog := reqlog.New(reqlog.Config{})
 			h := NewHandler(Config{
+				APIKey:           "k", // 反代后弱凭据 fail-closed，测试用真实 key
 				Pool:             testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999}),
 				Upstream:         up,
 				RequestLog:       reqLog,
@@ -199,6 +202,7 @@ func TestRequestMetricsCoversAllProtocolEntries(t *testing.T) {
 			})
 			req := httptest.NewRequest("POST", tc.path, strings.NewReader(tc.body))
 			req.RemoteAddr = "127.0.0.1:5000" // 同机反代
+			req.Header.Set("Authorization", "Bearer k")
 			req.Header.Set("X-Forwarded-For", "203.0.113.7, 10.0.0.1")
 			req.Header.Set("User-Agent", "codex_cli_rs/0.44.0")
 			rec := httptest.NewRecorder()
@@ -224,12 +228,14 @@ func TestRequestMetricsClientInfoDisabled(t *testing.T) {
 	})
 	reqLog := reqlog.New(reqlog.Config{})
 	h := NewHandler(Config{
+		APIKey:     "k", // 反代后弱凭据 fail-closed，测试用真实 key
 		Pool:       testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999}),
 		Upstream:   up,
 		RequestLog: reqLog,
 	})
 	req := httptest.NewRequest("POST", "/v1/chat/completions",
 		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[]}`))
+	req.Header.Set("Authorization", "Bearer k")
 	req.Header.Set("X-Forwarded-For", "203.0.113.7")
 	req.Header.Set("User-Agent", "python-requests/2.31.0")
 	h.ServeHTTP(httptest.NewRecorder(), req)

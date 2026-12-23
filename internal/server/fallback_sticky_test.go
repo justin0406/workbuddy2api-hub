@@ -110,10 +110,12 @@ func TestChatStickySurvivesModelFallback(t *testing.T) {
 		ModelFallback: func() map[string]string { return map[string]string{"deepseek-v4.1-flash": "deepseek-v4.1-flash-sg"} },
 	})
 	// 会话键选成粘性哈希落到 u2（下标 1）：与随机源固定的池选号（恒 u1）区分开。
+	// Router 内的键先经 session.StoreKey 派生（sha256 前 16 字节）再做 FNV 取模，
+	// 所以这里按派生键挑。
 	key := ""
 	for i := 0; i < 1000; i++ {
 		k := fmt.Sprintf("conv-%d", i)
-		if fnvIndex(k, 2) == 1 {
+		if fnvIndex(session.StoreKey(k), 2) == 1 {
 			key = k
 			break
 		}

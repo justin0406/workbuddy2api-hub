@@ -18,7 +18,7 @@ func TestOverviewCarriesRescueToday(t *testing.T) {
 		RescueToday: func() map[string]int { return map[string]int{"narration": 3, "toolonly": 1} },
 	})
 	rec := httptest.NewRecorder()
-	pn.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/panel/api/overview", nil))
+	pn.ServeHTTP(rec, newLoopbackRequest(http.MethodGet, "/panel/api/overview", nil))
 	var d struct {
 		RescueToday map[string]int `json:"rescue_today"`
 	}

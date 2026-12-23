@@ -41,7 +41,7 @@ func TestAppJSSyntax(t *testing.T) {
 func TestIndexHTMLNoInlineScript(t *testing.T) {
 	p := newTestPanel()
 	rec := httptest.NewRecorder()
-	p.ServeHTTP(rec, httptest.NewRequest("GET", "/panel/", nil))
+	p.ServeHTTP(rec, newLoopbackRequest("GET", "/panel/", nil))
 	body := rec.Body.String()
 
 	rest := body
@@ -1199,7 +1199,7 @@ process.stdout.write(JSON.stringify({
 func TestLogoutWired(t *testing.T) {
 	p := newTestPanel()
 	rec := httptest.NewRecorder()
-	p.ServeHTTP(rec, httptest.NewRequest("GET", "/panel/", nil))
+	p.ServeHTTP(rec, newLoopbackRequest("GET", "/panel/", nil))
 	if !strings.Contains(rec.Body.String(), `id="btnLogout"`) {
 		t.Error(`index.html 缺少登出按钮 id="btnLogout"`)
 	}
@@ -1290,7 +1290,7 @@ console.log('OK');
 func TestIndexHTMLConfigInputsUnique(t *testing.T) {
 	p := newTestPanel()
 	rec := httptest.NewRecorder()
-	p.ServeHTTP(rec, httptest.NewRequest("GET", "/panel/", nil))
+	p.ServeHTTP(rec, newLoopbackRequest("GET", "/panel/", nil))
 	body := rec.Body.String()
 
 	re := regexp.MustCompile(`<input[^>]*>`)
@@ -2876,7 +2876,7 @@ func stripJSCommentsAndStrings(src string) string {
 func TestIndexHTMLNoInlineEventHandlers(t *testing.T) {
 	p := newTestPanel()
 	rec := httptest.NewRecorder()
-	p.ServeHTTP(rec, httptest.NewRequest("GET", "/panel/", nil))
+	p.ServeHTTP(rec, newLoopbackRequest("GET", "/panel/", nil))
 	body := rec.Body.String()
 
 	// 只认「空格 + onxxx=」这种真事件属性，避开 JSON/文案里的同名子串。

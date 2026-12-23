@@ -28,7 +28,7 @@ func TestBatchEndpointsRejectConcurrentRuns(t *testing.T) {
 		"/panel/api/balance_all",
 	} {
 		rec := httptest.NewRecorder()
-		req := httptest.NewRequest("POST", path, nil)
+		req := newLoopbackRequest("POST", path, nil)
 		req.Header.Set("Authorization", "Bearer test-key")
 		p.ServeHTTP(rec, req)
 		if rec.Code != http.StatusConflict {
@@ -38,7 +38,7 @@ func TestBatchEndpointsRejectConcurrentRuns(t *testing.T) {
 	// 闸门释放后恢复 501（无 scheduler 的既有语义），不再 409。
 	p.batchRunning.Store(false)
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest("POST", "/panel/api/checkin_all", nil)
+	req := newLoopbackRequest("POST", "/panel/api/checkin_all", nil)
 	req.Header.Set("Authorization", "Bearer test-key")
 	p.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNotImplemented {
@@ -82,7 +82,7 @@ func TestModelsCacheShortTTL(t *testing.T) {
 
 	get := func(query string) (int, bool) {
 		rec := httptest.NewRecorder()
-		req := httptest.NewRequest("GET", "/panel/api/models"+query, nil)
+		req := newLoopbackRequest("GET", "/panel/api/models"+query, nil)
 		req.Header.Set("Authorization", "Bearer k")
 		pn.ServeHTTP(rec, req)
 		var resp struct {

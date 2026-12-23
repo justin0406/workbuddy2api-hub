@@ -46,7 +46,7 @@ func WriteKeep(path string, b []byte, perm fs.FileMode) error {
 // json.Valid / json.Unmarshal 直接报 invalid character '\ufeff'——hub #62 的同款
 // 触发面之一。在读取边界剥掉，比在每个调用方各自处理便宜。
 func stripBOM(b []byte) []byte {
-	return bytes.TrimPrefix(b, []byte{0xEF, 0xBB, 0xBF})
+	return bytes.TrimPrefix(b, bomPrefix)
 }
 
 // Read 读 path；内容通不过 valid（nil 表示 json.Valid）时回退到 <path>.bak。
@@ -75,6 +75,15 @@ func Read(path string, valid func([]byte) bool) ([]byte, error) {
 // keep 把 path 现有的有效内容留成 .bak（与 .bak 相同则跳过）。
 // BOM 正文剥掉后入库：.bak 是「上一份好副本」，留一份带 BOM 的会让下次回退
 // 读到 \ufeff 前缀（下游若不再剥就真坏了）。
+//
+// 落盘热路径（usage/balance 每 30s、pool 每 5s）都走这里，旧实现每次要
+// 「读 path + 读 .bak + 写 .bak（含 fsync）」——50MB 的 usage.json 就是每 30s
+// 多两次整份读加一次整份写。现在分两条路：
+//   - 正文是干净 JSON（无 BOM）：**硬链接轮换**——把 path 链成 .bak，零拷贝、
+//     零写盘、path 本身不消失（随后 replace 才换新内容），也不再读旧 .bak；
+//   - 带 BOM 或文件系统不支持硬链接：回落旧路径（读 .bak 比对 → 写 .bak）。
+//
+// 坏内容（不是合法 JSON）仍旧另存 <path>.bad-<时间>，绝不拿它污染 .bak。
 func keep(path string, perm fs.FileMode) error {
 	prev, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -83,6 +92,7 @@ func keep(path string, perm fs.FileMode) error {
 	if err != nil {
 		return err
 	}
+	hadBOM := bytes.HasPrefix(prev, bomPrefix)
 	prev = stripBOM(prev)
 	if !json.Valid(prev) {
 		bad := path + ".bad-" + time.Now().Format("20060102-150405")
@@ -92,10 +102,41 @@ func keep(path string, perm fs.FileMode) error {
 		log.Printf("WARN: safefile: %s %s，已另存 %s", path, describe(prev), bad)
 		return nil
 	}
+	if !hadBOM {
+		if err := rotateByLink(path, perm); err == nil {
+			return nil
+		}
+		// 硬链接不可用（文件系统不支持 / 跨设备 / 权限）：回落读写路径。
+	}
 	if old, err := os.ReadFile(Bak(path)); err == nil && bytes.Equal(old, prev) {
 		return nil
 	}
 	return replace(Bak(path), prev, perm)
+}
+
+// bomPrefix UTF-8 BOM（见 stripBOM）。
+var bomPrefix = []byte{0xEF, 0xBB, 0xBF}
+
+// rotateByLink 用硬链接把 path 现有的内容留成 .bak：先链到同目录临时名，
+// 再原子改名覆盖旧 .bak。全程不读、不写、不 fsync 任何数据块，path 也不消失。
+// 失败时调用方回落「读 .bak 比对 + 写 .bak」。
+func rotateByLink(path string, perm fs.FileMode) error {
+	bak := Bak(path)
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".baklink.*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	_ = f.Close()
+	// CreateTemp 建的是空文件；Link 要求目标不存在。
+	_ = os.Remove(tmp)
+	defer func() { _ = os.Remove(tmp) }()
+	if err := os.Link(path, tmp); err != nil {
+		return err
+	}
+	// .bak 沿用 path 的 inode 权限；显式对齐到调用方要求的 perm（与旧实现一致）。
+	_ = os.Chmod(tmp, perm)
+	return os.Rename(tmp, bak)
 }
 
 // replace 写临时文件 → fsync → rename。

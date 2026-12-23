@@ -285,7 +285,7 @@ func (e *upgEnv) importCockpit(accounts []map[string]any) (int, string) {
 	if err := mw.Close(); err != nil {
 		e.t.Fatal(err)
 	}
-	req := httptest.NewRequest("POST", "/panel/api/import/cockpit", &buf)
+	req := newLoopbackRequest("POST", "/panel/api/import/cockpit", &buf)
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	req.Header.Set("Authorization", "Bearer test-key")
 	rr := httptest.NewRecorder()
@@ -299,7 +299,7 @@ func (e *upgEnv) importCockpit(accounts []map[string]any) (int, string) {
 
 func upgGet(t *testing.T, p *Panel, path string) (int, string) {
 	t.Helper()
-	req := httptest.NewRequest("GET", path, nil)
+	req := newLoopbackRequest("GET", path, nil)
 	req.Header.Set("Authorization", "Bearer test-key")
 	rr := httptest.NewRecorder()
 	p.ServeHTTP(rr, req)
@@ -308,7 +308,7 @@ func upgGet(t *testing.T, p *Panel, path string) (int, string) {
 
 func upgPost(t *testing.T, p *Panel, path string) (int, string) {
 	t.Helper()
-	req := httptest.NewRequest("POST", path, nil)
+	req := newLoopbackRequest("POST", path, nil)
 	req.Header.Set("Authorization", "Bearer test-key")
 	rr := httptest.NewRecorder()
 	p.ServeHTTP(rr, req)

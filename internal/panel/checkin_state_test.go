@@ -52,7 +52,7 @@ func doCheckin(t *testing.T, up *upstream.Client) checkinResponse {
 	t.Helper()
 	p := New(Config{Pool: poolOfOne(t), Upstream: up})
 	rec := httptest.NewRecorder()
-	p.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/panel/api/accounts/cn-1/checkin", nil))
+	p.ServeHTTP(rec, newLoopbackRequest(http.MethodPost, "/panel/api/accounts/cn-1/checkin", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 	}

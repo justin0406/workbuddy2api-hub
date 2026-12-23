@@ -54,7 +54,7 @@ func TestPanelImageModelMeasuredCreditFallback(t *testing.T) {
 
 	pn := New(Config{Version: "test", APIKey: "k", Pool: p, Upstream: up, Usage: rec})
 	rec2 := httptest.NewRecorder()
-	req := httptest.NewRequest("GET", "/panel/api/models", nil)
+	req := newLoopbackRequest("GET", "/panel/api/models", nil)
 	req.Header.Set("Authorization", "Bearer k")
 	pn.ServeHTTP(rec2, req)
 	if rec2.Code != 200 {
@@ -122,7 +122,7 @@ func TestPanelImageModelCreditWithCatalogPrice(t *testing.T) {
 
 	pn := New(Config{Version: "test", Pool: p, Upstream: up, Usage: rec})
 	rec2 := httptest.NewRecorder()
-	req := httptest.NewRequest("GET", "/panel/api/models", nil)
+	req := newLoopbackRequest("GET", "/panel/api/models", nil)
 	pn.ServeHTTP(rec2, req)
 	if rec2.Code != 200 {
 		t.Fatalf("code=%d body=%s", rec2.Code, rec2.Body.String())

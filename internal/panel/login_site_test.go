@@ -59,7 +59,7 @@ func TestLoginStartRecordsSiteAndDecoratesURL(t *testing.T) {
 
 	p := New(Config{})
 	rec := httptest.NewRecorder()
-	p.loginStart(rec, httptest.NewRequest("POST", "/panel/api/login/start",
+	p.loginStart(rec, newLoopbackRequest("POST", "/panel/api/login/start",
 		strings.NewReader(`{"site":"intl"}`)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
@@ -117,7 +117,7 @@ func TestLoginStartLegacyRealm(t *testing.T) {
 
 	p := New(Config{})
 	rec := httptest.NewRecorder()
-	p.loginStart(rec, httptest.NewRequest("POST", "/panel/api/login/start",
+	p.loginStart(rec, newLoopbackRequest("POST", "/panel/api/login/start",
 		strings.NewReader(`{"realm":"global"}`)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
@@ -146,7 +146,7 @@ func TestLoginPollFatalLicenseCode(t *testing.T) {
 	p := New(Config{})
 	p.logins = map[string]loginSession{"st1": {created: time.Now(), realm: "cn", site: "cn"}}
 	rec := httptest.NewRecorder()
-	p.loginPoll(rec, httptest.NewRequest("GET", "/panel/api/login/poll?state=st1", nil))
+	p.loginPoll(rec, newLoopbackRequest("GET", "/panel/api/login/poll?state=st1", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
 	}
@@ -186,7 +186,7 @@ func TestLoginPollPendingCodeKeepsPolling(t *testing.T) {
 	p := New(Config{})
 	p.logins = map[string]loginSession{"st2": {created: time.Now(), realm: "cn", site: "cn"}}
 	rec := httptest.NewRecorder()
-	p.loginPoll(rec, httptest.NewRequest("GET", "/panel/api/login/poll?state=st2", nil))
+	p.loginPoll(rec, newLoopbackRequest("GET", "/panel/api/login/poll?state=st2", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
 	}

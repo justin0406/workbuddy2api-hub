@@ -35,6 +35,10 @@ func (p *Panel) getConfig(w http.ResponseWriter, r *http.Request) {
 // saveConfig 保存配置：body 直接是配置 JSON（前端按 schema 组装完整对象）。
 // SaveConfig 闭包内部完成校验+落盘+热应用；校验失败返回 400 且不写盘。
 func (p *Panel) saveConfig(w http.ResponseWriter, r *http.Request) {
+	// 高危端点（改配置可换 api_key / 监听 / 口令）：口令模式下二次校验。
+	if !p.requirePanelPassword(w, r) {
+		return
+	}
 	if p.cfg.SaveConfig == nil {
 		writeErr(w, http.StatusNotImplemented, "config api not available")
 		return

@@ -148,3 +148,33 @@ func TestReadCustomValidator(t *testing.T) {
 		t.Fatalf("Read = %s, %v", got, err)
 	}
 }
+
+// 硬链接轮换（keep 的快路径）不留临时文件、.bak 权限与调用方一致，
+// 且连续多轮轮换后 .bak 恒为「上一份」而不是更早的一份。
+func TestWriteKeepLinkRotationLeavesNoTemp(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "usage.json")
+	write(t, p, []byte(`{"v":1}`))
+	for i := 2; i <= 4; i++ {
+		if err := WriteKeep(p, []byte(`{"v":`+string(rune('0'+i))+`}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := strings.TrimSpace(string(read(t, Bak(p)))); got != `{"v":3}` {
+		t.Fatalf(".bak = %s, want {\"v\":3}", got)
+	}
+	if fi, err := os.Stat(Bak(p)); err != nil {
+		t.Fatal(err)
+	} else if perm := fi.Mode().Perm(); perm != 0o600 {
+		t.Fatalf(".bak perm = %o, want 600", perm)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".baklink.") || strings.HasPrefix(e.Name(), ".") {
+			t.Fatalf("残留临时文件: %s", e.Name())
+		}
+	}
+}

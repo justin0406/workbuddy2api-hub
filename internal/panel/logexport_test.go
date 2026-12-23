@@ -36,7 +36,7 @@ func newExportPanel(t *testing.T) (*Panel, *LogStore) {
 func TestLogsExportDisabled(t *testing.T) {
 	p := New(Config{Version: "test", AuthDir: t.TempDir()})
 	rec := httptest.NewRecorder()
-	p.logsExportHandler(rec, httptest.NewRequest(http.MethodGet, "/panel/api/logs/export?days=3", nil))
+	p.logsExportHandler(rec, newLoopbackRequest(http.MethodGet, "/panel/api/logs/export?days=3", nil))
 	if rec.Code != http.StatusNotImplemented {
 		t.Fatalf("status = %d want 501", rec.Code)
 	}
@@ -48,7 +48,7 @@ func TestLogsExportServesZip(t *testing.T) {
 	store.Append(LogEntry{TS: cst.Now().Add(-time.Minute), Ch: ChSys, Text: "export me"})
 
 	rec := httptest.NewRecorder()
-	p.logsExportHandler(rec, httptest.NewRequest(http.MethodGet, "/panel/api/logs/export?days=1", nil))
+	p.logsExportHandler(rec, newLoopbackRequest(http.MethodGet, "/panel/api/logs/export?days=1", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d want 200（body=%s）", rec.Code, rec.Body.String())
 	}
@@ -72,7 +72,7 @@ func TestLogsExportEmptyRange404(t *testing.T) {
 	rec := httptest.NewRecorder()
 	// RFC3339 的时区偏移里带 "+"，裸拼进 query 会被解析成空格（服务端随即报 400），
 	// 必须编码——这也是给 curl 用户的提醒：from/to 记得 urlencode。
-	req := httptest.NewRequest(http.MethodGet,
+	req := newLoopbackRequest(http.MethodGet,
 		"/panel/api/logs/export?from="+url.QueryEscape(time.Now().Add(24*time.Hour).Format(time.RFC3339))+
 			"&to="+url.QueryEscape(time.Now().Add(48*time.Hour).Format(time.RFC3339)), nil)
 	p.logsExportHandler(rec, req)
@@ -99,7 +99,7 @@ func TestLogsExportClampsToRetention(t *testing.T) {
 
 	// days=999 仍应成功（只是被钳到 3 天），不该因为参数越界直接报错。
 	rec := httptest.NewRecorder()
-	p.logsExportHandler(rec, httptest.NewRequest(http.MethodGet, "/panel/api/logs/export?days=999", nil))
+	p.logsExportHandler(rec, newLoopbackRequest(http.MethodGet, "/panel/api/logs/export?days=999", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d want 200（days 应被钳制而不是拒绝）", rec.Code)
 	}
@@ -116,7 +116,7 @@ func TestLogsExportRejectsBadRange(t *testing.T) {
 	}
 	for _, target := range cases {
 		rec := httptest.NewRecorder()
-		p.logsExportHandler(rec, httptest.NewRequest(http.MethodGet, target, nil))
+		p.logsExportHandler(rec, newLoopbackRequest(http.MethodGet, target, nil))
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("%s → status %d want 400", target, rec.Code)
 		}

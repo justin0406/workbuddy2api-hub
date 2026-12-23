@@ -3,6 +3,8 @@ package server
 import (
 	"encoding/json"
 	"net/http"
+
+	"github.com/justin0406/workbuddy2api-hub/internal/upstream"
 )
 
 // sseCommitWriter 记录流式响应是否已经提交（写过字节或 flush 过）。
@@ -68,6 +70,7 @@ func (c *sseCommitWriter) writeErrorFrameExtra(status int, typ, code, msg, hint 
 	// 具名事件：OpenAI 系客户端按 data: 解析、忽略 event: 行，多这一行不影响它们；
 	// 而按事件名分流的客户端（自建代理、SSE 中间件、部分 SDK 的错误钩子）只认
 	// `event: error`，没有它就要等 [DONE] 后才发现「这轮其实失败了」。
+	upstream.TouchWriteDeadline(c.ResponseWriter)
 	_, _ = c.Write([]byte("event: error\ndata: " + string(body) + "\n\ndata: [DONE]\n\n"))
 	c.Flush()
 }

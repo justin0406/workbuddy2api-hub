@@ -55,7 +55,7 @@ func TestUsageHandlerAcceptsExplicitRange(t *testing.T) {
 
 	get := func(query string) map[string]any {
 		t.Helper()
-		req := httptest.NewRequest("GET", "/panel/api/usage"+query, nil)
+		req := newLoopbackRequest("GET", "/panel/api/usage"+query, nil)
 		req.Header.Set("Authorization", "Bearer k")
 		rr := httptest.NewRecorder()
 		p.ServeHTTP(rr, req)
@@ -107,7 +107,7 @@ func TestRequestLogsEmptyRangeReturnsArray(t *testing.T) {
 
 	p := New(Config{Version: "test", APIKey: "k", Pool: pool.New(""), RequestLog: rec})
 	future := strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10)
-	req := httptest.NewRequest("GET", "/panel/api/request_logs?from="+future, nil)
+	req := newLoopbackRequest("GET", "/panel/api/request_logs?from="+future, nil)
 	req.Header.Set("Authorization", "Bearer k")
 	rr := httptest.NewRecorder()
 	p.ServeHTTP(rr, req)

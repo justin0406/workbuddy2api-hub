@@ -1,6 +1,7 @@
 {
   "listen": "127.0.0.1:7863",
-  "api_key": "test_key",
+  "_api_key_comment": "api_key 必须填一个真实的随机密钥（不要留空，也不要用样例占位符 test_key）：空值 = 网关与面板完全不鉴权，只在纯本机直连时可用；一旦监听非回环地址或请求经过反代（带 X-Forwarded-For 等转发头），弱凭据会被拒绝启动 / 逐请求 401。首次运行（config.json 不存在）时程序会自动生成随机 key；临时排障可用 WB2A_ALLOW_INSECURE=1 逃生。",
+  "api_key": "",
   "callers": [],
   "auth_dir": "./auths",
   "state_file": "./data/state.json",
@@ -9,7 +10,12 @@
     "read_timeout": "300s",
     "shutdown_timeout": "30s",
     "pseudo_stream": false,
-    "max_payload_bytes": 67108864,
+    "max_payload_bytes": 8388608,
+    "_max_payload_comment": "入站请求体安全上限（字节），缺省 8MiB。读体后 handler 会多次 parse/marshal（峰值≈5×body），2C/407MB 机器上 64MiB 默认值 2 个并发就 OOM。范围 8–512MiB；改动需重启。",
+    "max_inflight_body_bytes": 0,
+    "_max_inflight_body_comment": "全局在途请求体字节预算；0 = 自动（4×max_payload_bytes，封顶 64MiB）。超预算回 503。改动需重启。",
+    "max_concurrent_requests": 0,
+    "_max_concurrent_requests_comment": "全局在途请求数上限；0 = 默认 256。SSE 写超时之外的兜底。改动需重启。",
     "head_keepalive": "1500ms"
   },
   "panel": {

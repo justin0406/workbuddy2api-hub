@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -33,7 +34,12 @@ import (
 )
 
 // hourlyKeep 小时桶的保留时长；超出后折叠为日桶。
-const hourlyKeep = 90 * 24 * time.Hour
+//
+// 旧值 90 天：小时桶 = 账号数 × 模型数 × 2160 小时，几十个号就能把 40 万桶的上限打满
+// （≈130MB 常驻），而预测层只看撞线前 72h、面板小时级曲线也没人翻三个月前。
+// 取 72h：覆盖「今天/昨天/前天」的预测样本与周内尖峰对比；更早的由日桶（dayKeep）保留。
+// var 而非 const：测试要调小才能覆盖折叠路径。
+var hourlyKeep = 72 * time.Hour
 
 // dayKeep 日桶的保留时长；超出即淘汰（内存与落盘同时收缩）。
 //
@@ -49,7 +55,7 @@ const hourlyKeep = 90 * 24 * time.Hour
 var dayKeep = 400 * 24 * time.Hour
 
 // rollupEvery 后台折叠/淘汰的最小间隔。Rollup 是 O(桶数) 的全量扫描，不能每 30s
-// 跟着落盘 tick 跑；小时桶按 90 天保留、精确到小时，小时级触发绰绰有余。
+// 跟着落盘 tick 跑；小时桶按 hourlyKeep（72h）保留、精确到小时，小时级触发绰绰有余。
 // 桶数超 maxBuckets 时不看这个间隔，立即折（硬上限优先）。
 const rollupEvery = time.Hour
 
@@ -57,8 +63,22 @@ const rollupEvery = time.Hour
 const flushInterval = 30 * time.Second
 
 // maxBuckets 桶数硬上限。超过时立即触发一次折叠，避免异常流量把内存/文件撑爆。
+//
+// 旧值 40 万（单桶约 90B 落盘、内存里更大）≈130MB 常驻，对 407MB 的小机器是灾难。
+// 取 2 万：约 2–4MB 落盘、内存十 MB 量级，由内存预算反推；可用环境变量
+// WB2A_USAGE_MAX_BUCKETS 覆盖（>0 生效）。注意上限只靠「折叠小时桶」回收——
+// 日桶要守 dayKeep（400 天同比口径），若 (账号×模型×天数) 本身超过上限，折叠无从下手，
+// 此时只会打 WARN（见 Rollup）。
 // var 而非 const：测试要把它调小才能覆盖该守卫。
-var maxBuckets = 400_000
+var maxBuckets = 20_000
+
+func init() {
+	if v := strings.TrimSpace(os.Getenv("WB2A_USAGE_MAX_BUCKETS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			maxBuckets = n
+		}
+	}
+}
 
 // hourLayout / dayLayout 分片键的时间格式（本地时区，与用户直觉一致）。
 const (
@@ -123,6 +143,8 @@ type Recorder struct {
 	started time.Time
 	// lastRollup 上次 Rollup 的时刻（仅用于后台节流）。
 	lastRollup time.Time
+	// warnedOverCap 日桶本身超上限的 WARN 只打一次（否则每 30s 刷屏）。
+	warnedOverCap bool
 
 	// version 每次桶集合变化（Add 新建桶 / Rollup 折叠或淘汰 / load）自增。
 	// ModelIndex 的缓存据此判断「桶没变就不必重建」。
@@ -320,7 +342,7 @@ func (r *Recorder) Rollup(now time.Time) {
 		ts       time.Time
 	}
 	// 候选 = 全部小时桶（该不该折在下面的应用循环里判：年龄达标 或 桶数超硬上限）。
-	// 上限是硬性的：Start 的守卫超限时调的就是本函数，只折 90 天前的桶在异常流量下
+	// 上限是硬性的：Start 的守卫超限时调的就是本函数，只折到龄的桶在异常流量下
 	// 永远折不下来（新桶都在保留窗口内）——那守卫等于空转。
 	// 天花板：若每个 (账号,模型,倍率) 每小时都唯一，折叠无损但降不下来，这种情况
 	// 只能靠保留策略兜（无损折叠换不来更小的上界）。
@@ -402,6 +424,13 @@ func (r *Recorder) Rollup(now time.Time) {
 		r.dirty = true
 		r.version++
 		log.Printf("[usage] 淘汰 %d 个超期日桶（保留最近 %v，现 %d 桶）", evicted, dayKeep, len(r.buckets))
+	}
+	// 上限只靠折叠小时桶回收；日桶要守 dayKeep（同比口径），折不动就是折不动。
+	// 这里明确说出来，免得运维以为「配了上限就一定不超」。
+	if len(r.buckets) > maxBuckets && !r.warnedOverCap {
+		r.warnedOverCap = true
+		log.Printf("WARN: [usage] 桶数 %d 超过上限 %d，但只剩日桶（受 dayKeep=%v 约束，折叠无法回收）——如需硬约束请调小 WB2A_USAGE_MAX_BUCKETS 或缩短 dayKeep",
+			len(r.buckets), maxBuckets, dayKeep)
 	}
 }
 
@@ -724,7 +753,7 @@ func (r *Recorder) SnapshotWindow(w Window, nicks map[string]string, currentRate
 	rateCache := map[string]string{}
 
 	// 数据起点（全库最早分片）：不受窗口影响，表示"记录自何时开始"。scope 字典序
-	// 即时间序（同前缀内同格式排序；"d:" 恒早于 "h:"——日桶只来自 90 天前的小时折叠）。
+	// 即时间序（同前缀内同格式排序；"d:" 恒早于 "h:"——日桶只来自 hourlyKeep 之前的小时折叠）。
 	since := ""
 	matched := 0
 	for i := range bs {

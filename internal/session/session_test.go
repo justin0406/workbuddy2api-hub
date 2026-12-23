@@ -259,7 +259,7 @@ func TestConcurrentSameKeyAssignsOnce(t *testing.T) {
 // boundUID 直接读绑定 uid（不触发 Resolve 的重分配），供 Bind 系列测试断言用（包内私有 helper）。
 func (r *Router) boundUID(key string) (string, bool) {
 	r.mu.RLock()
-	e, ok := r.entries[key]
+	e, ok := r.entries[normalizeKey(key)] // 运行期键统一派生（sha256 前 16 字节）
 	r.mu.RUnlock()
 	return e.lead(), ok
 }
@@ -290,7 +290,7 @@ func TestBindOverridesAndMirrors(t *testing.T) {
 	if n != 2 {
 		t.Errorf("SetBind mirror count=%d want 2", n)
 	}
-	if binds["c1"] != "a2" {
+	if binds[normalizeKey("c1")] != "a2" {
 		t.Errorf("mirrored bind should be a2, got %s", binds["c1"])
 	}
 }

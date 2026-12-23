@@ -52,7 +52,7 @@ func TestGlobalTaskReadReturnsCapabilitiesAndNormalizedIDs(t *testing.T) {
 	up.HTTP, up.ChatHTTP, up.ChatBaseGlobal = srv.Client(), nil, srv.URL
 	p := panelWithTestAccount(testRealmAuth(t, "global-1", "global"), up)
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/panel/api/accounts/global-1/tasks", nil)
+	req := newLoopbackRequest(http.MethodGet, "/panel/api/accounts/global-1/tasks", nil)
 	p.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
@@ -115,7 +115,7 @@ func TestGlobalTaskWriteEndpointsDoNotCallUpstream(t *testing.T) {
 		{"/panel/api/accounts/global-1/tasks/claim", `{"task_code":"first_chat"}`},
 	} {
 		rec := httptest.NewRecorder()
-		req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+		req := newLoopbackRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
 		p.ServeHTTP(rec, req)
 		if rec.Code != http.StatusNotImplemented {
 			t.Errorf("%s status=%d body=%s, want 501", tc.path, rec.Code, rec.Body.String())
@@ -157,7 +157,7 @@ func TestGlobalCheckinUsesUpstream(t *testing.T) {
 	up.HTTP, up.BillingBaseGlobal = srv.Client(), srv.URL
 	p := panelWithTestAccount(testRealmAuth(t, "global-1", "global"), up)
 	rec := httptest.NewRecorder()
-	p.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/panel/api/accounts/global-1/checkin", nil))
+	p.ServeHTTP(rec, newLoopbackRequest(http.MethodPost, "/panel/api/accounts/global-1/checkin", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 	}
@@ -199,7 +199,7 @@ func TestAccountTravelRequiresSchedulerAndKnownUID(t *testing.T) {
 	// 无调度器 → 501
 	noSched := New(Config{Pool: pool, Upstream: up})
 	rec := httptest.NewRecorder()
-	noSched.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/panel/api/accounts/cn-1/travel", nil))
+	noSched.ServeHTTP(rec, newLoopbackRequest(http.MethodPost, "/panel/api/accounts/cn-1/travel", nil))
 	if rec.Code != http.StatusNotImplemented {
 		t.Fatalf("no scheduler status=%d want 501", rec.Code)
 	}
@@ -209,7 +209,7 @@ func TestAccountTravelRequiresSchedulerAndKnownUID(t *testing.T) {
 		Pool: pool, Upstream: up,
 	})})
 	rec = httptest.NewRecorder()
-	p.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/panel/api/accounts/nobody/travel", nil))
+	p.ServeHTTP(rec, newLoopbackRequest(http.MethodPost, "/panel/api/accounts/nobody/travel", nil))
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("unknown uid status=%d want 404 body=%s", rec.Code, rec.Body.String())
 	}
@@ -239,7 +239,7 @@ func TestCNCheckinFailureStillRefreshesBalanceAndReportsFailure(t *testing.T) {
 	pool.Add(testRealmAuth(t, "cn-1", "cn"))
 	p := New(Config{Pool: pool, Upstream: up})
 	rec := httptest.NewRecorder()
-	p.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/panel/api/accounts/cn-1/checkin", nil))
+	p.ServeHTTP(rec, newLoopbackRequest(http.MethodPost, "/panel/api/accounts/cn-1/checkin", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 	}
@@ -286,7 +286,7 @@ func TestTaskScanAndQueueExposeSkippedAccountsAndScanErrors(t *testing.T) {
 		{"/panel/api/tasks/run_queue", `{"growth":true,"concurrency":1}`},
 	} {
 		rec := httptest.NewRecorder()
-		p.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body)))
+		p.ServeHTTP(rec, newLoopbackRequest(http.MethodPost, tc.path, strings.NewReader(tc.body)))
 		if rec.Code != http.StatusOK {
 			t.Fatalf("%s status=%d body=%s", tc.path, rec.Code, rec.Body.String())
 		}

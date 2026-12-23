@@ -72,6 +72,11 @@ type Config struct {
 	// 校验，会话会被钉在这个号上反复失败——正是"限额后换不动号"的观感来源。
 	AvailableForModel func(model string) []string
 
+	// MaxEntries 会话表条数硬上限（0 = DefaultMaxEntries）。超限按 lastActive
+	// 淘汰最旧的绑定——会话键来自客户端（conversation_id / prompt_cache_key），
+	// 长度与基数都不可控，没有上限就是一颗内存炸弹。
+	MaxEntries int
+
 	// HistoryDepth 每个会话保留的候选账号数量（MRU 列表长度）。
 	// 0 或负数取默认 3；1 = 退回单值绑定（与引入本字段之前的行为逐字一致）。
 	//
@@ -87,6 +92,36 @@ type Router struct {
 	entries map[string]entry
 	cfg     Config
 	stop    chan struct{}
+	// lastGC 上次 gcOnce 的时刻（入口惰性 GC 的节流依据）。
+	lastGC time.Time
+}
+
+// DefaultMaxEntries 会话表条数缺省上限。4096 条 ×（MRU 列表 + 时间戳）不到 1MB，
+// 却足以覆盖真实并发会话数；再多出来的只可能是扫描/伪造键。
+const DefaultMaxEntries = 4096
+
+// maxEntries 当前生效的条数上限。
+func (r *Router) maxEntries() int {
+	if r.cfg.MaxEntries > 0 {
+		return r.cfg.MaxEntries
+	}
+	return DefaultMaxEntries
+}
+
+// Cap 条数上限（供 /status 透出）。
+func (r *Router) Cap() int { return r.maxEntries() }
+
+// StoreKey 会话键在会话表与 Redis 镜像里的实际键（normalizeKey 的导出口）：
+// 外部 store 实现 / 观测代码要按同一口径读写时用它。
+func StoreKey(key string) string { return normalizeKey(key) }
+
+// normalizeKey 统一派生会话键：sha256 前 16 字节 hex（定长 32 字符）。
+//
+// 键来自客户端（conversation_id / prompt_cache_key / 会话头），长度与字符集都不受控；
+// 直接原值进内存 map 既无界也可能带分隔符。派生后同一原值恒得同键，Redis 镜像同口径。
+func normalizeKey(key string) string {
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:16])
 }
 
 // New 构建路由器。若 cfg.Store 为 nil 则用 Noop（纯内存）；cfg.Available 为 nil 视为空池。
@@ -165,11 +200,18 @@ func (r *Router) LoadFromStore() {
 	r.mu.Lock()
 	loaded := 0
 	for key, uid := range binds {
+		if key == "" || uid == "" {
+			continue
+		}
+		key = normalizeKey(key) // 与运行期同口径（旧版本存的原值键也能对上）
 		if _, exists := r.entries[key]; exists {
 			continue
 		}
 		r.entries[key] = entry{uids: []string{uid}, lastActive: now}
 		loaded++
+	}
+	for _, k := range r.evictOldestLocked() {
+		r.cfg.Store.DelBind(k)
 	}
 	r.mu.Unlock()
 	if loaded > 0 {
@@ -191,7 +233,12 @@ func (r *Router) Resolve(key string) (string, bool) {
 // 对其他模型仍可用（见 pool.healthyForModel 的 softRateModel 豁免）。若只按账号级
 // 可用性校验，会话会被钉在一个"对当前模型不可用"的号上反复失败。
 func (r *Router) ResolveForModel(key, model string) (string, bool) {
+	if key == "" {
+		return "", false // 无会话键：不粘性，交回调用方走普通轮换
+	}
+	key = normalizeKey(key)
 	now := time.Now()
+	r.maybeGC(now)
 	available := r.availableSet(model)
 
 	// ── Fast path: RLock 快查 ──────────────────────────────
@@ -274,8 +321,50 @@ func (r *Router) ResolveForModel(key, model string) (string, bool) {
 		next = r.clampDepth(next)
 	}
 	r.entries[key] = entry{uids: next, lastActive: now}
+	// 条数硬上限：插入后按 lastActive 淘汰最旧的（新条目 lastActive 最新，不会被误淘）。
+	for _, k := range r.evictOldestLocked() {
+		r.cfg.Store.DelBind(k)
+	}
 	r.cfg.Store.SetBind(key, uid, r.cfg.TTL)
 	return uid, true
+}
+
+// evictOldestLocked 条目数超上限时按 lastActive 淘汰最旧的绑定，返回被淘汰的键
+// （调用方持写锁；镜像删除由调用方在锁内一并做，与既有 SetBind 同口径）。
+func (r *Router) evictOldestLocked() []string {
+	max := r.maxEntries()
+	var evicted []string
+	for len(r.entries) > max {
+		oldestKey := ""
+		var oldest time.Time
+		for k, e := range r.entries {
+			if oldestKey == "" || e.lastActive.Before(oldest) {
+				oldestKey, oldest = k, e.lastActive
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(r.entries, oldestKey)
+		evicted = append(evicted, oldestKey)
+	}
+	return evicted
+}
+
+// maybeGC 入口处先清一次过期绑定。距上次 GC 超过 GCInterval、或条目数已达上限时
+// 才真跑——每个请求都全表扫会把热路径拖成 O(n) 写锁。
+func (r *Router) maybeGC(now time.Time) {
+	r.mu.RLock()
+	n := len(r.entries)
+	last := r.lastGC
+	r.mu.RUnlock()
+	if n == 0 {
+		return
+	}
+	if n < r.maxEntries() && !last.IsZero() && now.Sub(last) < r.cfg.GCInterval {
+		return
+	}
+	r.gcOnce(now)
 }
 
 // promote 把 uid 移到列表首位（MRU 语义），其余顺序保持不变。
@@ -304,6 +393,7 @@ func (r *Router) clampDepth(uids []string) []string {
 }
 
 // touch 滚动 lastActive 并异步镜像（只在快路径命中时写最后一次）。
+// key 必须已由 normalizeKey 派生（包内调用方只有 ResolveForModel）。
 // CAS 语义：写锁内先核对绑定仍是入参 uid 才滚动。快路径从 RUnlock 到加写锁的
 // 窗口里，同一会话 key 的失败路径 Unbind、成功路径 Bind（粘性跟随最终成功号）、
 // 慢路径重分配都可能已改写绑定——无条件回写会把刚解绑的失败号复活、把粘性跟
@@ -339,7 +429,9 @@ func (r *Router) Bind(key, uid string) {
 	if key == "" || uid == "" {
 		return
 	}
+	key = normalizeKey(key)
 	now := time.Now()
+	r.maybeGC(now)
 	r.mu.Lock()
 	prev, found := r.entries[key]
 	if found && prev.lead() == uid {
@@ -360,6 +452,9 @@ func (r *Router) Bind(key, uid string) {
 		uids = []string{uid}
 	}
 	r.entries[key] = entry{uids: uids, lastActive: now}
+	for _, k := range r.evictOldestLocked() {
+		r.cfg.Store.DelBind(k)
+	}
 	r.mu.Unlock()
 	r.cfg.Store.SetBind(key, uid, r.cfg.TTL)
 }
@@ -380,6 +475,7 @@ func (r *Router) Demote(key, uid string) bool {
 	if key == "" || uid == "" {
 		return false
 	}
+	key = normalizeKey(key)
 	now := time.Now()
 	r.mu.Lock()
 	e, found := r.entries[key]
@@ -431,6 +527,11 @@ func (r *Router) Demote(key, uid string) bool {
 
 // Unbind 解除会话绑定（请求失败时调用，让该会话下次重新分配）。返回是否存在。
 func (r *Router) Unbind(key string) bool {
+	if key == "" {
+		return false
+	}
+	key = normalizeKey(key)
+	r.maybeGC(time.Now())
 	r.mu.Lock()
 	_, found := r.entries[key]
 	if found {
@@ -453,6 +554,7 @@ func (r *Router) Count() int {
 // gcOnce 清理 TTL 过期的绑定，并镜像删除。
 func (r *Router) gcOnce(now time.Time) int {
 	r.mu.Lock()
+	r.lastGC = now
 	var expiredKeys []string
 	for key, e := range r.entries {
 		if now.Sub(e.lastActive) > r.cfg.TTL {

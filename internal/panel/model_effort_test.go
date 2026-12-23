@@ -32,7 +32,7 @@ func TestSetModelEffortWritesDomainKey(t *testing.T) {
 		},
 	})
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest("POST", "/panel/api/model_effort",
+	req := newLoopbackRequest("POST", "/panel/api/model_effort",
 		strings.NewReader(`{"id":"cn:GLM-5.2","effort":"Max"}`))
 	pn.setModelEffort(rec, req)
 	if rec.Code != 200 {
@@ -68,7 +68,7 @@ func TestSetModelEffortAcceptsOff(t *testing.T) {
 		},
 	})
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest("POST", "/panel/api/model_effort",
+	req := newLoopbackRequest("POST", "/panel/api/model_effort",
 		strings.NewReader(`{"id":"cn:glm-5.2","effort":"off"}`))
 	pn.setModelEffort(rec, req)
 	if rec.Code != 200 {
@@ -100,7 +100,7 @@ func TestSetModelEffortRejectsInvalid(t *testing.T) {
 				SaveConfig: func([]byte) ([]string, error) { saved = true; return nil, nil },
 			})
 			rec := httptest.NewRecorder()
-			pn.setModelEffort(rec, httptest.NewRequest("POST", "/panel/api/model_effort", strings.NewReader(c.body)))
+			pn.setModelEffort(rec, newLoopbackRequest("POST", "/panel/api/model_effort", strings.NewReader(c.body)))
 			if rec.Code != 400 {
 				t.Errorf("code=%d want 400 body=%s", rec.Code, rec.Body.String())
 			}

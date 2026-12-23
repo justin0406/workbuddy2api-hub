@@ -42,7 +42,7 @@ func mlPanel(t *testing.T, tr *ratelimit.Tracker) *Panel {
 // mlDo 打一个面板请求并返回状态码与响应体。
 func mlDo(t *testing.T, p *Panel, method, path, body string) (int, string) {
 	t.Helper()
-	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	r := newLoopbackRequest(method, path, strings.NewReader(body))
 	r.Header.Set("Authorization", "Bearer test-key")
 	if body != "" {
 		r.Header.Set("Content-Type", "application/json")

@@ -242,7 +242,7 @@ func TestReloadEndpoint(t *testing.T) {
 	e.writeAuth("u1", "at1", now)
 
 	rec := httptest.NewRecorder()
-	e.panel.ServeHTTP(rec, httptest.NewRequest("POST", "/panel/api/accounts/reload", nil))
+	e.panel.ServeHTTP(rec, newLoopbackRequest("POST", "/panel/api/accounts/reload", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
 	}
@@ -357,7 +357,7 @@ func TestReloadSerialisesWithPanelMutations(t *testing.T) {
 		defer wg.Done()
 		for i := 0; i < 20; i++ {
 			rec := httptest.NewRecorder()
-			req := httptest.NewRequest("POST", "/panel/api/accounts/u1/remove", nil)
+			req := newLoopbackRequest("POST", "/panel/api/accounts/u1/remove", nil)
 			e.panel.ServeHTTP(rec, req)
 			e.writeAuth("u1", "at1-"+time.Now().Format("150405.000000000"), now)
 			_, _ = e.panel.ReloadAccountsReason("test")

@@ -122,7 +122,7 @@ func TestLoginStartAndPollBindPoolProxy(t *testing.T) {
 	p, m, nodeID, hits := newLoginProxyEnv(t)
 
 	rec := httptest.NewRecorder()
-	p.loginStart(rec, httptest.NewRequest("POST", "/panel/api/login/start", strings.NewReader(`{"site":"cn"}`)))
+	p.loginStart(rec, newLoopbackRequest("POST", "/panel/api/login/start", strings.NewReader(`{"site":"cn"}`)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("login/start code=%d body=%s", rec.Code, rec.Body)
 	}
@@ -149,7 +149,7 @@ func TestLoginStartAndPollBindPoolProxy(t *testing.T) {
 
 	after := atomic.LoadInt32(hits)
 	rec = httptest.NewRecorder()
-	p.loginPoll(rec, httptest.NewRequest("GET", "/panel/api/login/poll?state=st-proxy", nil))
+	p.loginPoll(rec, newLoopbackRequest("GET", "/panel/api/login/poll?state=st-proxy", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("login/poll code=%d body=%s", rec.Code, rec.Body)
 	}
@@ -191,7 +191,7 @@ func TestLoginRouteDirectWhenPoolEmpty(t *testing.T) {
 
 	p := New(Config{Pool: pool.New(""), ProxyPool: m, AuthDir: filepath.Join(t.TempDir(), "auths")})
 	rec := httptest.NewRecorder()
-	p.loginStart(rec, httptest.NewRequest("POST", "/panel/api/login/start", strings.NewReader(`{"site":"cn"}`)))
+	p.loginStart(rec, newLoopbackRequest("POST", "/panel/api/login/start", strings.NewReader(`{"site":"cn"}`)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("空池登录应可用，code=%d body=%s", rec.Code, rec.Body)
 	}

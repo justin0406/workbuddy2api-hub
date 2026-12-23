@@ -34,6 +34,23 @@ func IsEmptyStreamError(err error) bool { return errors.Is(err, errEmptyStream) 
 // continueReader 会把断流收尾成 error 帧（StreamInterruptedPayload）。
 var ErrStreamCut = errors.New("upstream stream cut without terminal")
 
+// sseWriteTimeout 单帧写客户端的超时（每帧写之前重置，不设全局 WriteTimeout）。
+//
+// 为什么需要：SSE 写此前没有任何期限——慢客户端（读完就不再读）会让 io.WriteString
+// 永久阻塞在 socket 上，占住 handler goroutine、上游连接与账号在途名额，直到 TCP 层
+// 超时（可能几十分钟）。逐帧设写截止时间既不会误杀合法的长流式生成（每帧都重新
+// 给足 30s），又能让卡死的写按「客户端断开」处理。0 = 关闭（与不设一致）。
+var sseWriteTimeout = 30 * time.Second
+
+// TouchWriteDeadline 把连接的写截止时间推到 now+sseWriteTimeout（写客户端之前调用）。
+// HTTP/1.1 有效；不支持（HTTP/2 / httptest.Recorder 等）时静默忽略。
+func TouchWriteDeadline(w http.ResponseWriter) {
+	if sseWriteTimeout <= 0 || w == nil {
+		return
+	}
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(sseWriteTimeout))
+}
+
 // setSSEHeaders 设置三种出口（StreamHint / SynthesizeStream / PseudoKeepalive）共用的 SSE 头。
 func setSSEHeaders(h http.Header) {
 	h.Set("Content-Type", "text/event-stream")
@@ -989,11 +1006,13 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 		}
 		switch n := br.Buffered(); {
 		case n == 0:
+			TouchWriteDeadline(w)
 			fl.Flush()
 		case n < 8192:
 			// 帧很小（~200B），缓冲还有 8KB 以上时必然含完整帧，不必扫。
 			p, _ := br.Peek(n)
 			if bytes.IndexByte(bytes.TrimLeft(p, "\r\n"), '\n') < 0 {
+				TouchWriteDeadline(w)
 				fl.Flush()
 			}
 		}
@@ -1030,6 +1049,7 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 
 	// writeSSE 原样写出一帧并 flush。
 	writeSSE := func(payload string) error {
+		TouchWriteDeadline(w)
 		if _, werr := io.WriteString(w, "data: "+payload+"\n\n"); werr != nil {
 			return werr
 		}
@@ -1168,6 +1188,7 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 		if hint := frameGatewayHint(hintFn, payload); hint != "" {
 			payload = attachHintToErrorFrame(payload, hint)
 		}
+		TouchWriteDeadline(w)
 		if _, werr := io.WriteString(w, "data: "+payload+"\n\n"); werr != nil {
 			return werr
 		}
@@ -1290,12 +1311,14 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 		if hbDead {
 			return
 		}
+		TouchWriteDeadline(w)
 		if _, werr := io.WriteString(w, ": keepalive\n\n"); werr != nil {
 			hbDead = true
 			return
 		}
 		// 只能直接 Flush：辅助协程此刻可能正在读 br，flushIfDrained 会去碰 br。
 		if fl != nil {
+			TouchWriteDeadline(w)
 			fl.Flush()
 		}
 	}
@@ -1393,9 +1416,11 @@ readLoop:
 			if werr := flushPending(); werr != nil {
 				return werr
 			}
+			TouchWriteDeadline(w)
 			if _, werr := io.WriteString(w, line); werr != nil {
 				return werr
 			}
+			TouchWriteDeadline(w)
 			if _, werr := io.WriteString(w, "\n"); werr != nil {
 				return werr
 			}
@@ -1498,10 +1523,12 @@ readLoop:
 		_ = writeRaw(emptyStreamErrorFrame)
 	}
 	// 保证恰好写一个 [DONE]（上游漏发时兜底补上）。
+	TouchWriteDeadline(w)
 	if _, err := io.WriteString(w, "data: [DONE]\n\n"); err != nil {
 		return err
 	}
 	if fl != nil {
+		TouchWriteDeadline(w)
 		fl.Flush()
 	}
 	if validFrames == 0 {
@@ -1661,10 +1688,12 @@ func SynthesizeStream(w http.ResponseWriter, resp map[string]any, opts ...Stream
 		if err != nil {
 			return err
 		}
+		TouchWriteDeadline(w)
 		if _, err := io.WriteString(w, "data: "+string(raw)+"\n\n"); err != nil {
 			return err
 		}
 		if fl != nil {
+			TouchWriteDeadline(w)
 			fl.Flush()
 		}
 		return nil
@@ -1732,10 +1761,12 @@ func SynthesizeStream(w http.ResponseWriter, resp map[string]any, opts ...Stream
 	if err := write(term); err != nil {
 		return err
 	}
+	TouchWriteDeadline(w)
 	if _, err := io.WriteString(w, "data: [DONE]\n\n"); err != nil {
 		return err
 	}
 	if fl != nil {
+		TouchWriteDeadline(w)
 		fl.Flush()
 	}
 	return nil

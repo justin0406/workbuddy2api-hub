@@ -45,7 +45,7 @@ func TestRequestLevelErrorKeepsSessionBinding(t *testing.T) {
 
 	// 会话已经粘在 a 上（那个号上的前缀缓存是热的）。
 	sess.Bind(key, "a")
-	if uid, ok := st.LoadBinds()[key]; !ok || uid != "a" {
+	if uid, ok := st.LoadBinds()[session.StoreKey(key)]; !ok || uid != "a" {
 		t.Fatalf("前置绑定没写进存储: %v", st.LoadBinds())
 	}
 
@@ -59,7 +59,7 @@ func TestRequestLevelErrorKeepsSessionBinding(t *testing.T) {
 	}
 
 	binds := st.LoadBinds()
-	if uid, ok := binds[key]; !ok || uid != "a" {
+	if uid, ok := binds[session.StoreKey(key)]; !ok || uid != "a" {
 		t.Fatalf("请求级错误不该解绑会话（客户端重试会落到冷号上全量重算）：binds=%v", binds)
 	}
 }

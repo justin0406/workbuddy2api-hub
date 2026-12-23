@@ -21,7 +21,7 @@ func TestAccountRemarkEndpoint(t *testing.T) {
 	p := New(Config{Version: "test", APIKey: "k", Pool: pl})
 
 	call := func(path, body string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest("POST", path, strings.NewReader(body))
+		req := newLoopbackRequest("POST", path, strings.NewReader(body))
 		req.Header.Set("Authorization", "Bearer k")
 		rec := httptest.NewRecorder()
 		p.ServeHTTP(rec, req)

@@ -66,7 +66,7 @@ func TestPanelModelsBusyFailureDoesNotBlockCache(t *testing.T) {
 
 	call := func() (int, map[string]any) {
 		rec := httptest.NewRecorder()
-		req := httptest.NewRequest("GET", "/panel/api/models", nil)
+		req := newLoopbackRequest("GET", "/panel/api/models", nil)
 		req.Header.Set("Authorization", "Bearer k")
 		pn.ServeHTTP(rec, req)
 		var resp map[string]any

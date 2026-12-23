@@ -77,7 +77,7 @@ func (e *importPreviewEnv) post(t *testing.T, dryRun string, files map[string][]
 	if err := mw.Close(); err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest("POST", "/panel/api/import/cockpit", &buf)
+	req := newLoopbackRequest("POST", "/panel/api/import/cockpit", &buf)
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	rec := httptest.NewRecorder()
 	e.panel.ServeHTTP(rec, req)
@@ -177,7 +177,7 @@ func (e *importPreviewEnv) postFields(t *testing.T, fields map[string]string, fi
 	if err := mw.Close(); err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest("POST", "/panel/api/import/cockpit", &buf)
+	req := newLoopbackRequest("POST", "/panel/api/import/cockpit", &buf)
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	rec := httptest.NewRecorder()
 	e.panel.ServeHTTP(rec, req)
@@ -374,7 +374,7 @@ func TestImportExportKeepsRemark(t *testing.T) {
 		t.Fatalf("导入没写回备注：ok=%v remark=%q", ok, st.Remark)
 	}
 	rec := httptest.NewRecorder()
-	e.panel.ServeHTTP(rec, httptest.NewRequest("GET", "/panel/api/accounts/export", nil))
+	e.panel.ServeHTTP(rec, newLoopbackRequest(http.MethodPost, "/panel/api/accounts/export", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("export code=%d body=%s", rec.Code, rec.Body.String())
 	}
@@ -505,7 +505,7 @@ func TestTransferRollbackRemovesImportedAccounts(t *testing.T) {
 	}
 
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest("POST", "/panel/api/accounts/transfer/rollback",
+	req := newLoopbackRequest("POST", "/panel/api/accounts/transfer/rollback",
 		strings.NewReader(`{"backup_id":"`+got.BackupID+`"}`))
 	e.panel.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -529,7 +529,7 @@ func TestTransferRollbackRemovesImportedAccounts(t *testing.T) {
 	}
 
 	rec = httptest.NewRecorder()
-	req = httptest.NewRequest("POST", "/panel/api/accounts/transfer/rollback",
+	req = newLoopbackRequest("POST", "/panel/api/accounts/transfer/rollback",
 		strings.NewReader(`{"backup_id":"`+got.BackupID+`"}`))
 	e.panel.ServeHTTP(rec, req)
 	if rec.Code != http.StatusConflict {

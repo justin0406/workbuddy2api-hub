@@ -27,7 +27,7 @@ func TestOverviewIncludesExpiryBuckets(t *testing.T) {
 	pn := New(Config{Version: "test", Pool: p})
 
 	rec := httptest.NewRecorder()
-	pn.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/panel/api/overview", nil))
+	pn.ServeHTTP(rec, newLoopbackRequest(http.MethodGet, "/panel/api/overview", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("overview code=%d body=%s", rec.Code, rec.Body)
 	}

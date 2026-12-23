@@ -820,7 +820,7 @@ type exportAccount struct {
 
 // accountsExport 批量导出账号凭证。
 //
-//	GET /panel/api/accounts/export[?uids=u1,u2][&format=json|zip]
+//	POST /panel/api/accounts/export[?uids=u1,u2][&format=json|zip]
 //
 // format=json（缺省）输出 {"accounts":[{uid,nickname,domain,realm,enterprise_id,
 // access_token,refresh_token,expires_at,group,remark}]}，与导入同形——导出的文件直接
@@ -831,10 +831,14 @@ type exportAccount struct {
 // realm/group/remark），适合按号分发或归档。
 //
 // 两个边界：
-//   - 这是**凭证转储**（含 refresh_token），只该发给可信的人；面板本身的 api_key 闸是唯一门槛。
+//   - 这是**凭证转储**（含 refresh_token），只该发给可信的人：口令模式下还要过一次
+//     requirePanelPassword 二次校验（不走已验证 token 缓存，用当前信封重算 PBKDF2）。
 //   - 含备注与分组（运维手写的标签，跨实例迁移时跟着走），但**不含**其余运行态（暂停 / 禁用）：
 //     那些在 state.json 里，不跟着凭证走，所以导出再导入不会把「已被限流的号」一起带过去。
 func (p *Panel) accountsExport(w http.ResponseWriter, r *http.Request) {
+	if !p.requirePanelPassword(w, r) {
+		return
+	}
 	auths, err := auth.LoadDir(p.cfg.AuthDir)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "读取 auth_dir 失败："+err.Error())

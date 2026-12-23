@@ -41,7 +41,7 @@ func TestTaskJobsSkipNonPersonalAccounts(t *testing.T) {
 
 	// HTTP 入口同样明确拒绝（422），而不是静默排队后白跑。
 	w := httptest.NewRecorder()
-	r := httptest.NewRequest(http.MethodPost, "/panel/api/accounts/ent-1/tasks/auto_all", nil)
+	r := newLoopbackRequest(http.MethodPost, "/panel/api/accounts/ent-1/tasks/auto_all", nil)
 	p.ServeHTTP(w, r)
 	if w.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("auto_all status=%d body=%s, want 422", w.Code, w.Body.String())

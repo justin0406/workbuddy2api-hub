@@ -587,6 +587,7 @@ func TestVideosRecordedInPanel(t *testing.T) {
 	}}
 	reqLog := reqlog.New(reqlog.Config{})
 	h := NewHandler(Config{
+		APIKey:           "k",
 		Pool:             imagePool(),
 		Upstream:         f.client(),
 		RequestLog:       reqLog,
@@ -596,6 +597,7 @@ func TestVideosRecordedInPanel(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest("POST", "/v1/videos", strings.NewReader(`{"prompt":"一只猫","seconds":4,"wait":true}`))
 	req.Header.Set("X-Forwarded-For", "203.0.113.9, 10.0.0.1")
+	req.Header.Set("Authorization", "Bearer k") // 反代后弱凭据 fail-closed，测试用真实 key
 	req.Header.Set("User-Agent", "test-video/1.0")
 	h.ServeHTTP(rec, req)
 

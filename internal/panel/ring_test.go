@@ -117,7 +117,7 @@ func TestRingPersistenceFailureStillRetainsLogs(t *testing.T) {
 	p := New(Config{})
 	p.logs = r
 	rec := httptest.NewRecorder()
-	p.ServeHTTP(rec, httptest.NewRequest("GET", "/panel/api/logs", nil))
+	p.ServeHTTP(rec, newLoopbackRequest("GET", "/panel/api/logs", nil))
 	var data struct {
 		ArchiveError string `json:"archive_error"`
 	}

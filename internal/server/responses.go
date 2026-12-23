@@ -27,6 +27,7 @@ import (
 
 	"github.com/justin0406/workbuddy2api-hub/internal/debugcap"
 	"github.com/justin0406/workbuddy2api-hub/internal/logfmt"
+	"github.com/justin0406/workbuddy2api-hub/internal/upstream"
 )
 
 // responsesWebsocketUnsupported 回应 Codex 的 WS 升级探测（GET /v1/responses）。
@@ -2242,6 +2243,7 @@ func (w *responsesWriter) emitRaw(s string) error {
 		w.hdrSent = true
 		w.status = http.StatusOK
 	}
+	upstream.TouchWriteDeadline(w.ResponseWriter)
 	if _, err := io.WriteString(w.ResponseWriter, s); err != nil {
 		return err
 	}
@@ -2272,6 +2274,7 @@ func (w *responsesWriter) emit(typ string, payload map[string]any) error {
 		w.hdrSent = true
 		w.status = http.StatusOK
 	}
+	upstream.TouchWriteDeadline(w.ResponseWriter)
 	if _, err := io.WriteString(w.ResponseWriter, "event: "+typ+"\ndata: "+string(raw)+"\n\n"); err != nil {
 		return err
 	}

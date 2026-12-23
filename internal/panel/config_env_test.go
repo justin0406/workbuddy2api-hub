@@ -14,7 +14,7 @@ func TestConfigAPIReportsEnvironmentManagedKey(t *testing.T) {
 	t.Setenv("WB2A_API_KEY", "environment-key")
 	p := New(Config{APIKey: "environment-key", LoadConfig: func() (any, error) { return map[string]any{"api_key": "environment-key"}, nil }, SaveConfig: func([]byte) ([]string, error) { return nil, nil }})
 	for _, method := range []string{http.MethodGet, http.MethodPost} {
-		req := httptest.NewRequest(method, "/panel/api/config", strings.NewReader(`{"api_key":"other"}`))
+		req := newLoopbackRequest(method, "/panel/api/config", strings.NewReader(`{"api_key":"other"}`))
 		req.Header.Set("Authorization", "Bearer environment-key")
 		rec := httptest.NewRecorder()
 		p.ServeHTTP(rec, req)

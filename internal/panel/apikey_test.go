@@ -48,7 +48,7 @@ const enterpriseUsageOK = `{"code":0,"msg":"OK","data":{"credit":120,"limitNum":
 func postAPIKey(t *testing.T, pn *Panel, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	rec := httptest.NewRecorder()
-	pn.ServeHTTP(rec, httptest.NewRequest("POST", "/panel/api/accounts/add_apikey", strings.NewReader(body)))
+	pn.ServeHTTP(rec, newLoopbackRequest("POST", "/panel/api/accounts/add_apikey", strings.NewReader(body)))
 	return rec
 }
 

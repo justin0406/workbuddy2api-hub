@@ -30,7 +30,7 @@ func TestAccountsExportRoundTripsThroughImport(t *testing.T) {
 
 	p := New(Config{AuthDir: dir})
 	rec := httptest.NewRecorder()
-	p.accountsExport(rec, httptest.NewRequest("GET", "/panel/api/accounts/export", nil))
+	p.accountsExport(rec, newLoopbackRequest("GET", "/panel/api/accounts/export", nil))
 	if rec.Code != 200 {
 		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
 	}
@@ -77,7 +77,7 @@ func TestAccountsExportSubsetZipAndLabels(t *testing.T) {
 	}
 
 	rec := httptest.NewRecorder()
-	p.accountsExport(rec, httptest.NewRequest("GET", "/panel/api/accounts/export?uids=u1&format=zip", nil))
+	p.accountsExport(rec, newLoopbackRequest("GET", "/panel/api/accounts/export?uids=u1&format=zip", nil))
 	if rec.Code != 200 {
 		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
 	}
@@ -127,7 +127,7 @@ func TestAccountsExportSubsetZipAndLabels(t *testing.T) {
 	}
 
 	rec = httptest.NewRecorder()
-	p.accountsExport(rec, httptest.NewRequest("GET", "/panel/api/accounts/export?uids=u1,nope", nil))
+	p.accountsExport(rec, newLoopbackRequest("GET", "/panel/api/accounts/export?uids=u1,nope", nil))
 	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "nope") {
 		t.Fatalf("未知 uid 应整体 400 并点名：code=%d %s", rec.Code, rec.Body)
 	}

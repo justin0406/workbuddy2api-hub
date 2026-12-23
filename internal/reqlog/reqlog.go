@@ -18,6 +18,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -376,25 +377,40 @@ func (w *archiveWriter) run() {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
-		select {
-		case e := <-w.ch:
-			w.writeEvent(e)
-		case out := <-w.purgeCh:
-			out <- w.purgeNow()
-		case <-ticker.C:
-			w.flush()
-			w.prune()
-		case <-w.stop:
-			for {
-				select {
-				case e := <-w.ch:
-					w.writeEvent(e)
-				default:
-					w.flush()
-					w.closeFile()
-					return
+		stopped := false
+		// panic 隔离：归档写盘协程里 panic 原本直接终止整个进程（所有在途请求一起死）。
+		// 单轮崩溃只记错误并继续下一轮——请求台账是旁路，不能反过来打挂网关。
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("ERROR: [reqlog] archive writer panic: %v\n%s", r, debug.Stack())
+					w.setErr(fmt.Errorf("archive writer panic: %v", r))
+				}
+			}()
+			select {
+			case e := <-w.ch:
+				w.writeEvent(e)
+			case out := <-w.purgeCh:
+				out <- w.purgeNow()
+			case <-ticker.C:
+				w.flush()
+				w.prune()
+			case <-w.stop:
+				for {
+					select {
+					case e := <-w.ch:
+						w.writeEvent(e)
+					default:
+						w.flush()
+						w.closeFile()
+						stopped = true
+						return
+					}
 				}
 			}
+		}()
+		if stopped {
+			return
 		}
 	}
 }

@@ -190,7 +190,7 @@ func TestBndCreditHistoryNilLedgerAndOpenAuth(t *testing.T) {
 	l.Observe("u1", 0)
 	l.Observe("u1", 5)
 	open := New(Config{Version: "test", Pool: pool.New(""), CreditHistory: l})
-	req := httptest.NewRequest("GET", "/panel/api/credit_history", nil)
+	req := newLoopbackRequest("GET", "/panel/api/credit_history", nil)
 	rr := httptest.NewRecorder()
 	open.ServeHTTP(rr, req)
 	if rr.Code != 200 {

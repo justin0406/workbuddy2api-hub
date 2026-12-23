@@ -13,7 +13,7 @@ import (
 func TestCrossSiteWriteBlocked(t *testing.T) {
 	p := New(Config{Pool: pool.New("")})
 	post := func(headers map[string]string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest("POST", "/panel/api/config", strings.NewReader(`{}`))
+		req := newLoopbackRequest("POST", "/panel/api/config", strings.NewReader(`{}`))
 		for k, v := range headers {
 			req.Header.Set(k, v)
 		}
@@ -47,7 +47,7 @@ func TestCrossSiteWriteBlocked(t *testing.T) {
 		t.Fatalf("same-origin behind host-rewriting proxy blocked: code=%d", rec.Code)
 	}
 	// GET 不受闸影响。
-	req := httptest.NewRequest("GET", "/panel/api/overview", nil)
+	req := newLoopbackRequest("GET", "/panel/api/overview", nil)
 	req.Header.Set("Origin", "http://evil.example")
 	rec := httptest.NewRecorder()
 	p.ServeHTTP(rec, req)

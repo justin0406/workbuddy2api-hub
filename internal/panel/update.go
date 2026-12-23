@@ -27,6 +27,10 @@ func (p *Panel) checkUpdate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *Panel) installUpdate(w http.ResponseWriter, r *http.Request) {
+	// 高危端点（下载并替换运行中的二进制）：口令模式下二次校验。
+	if !p.requirePanelPassword(w, r) {
+		return
+	}
 	if p.cfg.Updater == nil {
 		writeErr(w, http.StatusNotImplemented, "update api not available")
 		return

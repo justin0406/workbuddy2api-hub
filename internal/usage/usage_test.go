@@ -396,3 +396,18 @@ func TestAliasMergeInStats(t *testing.T) {
 		t.Fatalf("ModelWindow=%+v want 单行 glm-5.2", mw)
 	}
 }
+
+// 保留期与桶上限必须按小机器内存预算设：小时桶 72h（预测层只看 72h 样本）、
+// 桶上限 2 万（旧值 90 天 / 40 万桶 ≈130MB 常驻，407MB 机器直接吃紧）。
+func TestRetentionAndCapBoundedByMemory(t *testing.T) {
+	if hourlyKeep != 72*time.Hour {
+		t.Fatalf("hourlyKeep = %v, want 72h", hourlyKeep)
+	}
+	if maxBuckets > 20_000 {
+		t.Fatalf("maxBuckets = %d, want <= 20000", maxBuckets)
+	}
+	// dayKeep 的同比口径不动（400 天）。
+	if dayKeep != 400*24*time.Hour {
+		t.Fatalf("dayKeep = %v, want 400d（同比口径不应改动）", dayKeep)
+	}
+}

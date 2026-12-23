@@ -76,7 +76,7 @@ func newLivePanel(t *testing.T, f *liveFake, extra ...*auth.Auth) *Panel {
 func getLiveJSON(t *testing.T, p *Panel, url string) map[string]any {
 	t.Helper()
 	rec := httptest.NewRecorder()
-	p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, url, nil))
+	p.ServeHTTP(rec, newLoopbackRequest(http.MethodGet, url, nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("%s status=%d body=%s", url, rec.Code, rec.Body.String())
 	}

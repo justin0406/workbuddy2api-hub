@@ -58,6 +58,8 @@ func TestQuotaScanPanelSaveRoundTrip(t *testing.T) {
 
 	do := func(method, target, body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		// 未配 panel.password_hash 时面板只认回环直连（fail-closed），测试按本机直连构造。
+		req.RemoteAddr = "127.0.0.1:1234"
 		req.Header.Set("Authorization", "Bearer k")
 		rec := httptest.NewRecorder()
 		p.ServeHTTP(rec, req)

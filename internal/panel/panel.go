@@ -141,7 +141,9 @@ type Panel struct {
 	logs           *Ring
 	// login 面板登录失败限速（只在 passwordHash 模式生效，见 loginlimit.go）。
 	login *loginLimiter
-	// passwordHash 面板口令 PBKDF2 信封（启动时从 Config 拷贝，运行期只读）。
+	// passwordHash 面板口令 PBKDF2 信封（启动时从 Config 拷贝；面板保存配置后由
+	// SetPasswordHash 热更新，读写都过 pwMu）。
+	pwMu         sync.RWMutex
 	passwordHash string
 	// verified 已通过 PBKDF2 首验的 Bearer 摘要缓存（见 verifyPanelPassword）。
 	verifiedMu sync.Mutex
@@ -314,6 +316,26 @@ func New(cfg Config) *Panel {
 // Logs 返回日志环形缓冲（main 经 MultiWriter 镜像 log 与 chat 表格日志进来）。
 func (p *Panel) Logs() *Ring { return p.logs }
 
+// currentPasswordHash 当前生效的面板口令信封（读锁保护）。
+func (p *Panel) currentPasswordHash() string {
+	p.pwMu.RLock()
+	defer p.pwMu.RUnlock()
+	return p.passwordHash
+}
+
+// SetPasswordHash 热更新面板口令信封（面板「配置」页保存后由 main 调用）。
+//
+// 同时清空已验证 token 缓存：旧口令签发的 Bearer 立刻失效，必须重新过 PBKDF2。
+// h 为空 = 取消口令（回落 api_key 模式；此时 /panel/api/* 只允许回环直连，见 ServeHTTP）。
+func (p *Panel) SetPasswordHash(h string) {
+	p.pwMu.Lock()
+	p.passwordHash = h
+	p.pwMu.Unlock()
+	p.verifiedMu.Lock()
+	p.verified = map[[32]byte]struct{}{}
+	p.verifiedMu.Unlock()
+}
+
 func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/{$}", p.index)
 	p.mux.HandleFunc("GET /panel/theme.js", p.themeScript)
@@ -359,7 +381,9 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/api/login/poll", p.loginPoll)
 	p.mux.HandleFunc("GET /panel/api/login/regions", p.loginRegions)
 	p.mux.HandleFunc("POST /panel/api/import/cockpit", p.importCockpit)
-	p.mux.HandleFunc("GET /panel/api/accounts/export", p.accountsExport)
+	// 凭证导出改 POST：GET 会被浏览器跨站顶层导航（SameSite=Lax）直接触发下载，
+	// 也不再能靠「只读语义」误用。参数仍走 query（前端零改动之外只改方法）。
+	p.mux.HandleFunc("POST /panel/api/accounts/export", p.accountsExport)
 	// 账号搬运的批次备份 / 回滚：导入前留原件快照，导错了能整批还原（见 import.go 末尾的搬运段）。
 	p.mux.HandleFunc("GET /panel/api/accounts/transfer/backups", p.transferBackups)
 	p.mux.HandleFunc("POST /panel/api/accounts/transfer/rollback", p.transferRollback)
@@ -441,7 +465,12 @@ var publicPanelPaths = map[string]struct{}{
 // 凭证两级（本仓新增）：
 //   - config 配了 panel.password_hash（PBKDF2 信封）→ 面板认**口令**，失败按
 //     IP 计数限速（loginLimiter）——面板口令是人脑凭据，爆破面远大于高熵 key；
-//   - 未配置 → 维持旧行为：认 api_key 的 Bearer（前端零改动，向后兼容）。
+//   - 未配置 → 认 api_key 的 Bearer，但**只允许回环直连**（不带任何代理转发头）：
+//     面板与 /v1 共用一把 key 时，任何拿到网关 key 的客户端都能开面板并导出凭证，
+//     因此反代后面板不再因为「来源是 127.0.0.1」而放行（fail-closed）；
+//     逃生开关 WB2A_ALLOW_INSECURE=1 退回旧行为。
+// 高危端点（导出凭证 / 移除账号 / 改配置 / 装更新）在口令模式下还要过一次
+// requirePanelPassword（不走已验证缓存，用当前信封重算 PBKDF2）。
 func (p *Panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	setSecurityHeaders(w)
 	// 跨站写闸：浏览器对任何跨站 POST 必带 Origin（fetch/XHR/表单 text/plain 一样）
@@ -455,7 +484,7 @@ func (p *Panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if _, ok := publicPanelPaths[r.URL.Path]; !ok {
 		// 限速只在口令模式下生效：api_key 是机器生成的高熵凭据，逐条爆破不可行；
 		// 且基座面板/客户端在 401 后会原样重试，按 key 计失败会把正常重试也拦住。
-		if auth.PanelPasswordConfigured(p.passwordHash) {
+		if auth.PanelPasswordConfigured(p.currentPasswordHash()) {
 			ip := remoteIP(r)
 			if ok, wait := p.login.allow(ip); !ok {
 				// 封禁中的请求不再做任何凭证比较：不给爆破方计时/反馈。
@@ -469,13 +498,57 @@ func (p *Panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			p.login.recordSuccess(ip)
-		} else if !httpauth.VerifyBearer(r, p.apiKey()) {
-			// 密钥经 livecfg 快照读取：面板里改了 api_key，下一个请求即用新值。
-			writeErr(w, http.StatusUnauthorized, "invalid_api_key")
-			return
+		} else {
+			// 未配 panel.password_hash：面板与 /v1 共用一把 api_key，等于任何拿到网关
+			// key 的客户端都能开面板（导出凭证、移除账号、改配置、装更新）。fail-closed：
+			// 这一模式只允许**回环直连**（且不带任何代理转发头），反代后面板不再因为
+			// 「来源是 127.0.0.1」而放行。要从公网开面板就配 panel.password_hash
+			// （docker run … -set-panel-password）。逃生开关 WB2A_ALLOW_INSECURE=1 退回旧行为。
+			if !httpauth.AllowInsecure() && !loopbackDirect(r) {
+				writeErr(w, http.StatusForbidden, "panel_loopback_only")
+				return
+			}
+			if !httpauth.VerifyBearer(r, p.apiKey()) {
+				// 密钥经 livecfg 快照读取：面板里改了 api_key，下一个请求即用新值。
+				writeErr(w, http.StatusUnauthorized, "invalid_api_key")
+				return
+			}
 		}
 	}
 	p.mux.ServeHTTP(w, r)
+}
+
+// loopbackDirect 报告请求是否「回环直连」：TCP 对端是回环地址，且不带任何代理转发头。
+//
+// 反代（Caddy/Nginx/Cloudflare）把公网请求送到 127.0.0.1 时 RemoteAddr 恒为回环，
+// 只看地址等于把公网当本机；带转发头即视为经过代理，一律不算直连。
+func loopbackDirect(r *http.Request) bool {
+	if httpauth.RequestForwarded(r) {
+		return false
+	}
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err != nil {
+		host = strings.TrimSpace(r.RemoteAddr)
+	}
+	ip, perr := netip.ParseAddr(host)
+	return perr == nil && ip.IsLoopback()
+}
+
+// requirePanelPassword 高危端点的口令二次校验（导出凭证 / 移除账号 / 改配置 / 装更新）。
+//
+// 不走已验证 token 缓存，用**当前**信封重新过一遍 PBKDF2：口令轮换后旧 Bearer 在这些
+// 端点上立刻失效。未配置口令时无口令可验，直接放行——那一模式的闸门是「只允许回环
+// 直连」（见 ServeHTTP）。
+func (p *Panel) requirePanelPassword(w http.ResponseWriter, r *http.Request) bool {
+	h := p.currentPasswordHash()
+	if !auth.PanelPasswordConfigured(h) {
+		return true
+	}
+	if auth.VerifyPanelPassword(bearerOf(r), h) {
+		return true
+	}
+	writeErr(w, http.StatusForbidden, "panel_password_reconfirm_failed")
+	return false
 }
 
 // verifyPanelPassword 口令校验 + 已验证 token 的内存缓存。
@@ -492,7 +565,7 @@ func (p *Panel) verifyPanelPassword(token string) bool {
 	if ok {
 		return true
 	}
-	if !auth.VerifyPanelPassword(token, p.passwordHash) {
+	if !auth.VerifyPanelPassword(token, p.currentPasswordHash()) {
 		return false
 	}
 	p.verifiedMu.Lock()
@@ -1612,6 +1685,10 @@ func (p *Panel) accountBalance(w http.ResponseWriter, r *http.Request) {
 
 // accountRemove 移除账号：先出池（立即落盘 state），再删 auth 文件。
 func (p *Panel) accountRemove(w http.ResponseWriter, r *http.Request) {
+	// 高危端点：口令模式下二次校验（不走已验证 token 缓存）。
+	if !p.requirePanelPassword(w, r) {
+		return
+	}
 	p.proxyAccountMu.Lock()
 	defer p.proxyAccountMu.Unlock()
 	// 与目录热重载串行化（issue #199 风险 3）：重载正在对齐池时插入一次移除，

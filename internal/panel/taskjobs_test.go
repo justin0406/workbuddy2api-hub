@@ -114,7 +114,7 @@ func TestAccountTaskAutoAllRespondsImmediatelyAndIgnoresDisconnect(t *testing.T)
 	state := &taskJobServerState{firstCall: make(chan struct{}), release: make(chan struct{})}
 	p, cancelApp, _ := newTaskJobTestPanel(t, "task-job-disconnect", "cn", state)
 	requestCtx, disconnect := context.WithCancel(context.Background())
-	r := httptest.NewRequest(http.MethodPost, "/panel/api/accounts/task-job-disconnect/tasks/auto_all", nil).WithContext(requestCtx)
+	r := newLoopbackRequest(http.MethodPost, "/panel/api/accounts/task-job-disconnect/tasks/auto_all", nil).WithContext(requestCtx)
 	w := httptest.NewRecorder()
 	p.ServeHTTP(w, r)
 	if w.Code != http.StatusAccepted {
@@ -182,7 +182,7 @@ func TestStartGlobalTaskJobDoesNotCallUpstream(t *testing.T) {
 	state := &taskJobServerState{firstCall: make(chan struct{}), release: make(chan struct{})}
 	p, _, _ := newTaskJobTestPanel(t, "task-job-global", "global", state)
 	w := httptest.NewRecorder()
-	r := httptest.NewRequest(http.MethodPost, "/panel/api/accounts/task-job-global/tasks/auto_all", nil)
+	r := newLoopbackRequest(http.MethodPost, "/panel/api/accounts/task-job-global/tasks/auto_all", nil)
 	p.ServeHTTP(w, r)
 	if w.Code != http.StatusNotImplemented {
 		t.Fatalf("status = %d, want 501; body=%s", w.Code, w.Body.String())
@@ -385,7 +385,7 @@ func TestResumedJobDoesNotClaimPreviouslyClaimedTask(t *testing.T) {
 
 func TestTaskJobStatusReturnsNullForExistingAccountWithoutJob(t *testing.T) {
 	p, _, _ := newTaskJobTestPanel(t, "task-job-empty", "cn", nil)
-	r := httptest.NewRequest(http.MethodGet, "/panel/api/accounts/task-job-empty/tasks/job", nil)
+	r := newLoopbackRequest(http.MethodGet, "/panel/api/accounts/task-job-empty/tasks/job", nil)
 	w := httptest.NewRecorder()
 	r.SetPathValue("uid", "task-job-empty")
 	p.taskJobStatus(w, r)

@@ -55,7 +55,7 @@ func TestProbeBanPersistsRotatedRefreshToken(t *testing.T) {
 	pn := New(Config{Pool: pl, Upstream: up, AuthDir: dir})
 
 	rec := httptest.NewRecorder()
-	pn.ServeHTTP(rec, httptest.NewRequest("POST", "/panel/api/accounts/u1/probe_ban", nil))
+	pn.ServeHTTP(rec, newLoopbackRequest("POST", "/panel/api/accounts/u1/probe_ban", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
 	}

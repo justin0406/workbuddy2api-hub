@@ -242,3 +242,20 @@ func TestStripFormatOverride(t *testing.T) {
 		t.Fatalf("输出高度 %d 超过内容高度", cfg.Height)
 	}
 }
+
+// 像素上限必须按机器预算设：默认 800 万（≈32MB 解码后），且生效值不超过默认上限。
+// 旧值 1 亿像素（≈400MB）等于把整台 407MB 机器当上限。
+func TestMaxPixelsBoundedByMemoryBudget(t *testing.T) {
+	if MaxPixels != 8_000_000 {
+		t.Fatalf("MaxPixels 默认值 = %d，want 8000000（≈32MB 解码后）", MaxPixels)
+	}
+	got := effectiveMaxPixels()
+	if got <= 0 || got > MaxPixels {
+		t.Fatalf("effectiveMaxPixels = %d，应在 (0, MaxPixels] 内", got)
+	}
+	// 3000×3000 = 900 万 > 默认上限：解码前就该被拒。
+	raw := bombPNG(t, 3000, 3000)
+	if _, err := Strip(raw, Options{}); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("900 万像素应回 ErrTooLarge，实际 %v", err)
+	}
+}

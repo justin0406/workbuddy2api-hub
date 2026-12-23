@@ -27,7 +27,7 @@ func TestOverviewCarriesEstimatedExpiry(t *testing.T) {
 	pn := New(Config{Version: "test", Pool: p})
 
 	rec := httptest.NewRecorder()
-	pn.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/panel/api/overview", nil))
+	pn.ServeHTTP(rec, newLoopbackRequest(http.MethodGet, "/panel/api/overview", nil))
 	var d struct {
 		Accounts []struct {
 			CreditsExpiryBuckets []pool.ExpiryBucket `json:"credits_expiry_buckets"`

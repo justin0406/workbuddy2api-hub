@@ -79,7 +79,7 @@ func TestImportCockpitKeepsCredentialWhenVerifyFails(t *testing.T) {
 			if err := mw.Close(); err != nil {
 				t.Fatal(err)
 			}
-			req := httptest.NewRequest("POST", "/panel/api/import/cockpit", &buf)
+			req := newLoopbackRequest("POST", "/panel/api/import/cockpit", &buf)
 			req.Header.Set("Content-Type", mw.FormDataContentType())
 			rec := httptest.NewRecorder()
 			pn.ServeHTTP(rec, req)

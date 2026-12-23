@@ -1334,7 +1334,7 @@ $('btnAccExport').onclick = async () => {
     const h = {};
     const k = localStorage.getItem(LS_KEY);
     if (k) h['Authorization'] = 'Bearer ' + k;
-    const r = await fetch('api/accounts/export', { headers: h });
+    const r = await fetch('api/accounts/export', { method: 'POST', headers: h });
     if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error(d.error || ('HTTP ' + r.status)); }
     const url = URL.createObjectURL(await r.blob());
     const a = document.createElement('a');

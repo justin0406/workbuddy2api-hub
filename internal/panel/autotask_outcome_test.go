@@ -237,7 +237,7 @@ func TestAutoTaskGlobalWriteEntryPointsDoNotCallUpstream(t *testing.T) {
 	p := New(Config{Pool: accounts, Upstream: client})
 
 	for _, handler := range []http.HandlerFunc{p.accountTaskAuto, p.accountTaskAutoAll} {
-		r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"task_code":"chat_5"}`))
+		r := newLoopbackRequest(http.MethodPost, "/", strings.NewReader(`{"task_code":"chat_5"}`))
 		r.SetPathValue("uid", a.UID)
 		w := httptest.NewRecorder()
 		handler(w, r)

@@ -106,7 +106,8 @@ func (b *bindStore) LoadBinds() map[string]string {
 func (b *bindStore) lastUID(key string) (string, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	u, ok := b.binds[key]
+	// 会话键在 Router 内统一派生（sha256 前 16 字节），存储里的键同口径。
+	u, ok := b.binds[session.StoreKey(key)]
 	return u, ok
 }
 

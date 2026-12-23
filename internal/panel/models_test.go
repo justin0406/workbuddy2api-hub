@@ -48,7 +48,7 @@ func TestPanelModelsIncludesImageModels(t *testing.T) {
 
 	pn := New(Config{Version: "test", APIKey: "k", Pool: p, Upstream: up})
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest("GET", "/panel/api/models", nil)
+	req := newLoopbackRequest("GET", "/panel/api/models", nil)
 	req.Header.Set("Authorization", "Bearer k")
 	pn.ServeHTTP(rec, req)
 	if rec.Code != 200 {
@@ -121,7 +121,7 @@ func TestPanelModelsAttachesBusyLevels(t *testing.T) {
 
 	pn := New(Config{Version: "test", APIKey: "k", Pool: p, Upstream: up})
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest("GET", "/panel/api/models", nil)
+	req := newLoopbackRequest("GET", "/panel/api/models", nil)
 	req.Header.Set("Authorization", "Bearer k")
 	pn.ServeHTTP(rec, req)
 	if rec.Code != 200 {
@@ -180,7 +180,7 @@ func TestPanelModelsListsPaidVariant(t *testing.T) {
 
 	pn := New(Config{Version: "test", APIKey: "k", Pool: p, Upstream: up})
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest("GET", "/panel/api/models", nil)
+	req := newLoopbackRequest("GET", "/panel/api/models", nil)
 	req.Header.Set("Authorization", "Bearer k")
 	pn.ServeHTTP(rec, req)
 	if rec.Code != 200 {

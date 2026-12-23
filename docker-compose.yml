@@ -25,8 +25,19 @@ services:
       # 程序缺省只绑 127.0.0.1（宿主机部署更安全），容器内必须显式放开，
       # 否则下面的 ports 映射进来的连接一律被拒。
       - WB2A_LISTEN=0.0.0.0:7863
+      # 探活端口（Dockerfile 的 HEALTHCHECK 读它，缺省 7863）。改了上面的监听端口
+      # 就要同步改这里，否则容器会长期假 unhealthy。
+      - WB2A_PORT=7863
     ports:
       - "7863:7863"
+    # 显式覆盖镜像自带的 HEALTHCHECK：端口走 WB2A_PORT（$$ 转义，交给容器内的 shell
+    # 展开而不是 compose 插值），start_period 20s —— 读配置 + 起调度器在 2C 小机器上
+    # 常常超过镜像默认的 5s。
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- \"http://127.0.0.1:$${WB2A_PORT:-7863}/healthz\" || exit 1"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
     volumes:
       - ./auths:/app/auths
       - ./data:/app/data

@@ -25,8 +25,11 @@ package upstream
 
 import (
 	"bufio"
+	"fmt"
 	"io"
+	"log"
 	"net/http"
+	"runtime/debug"
 	"sync"
 	"time"
 )
@@ -56,6 +59,17 @@ func newHeadHeartbeat(br *bufio.Reader, every time.Duration) *headHeartbeat {
 	h := &headHeartbeat{every: every, next: time.Now().Add(every),
 		req: make(chan struct{}), resp: make(chan headLine, 1), quit: make(chan struct{})}
 	go func() {
+		// panic 隔离：辅助协程里 panic 原本会直接终止整个进程（所有在途 SSE 一起死）。
+		// 这里把崩溃收敛成「一次读失败」交给调用方，调用方按上游断流处理。
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("ERROR: [upstream] headHeartbeat 读行协程 panic: %v\n%s", r, debug.Stack())
+				select {
+				case h.resp <- headLine{err: fmt.Errorf("head heartbeat panic: %v", r)}:
+				default:
+				}
+			}
+		}()
 		for {
 			select {
 			case <-h.quit:
@@ -105,6 +119,12 @@ func PseudoKeepalive(w http.ResponseWriter, every time.Duration) func() {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		// panic 隔离：写客户端的心跳协程 panic 不许带走整个进程。
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("ERROR: [upstream] PseudoKeepalive 协程 panic: %v\n%s", r, debug.Stack())
+			}
+		}()
 		t := time.NewTicker(every)
 		defer t.Stop()
 		for {
@@ -112,10 +132,12 @@ func PseudoKeepalive(w http.ResponseWriter, every time.Duration) func() {
 			case <-done:
 				return
 			case <-t.C:
+				TouchWriteDeadline(w)
 				if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
 					return
 				}
 				if fl != nil {
+					TouchWriteDeadline(w)
 					fl.Flush()
 				}
 			}

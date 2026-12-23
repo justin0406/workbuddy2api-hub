@@ -39,7 +39,7 @@ func TestLogsHandlerSinceIncremental(t *testing.T) {
 		if since != "" {
 			u += "?since=" + since
 		}
-		req := httptest.NewRequest(http.MethodGet, u, nil)
+		req := newLoopbackRequest(http.MethodGet, u, nil)
 		req.Header.Set("Authorization", "Bearer test-key")
 		rec := httptest.NewRecorder()
 		p.ServeHTTP(rec, req)
@@ -128,7 +128,7 @@ func TestRequestMetricsRecentOptOut(t *testing.T) {
 	// 且参数解析不因取值不同而改变响应码。真正的「有没有 recent」由 reqlog 层的
 	// Snapshot 裁剪（服务端在 recent=0 时把 Recent 置 nil）。
 	for _, q := range []string{"", "?recent=0", "?recent=false", "?recent=1"} {
-		req := httptest.NewRequest(http.MethodGet, "/panel/api/request_metrics"+q, nil)
+		req := newLoopbackRequest(http.MethodGet, "/panel/api/request_metrics"+q, nil)
 		req.Header.Set("Authorization", "Bearer test-key")
 		rec := httptest.NewRecorder()
 		p.ServeHTTP(rec, req)
@@ -152,7 +152,7 @@ func TestLogsSinceSeqAdvancesWithinSameTick(t *testing.T) {
 
 	getSeq := func(seq uint64) []LogEntry {
 		u := "/panel/api/logs?since_seq=" + strconv.FormatUint(seq, 10)
-		req := httptest.NewRequest(http.MethodGet, u, nil)
+		req := newLoopbackRequest(http.MethodGet, u, nil)
 		req.Header.Set("Authorization", "Bearer test-key")
 		rec := httptest.NewRecorder()
 		p.ServeHTTP(rec, req)
@@ -201,7 +201,7 @@ func TestLogsSinceTSStillDropsTailWithinSameTick(t *testing.T) {
 		t.Skip("本机时钟足够精细，无法构造同刻度场景")
 	}
 	u := "/panel/api/logs?since=" + url.QueryEscape(all[0].TS.Format(time.RFC3339Nano))
-	req := httptest.NewRequest(http.MethodGet, u, nil)
+	req := newLoopbackRequest(http.MethodGet, u, nil)
 	req.Header.Set("Authorization", "Bearer test-key")
 	rec := httptest.NewRecorder()
 	p.ServeHTTP(rec, req)

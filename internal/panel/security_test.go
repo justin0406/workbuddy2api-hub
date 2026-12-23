@@ -20,14 +20,14 @@ func TestPanelDefaultDeny(t *testing.T) {
 	p := newTestPanel()
 	for _, path := range []string{"/panel/api/overview", "/panel/api/config", "/panel/api/nonexistent"} {
 		rec := httptest.NewRecorder()
-		p.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+		p.ServeHTTP(rec, newLoopbackRequest("GET", path, nil))
 		if rec.Code != http.StatusUnauthorized {
 			t.Errorf("%s: code=%d, want 401", path, rec.Code)
 		}
 	}
 	for _, path := range []string{"/panel/", "/panel/app.js", "/panel/theme.js"} {
 		rec := httptest.NewRecorder()
-		p.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+		p.ServeHTTP(rec, newLoopbackRequest("GET", path, nil))
 		if rec.Code != http.StatusOK {
 			t.Errorf("%s: code=%d, want 200", path, rec.Code)
 		}
@@ -47,7 +47,7 @@ func TestSecurityHeadersOnAllPanelResponses(t *testing.T) {
 	}
 	for _, c := range paths {
 		rec := httptest.NewRecorder()
-		p.ServeHTTP(rec, httptest.NewRequest(c.method, c.path, nil))
+		p.ServeHTTP(rec, newLoopbackRequest(c.method, c.path, nil))
 		h := rec.Header()
 		if got := h.Get("Content-Security-Policy"); got == "" {
 			t.Errorf("%s %s: missing CSP", c.method, c.path)
@@ -72,7 +72,7 @@ func TestSecurityHeadersOnAllPanelResponses(t *testing.T) {
 func TestCSPDisallowsInlineScriptAndFraming(t *testing.T) {
 	p := newTestPanel()
 	rec := httptest.NewRecorder()
-	p.ServeHTTP(rec, httptest.NewRequest("GET", "/panel/", nil))
+	p.ServeHTTP(rec, newLoopbackRequest("GET", "/panel/", nil))
 	csp := rec.Header().Get("Content-Security-Policy")
 
 	for _, must := range []string{
@@ -94,7 +94,7 @@ func TestCSPDisallowsInlineScriptAndFraming(t *testing.T) {
 func TestIndexReferencesExternalScript(t *testing.T) {
 	p := newTestPanel()
 	rec := httptest.NewRecorder()
-	p.ServeHTTP(rec, httptest.NewRequest("GET", "/panel/", nil))
+	p.ServeHTTP(rec, newLoopbackRequest("GET", "/panel/", nil))
 	body := rec.Body.String()
 
 	if !strings.Contains(body, `<script src="app.js?v=`) {
@@ -110,7 +110,7 @@ func TestIndexReferencesExternalScript(t *testing.T) {
 func TestAppScriptServed(t *testing.T) {
 	p := newTestPanel()
 	rec := httptest.NewRecorder()
-	p.ServeHTTP(rec, httptest.NewRequest("GET", "/panel/app.js", nil))
+	p.ServeHTTP(rec, newLoopbackRequest("GET", "/panel/app.js", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("code=%d want 200", rec.Code)
 	}
@@ -132,13 +132,13 @@ func TestScriptURLsCarryContentFingerprint(t *testing.T) {
 	p := newTestPanel()
 
 	page := httptest.NewRecorder()
-	p.ServeHTTP(page, httptest.NewRequest("GET", "/panel/", nil))
+	p.ServeHTTP(page, newLoopbackRequest("GET", "/panel/", nil))
 	body := page.Body.String()
 
 	appRec := httptest.NewRecorder()
-	p.ServeHTTP(appRec, httptest.NewRequest("GET", "/panel/app.js", nil))
+	p.ServeHTTP(appRec, newLoopbackRequest("GET", "/panel/app.js", nil))
 	themeRec := httptest.NewRecorder()
-	p.ServeHTTP(themeRec, httptest.NewRequest("GET", "/panel/theme.js", nil))
+	p.ServeHTTP(themeRec, newLoopbackRequest("GET", "/panel/theme.js", nil))
 
 	for _, c := range []struct {
 		name string
@@ -172,7 +172,7 @@ func TestThemeBootScriptRunsBeforeStyles(t *testing.T) {
 	p := newTestPanel()
 
 	rec := httptest.NewRecorder()
-	p.ServeHTTP(rec, httptest.NewRequest("GET", "/panel/theme.js", nil))
+	p.ServeHTTP(rec, newLoopbackRequest("GET", "/panel/theme.js", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("theme.js code=%d want 200", rec.Code)
 	}
@@ -185,7 +185,7 @@ func TestThemeBootScriptRunsBeforeStyles(t *testing.T) {
 	}
 
 	page := httptest.NewRecorder()
-	p.ServeHTTP(page, httptest.NewRequest("GET", "/panel/", nil))
+	p.ServeHTTP(page, newLoopbackRequest("GET", "/panel/", nil))
 	body := page.Body.String()
 	iScript := strings.Index(body, `<script src="theme.js?v=`)
 	if iScript < 0 {
@@ -233,13 +233,13 @@ func TestValidUID(t *testing.T) {
 func TestAuthLayerBehavior(t *testing.T) {
 	p := newTestPanel()
 	rec := httptest.NewRecorder()
-	p.ServeHTTP(rec, httptest.NewRequest("GET", "/panel/api/overview", nil))
+	p.ServeHTTP(rec, newLoopbackRequest("GET", "/panel/api/overview", nil))
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("no key: code=%d want 401", rec.Code)
 	}
 	// 用不存在的路由验证"带正确 key 已过鉴权"（避免触碰依赖 nil 的 handler）。
 	rec2 := httptest.NewRecorder()
-	req2 := httptest.NewRequest("GET", "/panel/api/nonexistent", nil)
+	req2 := newLoopbackRequest("GET", "/panel/api/nonexistent", nil)
 	req2.Header.Set("Authorization", "Bearer test-key")
 	p.ServeHTTP(rec2, req2)
 	if rec2.Code == http.StatusUnauthorized {

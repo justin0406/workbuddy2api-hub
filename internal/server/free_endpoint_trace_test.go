@@ -30,6 +30,7 @@ func TestFreeEndpointsRecordedInPanel(t *testing.T) {
 			Pool: testPoolWith(
 				&auth.Auth{UID: "c1", AccessToken: "at", ExpiresAt: 9999999999, Domain: "www.codebuddy.cn"},
 			),
+			APIKey:           "k",
 			Upstream:         f.client(),
 			RequestLog:       reqLog,
 			RecordClientInfo: true,
@@ -37,6 +38,7 @@ func TestFreeEndpointsRecordedInPanel(t *testing.T) {
 		req := httptest.NewRequest("POST", c.path, strings.NewReader(c.body))
 		req.RemoteAddr = "127.0.0.1:5000" // 同机反代才采信 XFF（issue #244）
 		req.Header.Set("X-Forwarded-For", "203.0.113.9, 10.0.0.1")
+		req.Header.Set("Authorization", "Bearer k") // 反代后弱凭据 fail-closed，测试用真实 key
 		req.Header.Set("User-Agent", "free-endpoint-test/1.0")
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)

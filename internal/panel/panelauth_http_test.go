@@ -17,7 +17,7 @@ import (
 // 独立分桶，互不连坐；直连公网（对端公网 IP）则无视 XFF 防伪造。
 func TestRemoteIPTrustsXFFOnlyFromPrivatePeer(t *testing.T) {
 	mk := func(remoteAddr, xff string) string {
-		req := httptest.NewRequest("GET", "/panel/api/overview", nil)
+		req := newLoopbackRequest("GET", "/panel/api/overview", nil)
 		req.RemoteAddr = remoteAddr
 		if xff != "" {
 			req.Header.Set("X-Forwarded-For", xff)
@@ -49,7 +49,7 @@ func TestPanelPasswordHTTPGating(t *testing.T) {
 	}
 	p := New(Config{Version: "test", Pool: pool.New(""), PasswordHash: enc})
 	call := func(key string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest("GET", "/panel/api/overview", nil)
+		req := newLoopbackRequest("GET", "/panel/api/overview", nil)
 		if key != "" {
 			req.Header.Set("Authorization", "Bearer "+key)
 		}
@@ -79,7 +79,7 @@ func TestPanelPasswordHTTPThrottle(t *testing.T) {
 	enc, _ := auth.HashPanelPassword("panel-secret-pass", auth.DefaultPanelRounds)
 	p := New(Config{Version: "test", Pool: pool.New(""), PasswordHash: enc})
 	attempt := func(key string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest("GET", "/panel/api/overview", nil)
+		req := newLoopbackRequest("GET", "/panel/api/overview", nil)
 		req.Header.Set("Authorization", "Bearer "+key)
 		rec := httptest.NewRecorder()
 		p.ServeHTTP(rec, req)
@@ -111,7 +111,7 @@ func TestPanelPasswordHTTPThrottle(t *testing.T) {
 func TestPanelAPIKeyModeNotThrottled(t *testing.T) {
 	p := New(Config{Version: "test", Pool: pool.New(""), APIKey: "panel-key"})
 	attempt := func(key string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest("GET", "/panel/api/overview", nil)
+		req := newLoopbackRequest("GET", "/panel/api/overview", nil)
 		req.Header.Set("Authorization", "Bearer "+key)
 		rec := httptest.NewRecorder()
 		p.ServeHTTP(rec, req)

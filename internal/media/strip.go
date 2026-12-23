@@ -21,6 +21,10 @@ import (
 	"image/jpeg"
 	"image/png"
 	"math"
+	"os"
+	"runtime/debug"
+	"strconv"
+	"strings"
 )
 
 const (
@@ -31,12 +35,48 @@ const (
 	DefaultWhiteLum = 248.0
 	// DefaultJPEGQuality opts.Quality 为 0 时的 JPEG 质量。
 	DefaultJPEGQuality = 92
-	// MaxPixels 单张图的像素上限，防解码炸内存（1 亿像素解码后约 400MB）。
-	MaxPixels = 100_000_000
 	// rowStdThreshold 判「这一行有内容」的行标准差阈值（0-255 亮度）。
 	// 实测纯白留白区的行标准差 0.1~0.7，画面内容行普遍 > 2。
 	rowStdThreshold = 2.0
 )
+
+// MaxPixels 单张图的像素上限，防解码炸内存。
+//
+// 旧值 1 亿像素（注释自认「解码后约 400MB」）等于把整机内存当上限：407MB 的小机器上
+// 一张 10000×10000 的 PNG 就能单请求打爆整站。现在按机器预算设：
+//   - 默认 800 万像素（解码后 RGBA 约 32MB）；
+//   - 可用环境变量 WB2A_MEDIA_MAX_PIXELS 覆盖（>0 生效）；
+//   - 实际生效值再与 GOMEMLIMIT 余量取较小者（见 effectiveMaxPixels）。
+var MaxPixels int64 = 8_000_000
+
+// pixelsPerByteBudget 解码一个像素按 4 字节（RGBA）计；GOMEMLIMIT 里只允许图片
+// 解码吃掉 1/16（其余要留给请求体、用量桶、goroutine 栈与运行时开销）。
+const pixelsPerByteBudget = 4 * 16
+
+func init() {
+	if v := strings.TrimSpace(os.Getenv("WB2A_MEDIA_MAX_PIXELS")); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+			MaxPixels = n
+		}
+	}
+}
+
+// effectiveMaxPixels 本次解码允许的像素上限：MaxPixels 与 GOMEMLIMIT 预算取较小者。
+// GOMEMLIMIT 未设置（debug.SetMemoryLimit(-1) 返回 math.MaxInt64）时只看 MaxPixels。
+func effectiveMaxPixels() int64 {
+	limit := int64(debug.SetMemoryLimit(-1))
+	if limit <= 0 || limit == math.MaxInt64 {
+		return MaxPixels
+	}
+	budget := limit / pixelsPerByteBudget
+	if budget < 1 {
+		budget = 1
+	}
+	if budget < MaxPixels {
+		return budget
+	}
+	return MaxPixels
+}
 
 // ErrNotImage 输入不是本包能解的图片（只支持 PNG / JPEG）。
 var ErrNotImage = errors.New("不支持的图片格式：只认 PNG / JPEG")
@@ -113,7 +153,7 @@ func Strip(raw []byte, opts Options) (Result, error) {
 	if cfg.Width <= 0 || cfg.Height <= 0 {
 		return Result{}, fmt.Errorf("%w: 尺寸为 0", ErrNotImage)
 	}
-	if int64(cfg.Width)*int64(cfg.Height) > MaxPixels {
+	if int64(cfg.Width)*int64(cfg.Height) > effectiveMaxPixels() {
 		return Result{}, ErrTooLarge
 	}
 	img, inFormat, err := image.Decode(bytes.NewReader(raw))

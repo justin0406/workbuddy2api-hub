@@ -33,7 +33,7 @@ func TestPanelClearCooldownIsNarrow(t *testing.T) {
 	p.CooldownSoftForModel("u1", time.Minute, time.Now().Add(time.Hour), "hy4-preview", "6004 limit")
 
 	rec := httptest.NewRecorder()
-	pn.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/panel/api/accounts/u1/clear_cooldown", nil))
+	pn.ServeHTTP(rec, newLoopbackRequest(http.MethodPost, "/panel/api/accounts/u1/clear_cooldown", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("状态码 %d，body=%s", rec.Code, rec.Body.String())
 	}
@@ -58,7 +58,7 @@ func TestPanelClearCooldownIsNarrow(t *testing.T) {
 
 	// 再点一次：没有冷却了，cleared 必须是 false（面板据此回「本来就没有冷却」）。
 	rec2 := httptest.NewRecorder()
-	pn.ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/panel/api/accounts/u1/clear_cooldown", nil))
+	pn.ServeHTTP(rec2, newLoopbackRequest(http.MethodPost, "/panel/api/accounts/u1/clear_cooldown", nil))
 	if err := json.Unmarshal(rec2.Body.Bytes(), &got); err != nil {
 		t.Fatalf("响应不是 JSON：%v", err)
 	}
@@ -68,7 +68,7 @@ func TestPanelClearCooldownIsNarrow(t *testing.T) {
 
 	// 不存在的号要 404 而不是 200 ok——脚本按状态码判断时才不会误以为清成功了。
 	rec3 := httptest.NewRecorder()
-	pn.ServeHTTP(rec3, httptest.NewRequest(http.MethodPost, "/panel/api/accounts/nope/clear_cooldown", nil))
+	pn.ServeHTTP(rec3, newLoopbackRequest(http.MethodPost, "/panel/api/accounts/nope/clear_cooldown", nil))
 	if rec3.Code != http.StatusNotFound {
 		t.Errorf("不存在的 uid 应 404，实际 %d", rec3.Code)
 	}
@@ -82,7 +82,7 @@ func TestPanelClearModelCooldownsCounts(t *testing.T) {
 	p.CooldownSoftForModel("u1", time.Minute, time.Now().Add(time.Hour), "m-a", "6004 limit")
 
 	rec := httptest.NewRecorder()
-	pn.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/panel/api/accounts/u1/clear_model_cooldowns", nil))
+	pn.ServeHTTP(rec, newLoopbackRequest(http.MethodPost, "/panel/api/accounts/u1/clear_model_cooldowns", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("状态码 %d", rec.Code)
 	}
@@ -112,7 +112,7 @@ func TestPanelNoCooldownToggle(t *testing.T) {
 	p.CooldownSoftRate("u1", time.Minute, time.Time{}, "429 too many requests")
 
 	rec := httptest.NewRecorder()
-	pn.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/panel/api/accounts/u1/no_cooldown", strings.NewReader(`{"on":true}`)))
+	pn.ServeHTTP(rec, newLoopbackRequest(http.MethodPost, "/panel/api/accounts/u1/no_cooldown", strings.NewReader(`{"on":true}`)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("状态码 %d，body=%s", rec.Code, rec.Body.String())
 	}
@@ -132,7 +132,7 @@ func TestPanelNoCooldownToggle(t *testing.T) {
 
 	// 关闭：不再豁免，但不主动补罚。
 	rec2 := httptest.NewRecorder()
-	pn.ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/panel/api/accounts/u1/no_cooldown", strings.NewReader(`{"on":false}`)))
+	pn.ServeHTTP(rec2, newLoopbackRequest(http.MethodPost, "/panel/api/accounts/u1/no_cooldown", strings.NewReader(`{"on":false}`)))
 	if rec2.Code != http.StatusOK {
 		t.Fatalf("关闭状态码 %d", rec2.Code)
 	}
@@ -142,14 +142,14 @@ func TestPanelNoCooldownToggle(t *testing.T) {
 
 	// 坏 body → 400（不能静默当 false 处理：运维会以为开了）。
 	rec3 := httptest.NewRecorder()
-	pn.ServeHTTP(rec3, httptest.NewRequest(http.MethodPost, "/panel/api/accounts/u1/no_cooldown", strings.NewReader(`{`)))
+	pn.ServeHTTP(rec3, newLoopbackRequest(http.MethodPost, "/panel/api/accounts/u1/no_cooldown", strings.NewReader(`{`)))
 	if rec3.Code != http.StatusBadRequest {
 		t.Errorf("坏 body 应 400，实际 %d", rec3.Code)
 	}
 
 	// 未知 uid → 404。
 	rec4 := httptest.NewRecorder()
-	pn.ServeHTTP(rec4, httptest.NewRequest(http.MethodPost, "/panel/api/accounts/nope/no_cooldown", strings.NewReader(`{"on":true}`)))
+	pn.ServeHTTP(rec4, newLoopbackRequest(http.MethodPost, "/panel/api/accounts/nope/no_cooldown", strings.NewReader(`{"on":true}`)))
 	if rec4.Code != http.StatusNotFound {
 		t.Errorf("未知 uid 应 404，实际 %d", rec4.Code)
 	}

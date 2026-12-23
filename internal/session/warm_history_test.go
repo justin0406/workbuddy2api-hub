@@ -36,7 +36,7 @@ func (m *mutableAvail) set(u ...string) {
 func (r *Router) entriesOf(key string) []string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	e, ok := r.entries[key]
+	e, ok := r.entries[normalizeKey(key)] // 运行期键统一派生（sha256 前 16 字节）
 	if !ok {
 		return nil
 	}

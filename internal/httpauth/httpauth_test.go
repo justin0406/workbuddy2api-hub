@@ -59,3 +59,51 @@ func TestDigestIsFixedLength(t *testing.T) {
 		t.Errorf("sha256 digest length = %d, want 32", len(digest("x")))
 	}
 }
+
+// 弱凭据（空 / 样例 test_key）遇到代理转发头必须 fail-closed；本机直连保持宽松。
+func TestVerifyBearerFailClosedBehindProxy(t *testing.T) {
+	for _, h := range []string{"X-Forwarded-For", "X-Real-IP", "Forwarded", "CF-Connecting-IP"} {
+		t.Run(h, func(t *testing.T) {
+			r := req("Bearer test_key")
+			r.Header.Set(h, "203.0.113.9")
+			if VerifyBearer(r, "") {
+				t.Fatalf("空 key + %s 头应拒绝", h)
+			}
+			if VerifyBearer(r, SampleAPIKey) {
+				t.Fatalf("样例 key + %s 头应拒绝", h)
+			}
+			// 真实凭据不受影响。
+			r2 := req("Bearer sk-real")
+			r2.Header.Set(h, "203.0.113.9")
+			if !VerifyBearer(r2, "sk-real") {
+				t.Fatalf("真实 key + %s 头应放行", h)
+			}
+			// 无转发头（本机直连）保持历史宽松行为。
+			if !VerifyBearer(req(""), "") {
+				t.Fatal("本机直连 + 空 key 应保持放行")
+			}
+		})
+	}
+}
+
+// 逃生开关 WB2A_ALLOW_INSECURE=1 整体退回旧行为。
+func TestVerifyBearerInsecureEscapeHatch(t *testing.T) {
+	t.Setenv(InsecureEnv, "1")
+	r := req("")
+	r.Header.Set("X-Forwarded-For", "203.0.113.9")
+	if !VerifyBearer(r, "") {
+		t.Fatal("逃生开关打开后空 key 应放行")
+	}
+	if !VerifyBearer(req("Bearer "+SampleAPIKey), SampleAPIKey) {
+		t.Fatal("逃生开关打开后样例 key 应放行")
+	}
+}
+
+func TestWeakKey(t *testing.T) {
+	if !WeakKey("") || !WeakKey(SampleAPIKey) {
+		t.Fatal("空串与样例 key 都应判为弱凭据")
+	}
+	if WeakKey("sk-real") {
+		t.Fatal("真实 key 不应判为弱凭据")
+	}
+}

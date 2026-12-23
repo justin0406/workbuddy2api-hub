@@ -29,6 +29,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -767,6 +768,14 @@ func (r *continueReader) openSegmentAsync(rule int, body []byte, onOK func(io.Re
 	ps := &pendingSeg{ch: make(chan segOpenResult, 1), sawDone: r.segSawDone, next: rule + 1, onOK: onOK, onFail: onFail}
 	r.pending = ps
 	go func() {
+		// panic 隔离：自建协程里 panic 原本直接终止整个进程（所有在途 SSE 一起死）。
+		// 崩溃收敛成一次「换段失败」塞回 ps.ch，调用方按既有失败分支处理。
+		defer func() {
+			if rec := recover(); rec != nil {
+				log.Printf("ERROR: [server] openSegmentAsync panic: %v\n%s", rec, debug.Stack())
+				ps.ch <- segOpenResult{err: fmt.Errorf("open segment panic: %v", rec)}
+			}
+		}()
 		rc, status, _, err := r.up.ChatStreamContext(r.openCtx, r.acct, body, r.clientIP, r.meta, nil)
 		ps.ch <- segOpenResult{rc: rc, status: status, err: err}
 	}()

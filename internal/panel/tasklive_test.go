@@ -54,7 +54,7 @@ func liveTasksPanel(t *testing.T, calls *atomic.Int32, failUID string) *Panel {
 func getLive(t *testing.T, p *Panel, url string) map[string]any {
 	t.Helper()
 	rec := httptest.NewRecorder()
-	p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, url, nil))
+	p.ServeHTTP(rec, newLoopbackRequest(http.MethodGet, url, nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("%s status=%d body=%s", url, rec.Code, rec.Body.String())
 	}

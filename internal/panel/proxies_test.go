@@ -24,7 +24,7 @@ func TestProxyAPIAuthenticationBindingAndRemoval(t *testing.T) {
 	p := New(Config{Pool: accounts, ProxyPool: manager, APIKey: "panel-key"})
 	call := func(method, path, body, key string) *httptest.ResponseRecorder {
 		t.Helper()
-		req := httptest.NewRequest(method, "/panel/api/"+path, strings.NewReader(body))
+		req := newLoopbackRequest(method, "/panel/api/"+path, strings.NewReader(body))
 		req.Header.Set("Authorization", "Bearer "+key)
 		rec := httptest.NewRecorder()
 		p.ServeHTTP(rec, req)
@@ -96,7 +96,7 @@ func TestProxyAPIRejectsOversizedBody(t *testing.T) {
 	p := New(Config{Pool: pool.New(""), ProxyPool: m})
 	body := `{"lines":"` + strings.Repeat("x", 1<<20) + `"}`
 	rec := httptest.NewRecorder()
-	p.ServeHTTP(rec, httptest.NewRequest("POST", "/panel/api/proxies", strings.NewReader(body)))
+	p.ServeHTTP(rec, newLoopbackRequest("POST", "/panel/api/proxies", strings.NewReader(body)))
 	if rec.Code != http.StatusBadRequest || len(m.Snapshot().Proxies) != 0 {
 		t.Fatalf("oversized request: %d", rec.Code)
 	}

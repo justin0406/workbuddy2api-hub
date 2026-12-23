@@ -33,10 +33,13 @@ COPY --from=build /out/credit /app/credit
 COPY login.sh signin.sh credit.sh /app/
 COPY scripts/probe_active.py /app/scripts/probe_active.py
 RUN sed -i 's/\r$//' /app/login.sh /app/signin.sh /app/credit.sh && chmod 755 /app/login.sh /app/signin.sh /app/credit.sh
-# 镜像不带真实配置：落 example 作为默认（生产由挂载卷 /app/config.json 覆盖）
-COPY config.example.json /app/config.json
+# 镜像不带任何配置：/app/config.json 缺失时由程序首启自动生成（含随机 api_key）。
+# 绝不把带样例凭据的 config.example.json 当默认配置发进镜像。
 USER app
 EXPOSE 7863
-HEALTHCHECK --interval=30s --timeout=5s --start-period=5s \
-  CMD wget -qO- http://127.0.0.1:7863/healthz || exit 1
+# 探活端口参数化：监听可由 config.listen / WB2A_LISTEN 覆盖，写死 7863 会让改端口的
+# 部署永久假 unhealthy。WB2A_PORT 缺省 7863（与 EXPOSE 一致），docker-compose.yml 里显式注入。
+# start-period 20s：读配置 + 起调度器在 2C 小机器上可能超过 5s。
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
+  CMD sh -c 'wget -qO- "http://127.0.0.1:${WB2A_PORT:-7863}/healthz" || exit 1'
 ENTRYPOINT ["/app/wb2api", "-config", "/app/config.json"]

@@ -136,7 +136,7 @@ const out = {};
 func TestLoginPollGoneForUnknownState(t *testing.T) {
 	p := New(Config{})
 	rec := httptest.NewRecorder()
-	p.loginPoll(rec, httptest.NewRequest("GET", "/panel/api/login/poll?state=nope", nil))
+	p.loginPoll(rec, newLoopbackRequest("GET", "/panel/api/login/poll?state=nope", nil))
 	if rec.Code != http.StatusGone {
 		t.Fatalf("code=%d want 410 body=%s", rec.Code, rec.Body)
 	}
@@ -148,7 +148,7 @@ func TestLoginPollProcessingGate(t *testing.T) {
 	p := New(Config{})
 	p.logins = map[string]loginSession{"st": {created: time.Now(), realm: "cn", processing: true}}
 	rec := httptest.NewRecorder()
-	p.loginPoll(rec, httptest.NewRequest("GET", "/panel/api/login/poll?state=st", nil))
+	p.loginPoll(rec, newLoopbackRequest("GET", "/panel/api/login/poll?state=st", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
 	}

@@ -43,7 +43,7 @@ func TestModelTestEndpoint(t *testing.T) {
 
 	post := func(pn *Panel, body string) *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()
-		pn.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/panel/api/models/test", strings.NewReader(body)))
+		pn.ServeHTTP(rec, newLoopbackRequest(http.MethodPost, "/panel/api/models/test", strings.NewReader(body)))
 		return rec
 	}
 

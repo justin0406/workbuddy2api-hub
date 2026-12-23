@@ -6,21 +6,38 @@
 // 几百 MB 的 body 就能在 2GB 机器上把网关连同伴生面板一起 OOM。上限因此刻意远高于
 // 真实会话（长会话多图 base64 实测在几 MB 量级），只当护栏，不当内容策略。
 //
+// 内存放大的另一半在读体本身：整包读入后 handler 会多次 parse/marshal（改 model、
+// hasImagePart、出站 payload），峰值 ≈ 5×body。2C/407MB 的小机器上 64MiB 的默认上限
+// 意味着 2 个并发就 OOM，所以默认收紧到 8MiB（可配范围仍是 8–512MiB），并加两道闸：
+//   - 单请求：声明了 Content-Length 且已超限 → 不读直接 413（头会撒谎，LimitReader 仍兜底）；
+//   - 全局：所有在途请求体字节数走一个原子预算，超预算回 503（不静默排队到 OOM）。
+//
 // 超限时的两个动作缺一不可：先排空有限字节、再回 413。直接 return 会让 net/http 关掉
 // 连接，客户端往往只看到 connection reset，看不到那份 413（hub #799 的同款坑）。
 package server
 
 import (
+	"bytes"
+	"errors"
 	"io"
 	"log"
 	"net/http"
 	"strconv"
+	"sync/atomic"
 	"time"
 )
 
-// defaultMaxPayloadBytes 缺省上限。允许范围由配置层校验（server.max_payload_bytes
-// 8–512 MiB），这里只兜「没配」。
-const defaultMaxPayloadBytes = 64 << 20
+// defaultMaxPayloadBytes 缺省上限（8 MiB）。允许范围由配置层校验
+// （server.max_payload_bytes 8–512 MiB），这里只兜「没配」。
+const defaultMaxPayloadBytes = 8 << 20
+
+// bodyBudgetFactor / bodyBudgetCap 全局在途 body 字节预算 = 4×单请求上限，封顶 64MiB。
+// 4 倍够正常并发（同时 4 个满上限请求），又给 handler 的 parse/marshal 留出余量；
+// 想要更严可配 server.max_inflight_body_bytes。
+const (
+	bodyBudgetFactor = 4
+	bodyBudgetCap    = 64 << 20
+)
 
 // slowBodyWarn 读体超过该时长就打一条 WARN（吸收 hub #818：慢上传在日志里没有痕迹）。
 //
@@ -30,17 +47,24 @@ const defaultMaxPayloadBytes = 64 << 20
 // 阈值取 3s：环回/LAN 上正常请求是毫秒级，到秒级已经是异常。
 const slowBodyWarn = 3 * time.Second
 
-// bodyReadError 读体失败。TooLarge 时调用方按各自协议的形状回 413，其余按既有的
-// 400 invalid_request 处理（与改动前的 "read body: …" 文案一致）。
+// errBodyOverloaded 在途 body 字节预算耗尽（全局闸门）。
+var errBodyOverloaded = errors.New("in-flight request body budget exhausted")
+
+// bodyReadError 读体失败。TooLarge 时调用方按各自协议的形状回 413，Overloaded 回 503，
+// 其余按既有的 400 invalid_request 处理（与改动前的 "read body: …" 文案一致）。
 type bodyReadError struct {
-	TooLarge bool
-	Limit    int64
-	Err      error
+	TooLarge   bool
+	Overloaded bool
+	Limit      int64
+	Err        error
 }
 
 func (e *bodyReadError) Error() string {
 	if e.TooLarge {
 		return "request body exceeds " + strconv.FormatInt(e.Limit, 10) + " bytes (server.max_payload_bytes)"
+	}
+	if e.Overloaded {
+		return "server is overloaded: in-flight request body budget exhausted"
 	}
 	if e.Err == nil {
 		return "read body"
@@ -48,23 +72,142 @@ func (e *bodyReadError) Error() string {
 	return "read body: " + e.Err.Error()
 }
 
+// bodyTrackerKey 请求级在途 body 记账（ServeHTTP 装进 ctx，请求结束统一归还）。
+type bodyTrackerKey struct{}
+
+// bodyTracker 本请求当前占用的全局预算字节数。
+type bodyTracker struct{ n atomic.Int64 }
+
+// bodyBudgetLimit 全局在途 body 字节预算（>0）。
+func (h *Handler) bodyBudgetLimit() int64 {
+	if h.cfg.MaxInflightBodyBytes > 0 {
+		return h.cfg.MaxInflightBodyBytes
+	}
+	limit := h.maxPayload() * bodyBudgetFactor
+	if limit > bodyBudgetCap {
+		limit = bodyBudgetCap
+	}
+	return limit
+}
+
+// reserveBody 从全局预算里占 n 字节；预算不够返回 false（调用方据此回 503）。
+func (h *Handler) reserveBody(n int64, tr *bodyTracker) bool {
+	if n <= 0 {
+		return true
+	}
+	limit := h.bodyBudgetLimit()
+	for {
+		cur := h.inflightBody.Load()
+		if cur+n > limit {
+			return false
+		}
+		if h.inflightBody.CompareAndSwap(cur, cur+n) {
+			if tr != nil {
+				tr.n.Add(n)
+			}
+			return true
+		}
+	}
+}
+
+// releaseBody 归还 n 字节（请求结束或读体失败时）。
+func (h *Handler) releaseBody(n int64, tr *bodyTracker) {
+	if n <= 0 {
+		return
+	}
+	h.inflightBody.Add(-n)
+	if tr != nil {
+		tr.n.Add(-n)
+	}
+}
+
+// releaseTrackedBody 请求结束时归还本请求占用的全部预算（ServeHTTP 的 defer）。
+func (h *Handler) releaseTrackedBody(tr *bodyTracker) {
+	if tr == nil {
+		return
+	}
+	if n := tr.n.Swap(0); n > 0 {
+		h.inflightBody.Add(-n)
+	}
+}
+
+// budgetReader 边读边从全局预算占字节；占不到立刻停（errBodyOverloaded）。
+type budgetReader struct {
+	r        io.Reader
+	h        *Handler
+	tr       *bodyTracker
+	reserved *int64
+}
+
+func (b *budgetReader) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	if n > 0 {
+		if !b.h.reserveBody(int64(n), b.tr) {
+			return n, errBodyOverloaded
+		}
+		*b.reserved += int64(n)
+	}
+	return n, err
+}
+
 // readBody 读入请求体并施加安全上限：最多读 limit+1 字节，多出来的那一个字节就是
 // 「超限」的证据。声明了 Content-Length 的超大上传与块上传在这里是同一条路径——
 // 不去看头，因为头可以撒谎，读进去的字节不会。
+//
+// 三道闸：
+//  1. Content-Length 已声明超限 → 不读，直接 413（省掉那次大分配）；
+//  2. 读体走全局在途字节预算，超预算 503；
+//  3. LimitReader(limit+1) 兜底（头撒谎 / 块上传）。
+//
+// 读到的字节在**整个请求期间**都占着预算（handler 之后还要多次 parse/marshal），
+// 由 ServeHTTP 在请求结束时统一归还；没有 tracker（测试直调 readBody）时退化为
+// 「读完即还」。
 func (h *Handler) readBody(w http.ResponseWriter, r *http.Request) ([]byte, *bodyReadError) {
 	limit := h.maxPayload()
+	if r.ContentLength > limit {
+		// 声明就超限：不读。仍排空有限字节，客户端才能读到那份 413。
+		drainBody(w, r, limit)
+		return nil, &bodyReadError{TooLarge: true, Limit: limit}
+	}
+	tr, _ := r.Context().Value(bodyTrackerKey{}).(*bodyTracker)
+	var reserved int64
+	releaseAll := func() {
+		if reserved > 0 {
+			h.releaseBody(reserved, tr)
+			reserved = 0
+		}
+	}
+	if tr == nil {
+		defer releaseAll()
+	}
 	start := time.Now()
-	body, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+	buf := &bytes.Buffer{}
+	if r.ContentLength > 0 {
+		// 一次按声明长度（封顶 limit+1）预留容量：bytes.Buffer 不会边读边翻倍。
+		grow := r.ContentLength
+		if grow > limit+1 {
+			grow = limit + 1
+		}
+		buf.Grow(int(grow))
+	}
+	_, err := buf.ReadFrom(&budgetReader{r: io.LimitReader(r.Body, limit+1), h: h, tr: tr, reserved: &reserved})
+	body := buf.Bytes()
 	if wait := time.Since(start); wait > slowBodyWarn {
 		// 只记元信息：路径、读了多长、多慢、声明了多少。不含 body 内容。
 		log.Printf("WARN: [server] slow request body: %s %s read %d bytes in %s (Content-Length=%d)",
 			r.Method, r.URL.Path, len(body), wait.Round(time.Millisecond), r.ContentLength)
 	}
+	if errors.Is(err, errBodyOverloaded) {
+		releaseAll()
+		return nil, &bodyReadError{Overloaded: true, Limit: h.bodyBudgetLimit()}
+	}
 	if int64(len(body)) > limit {
+		releaseAll()
 		drainBody(w, r, limit)
 		return nil, &bodyReadError{TooLarge: true, Limit: limit}
 	}
 	if err != nil {
+		releaseAll()
 		return nil, &bodyReadError{Err: err}
 	}
 	return body, nil
@@ -81,9 +224,14 @@ func drainBody(w http.ResponseWriter, r *http.Request, limit int64) {
 func (h *Handler) writeBodyError(w http.ResponseWriter, berr *bodyReadError, anthropic bool) {
 	status := http.StatusBadRequest
 	code, typ := "invalid_request", "invalid_request_error"
-	if berr.TooLarge {
+	switch {
+	case berr.TooLarge:
 		status = http.StatusRequestEntityTooLarge
 		code = "payload_too_large"
+	case berr.Overloaded:
+		status = http.StatusServiceUnavailable
+		code, typ = "server_overloaded", "server_error"
+		w.Header().Set("Retry-After", "1")
 	}
 	if anthropic {
 		writeAnthropicError(w, status, typ, berr.Error())

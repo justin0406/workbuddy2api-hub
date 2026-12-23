@@ -150,6 +150,7 @@ func TestImagesRecordedInPanel(t *testing.T) {
 	f := &imageFake{status: 200, body: imageOK}
 	reqLog := reqlog.New(reqlog.Config{})
 	h := NewHandler(Config{
+		APIKey:           "k",
 		Pool:             imagePool(),
 		Upstream:         f.client(),
 		RequestLog:       reqLog,
@@ -159,6 +160,7 @@ func TestImagesRecordedInPanel(t *testing.T) {
 	req := httptest.NewRequest("POST", "/v1/images/generations",
 		strings.NewReader(`{"model":"cn:hunyuan-image-alpha","prompt":"一只猫"}`))
 	req.Header.Set("X-Forwarded-For", "203.0.113.7, 10.0.0.1")
+	req.Header.Set("Authorization", "Bearer k") // 反代后弱凭据 fail-closed，测试用真实 key
 	req.Header.Set("User-Agent", "test-client/1.0")
 	h.ServeHTTP(rec, req)
 

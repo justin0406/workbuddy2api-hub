@@ -22,7 +22,7 @@ func TestAccountGroupEndpoint(t *testing.T) {
 	p := New(Config{Version: "test", APIKey: "k", Pool: pl})
 
 	call := func(path, body string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest("POST", path, strings.NewReader(body))
+		req := newLoopbackRequest("POST", path, strings.NewReader(body))
 		req.Header.Set("Authorization", "Bearer k")
 		rec := httptest.NewRecorder()
 		p.ServeHTTP(rec, req)
@@ -50,7 +50,7 @@ func TestRequestLogsClearEndpoint(t *testing.T) {
 	rl.Record(reqlog.Event{Time: time.Now().Add(-time.Minute), RequestID: "a", Status: 200, OK: true})
 	p := New(Config{Version: "test", APIKey: "k", RequestLog: rl})
 
-	req := httptest.NewRequest("POST", "/panel/api/request_logs/clear", nil)
+	req := newLoopbackRequest("POST", "/panel/api/request_logs/clear", nil)
 	req.Header.Set("Authorization", "Bearer k")
 	rec := httptest.NewRecorder()
 	p.ServeHTTP(rec, req)
@@ -61,7 +61,7 @@ func TestRequestLogsClearEndpoint(t *testing.T) {
 		t.Fatalf("应报删除文件数, got %s", rec.Body.String())
 	}
 
-	req = httptest.NewRequest("GET", "/panel/api/request_logs?limit=10", nil)
+	req = newLoopbackRequest("GET", "/panel/api/request_logs?limit=10", nil)
 	req.Header.Set("Authorization", "Bearer k")
 	rec = httptest.NewRecorder()
 	p.ServeHTTP(rec, req)

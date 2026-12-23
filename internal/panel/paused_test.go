@@ -23,7 +23,7 @@ func TestAccountPauseAndResumeWireToPool(t *testing.T) {
 
 	call := func(path string) *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()
-		pn.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, nil))
+		pn.ServeHTTP(rec, newLoopbackRequest(http.MethodPost, path, nil))
 		return rec
 	}
 	if rec := call("/panel/api/accounts/u1/pause"); rec.Code != http.StatusOK {
@@ -68,7 +68,7 @@ func TestOverviewExposesPausedFlag(t *testing.T) {
 	pn := New(Config{Version: "test", Pool: p})
 
 	rec := httptest.NewRecorder()
-	pn.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/panel/api/overview", nil))
+	pn.ServeHTTP(rec, newLoopbackRequest(http.MethodGet, "/panel/api/overview", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("overview code=%d", rec.Code)
 	}
@@ -228,7 +228,7 @@ func TestOverviewExposesModelLocks(t *testing.T) {
 
 	read := func() []map[string]any {
 		rec := httptest.NewRecorder()
-		pn.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/panel/api/overview", nil))
+		pn.ServeHTTP(rec, newLoopbackRequest(http.MethodGet, "/panel/api/overview", nil))
 		if rec.Code != 200 {
 			t.Fatalf("overview code=%d", rec.Code)
 		}
