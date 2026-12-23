@@ -1,9 +1,7 @@
 package usage
 
 import (
-	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -13,19 +11,11 @@ import (
 
 // ---------------------------------------------------------------- flush ----
 
-// readReqs 从落盘文件里读回总请求数（测试断言磁盘内容用）。
+// readReqs 从落盘文件（全部分片 + 冷存 usage.json）里读回总请求数。
 func readReqs(t *testing.T, path string) int64 {
 	t.Helper()
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("读回落盘文件失败: %v", err)
-	}
-	var f file
-	if err := json.Unmarshal(raw, &f); err != nil {
-		t.Fatalf("落盘文件不是合法 JSON: %v", err)
-	}
 	var n int64
-	for _, b := range f.Buckets {
+	for _, b := range readUsageBuckets(t, path) {
 		n += b.Req
 	}
 	return n
@@ -158,6 +148,7 @@ func TestDayBucketEviction(t *testing.T) {
 		key := scope + "|cn|u1|m1|"
 		r.mu.Lock()
 		r.buckets[key] = &bucket{Scope: scope, Realm: "cn", UID: "u1", Model: "m1", Req: 1, TT: tokens}
+		r.rebuildSummaryLocked()
 		r.dirty = true
 		r.version++
 		r.mu.Unlock()
@@ -212,14 +203,19 @@ func TestDayBucketEviction(t *testing.T) {
 
 	// 磁盘同步收缩：落盘文件里不再有被淘汰的 scope。
 	r.Save()
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("读回落盘文件失败: %v", err)
+	buckets := readUsageBuckets(t, path)
+	for _, b := range buckets {
+		if strings.Contains(b.Scope, "2026-10-01") || strings.Contains(b.Scope, "2026-11-01") {
+			t.Fatalf("磁盘没有跟着收缩，被淘汰的日桶仍在文件里: %+v", b)
+		}
 	}
-	if strings.Contains(string(raw), "2026-10-01") || strings.Contains(string(raw), "2026-11-01") {
-		t.Fatalf("磁盘没有跟着收缩，被淘汰的日桶仍在文件里: %s", raw)
+	foundRecent := false
+	for _, b := range buckets {
+		if b.Scope == "d:2026-12-09" && b.TT == 444 {
+			foundRecent = true
+		}
 	}
-	if !strings.Contains(string(raw), "2026-12-09") {
-		t.Fatalf("近期日桶没落盘: %s", raw)
+	if !foundRecent {
+		t.Fatalf("近期日桶没落盘: %+v", buckets)
 	}
 }

@@ -40,7 +40,7 @@ type modelUsageKey struct {
 // ModelWindow 把窗口内的桶聚合成 (realm, uid, model) 行。
 //
 // 窗口边界复用 Window.bounds() / bucketTime()，与 Snapshot、BucketRows 同一口径：
-// 小时桶按整点、日桶（90 天前折叠出来的长期数据）按日起点入窗。窗口判定只写一处，
+// 小时桶按整点、日桶（hourlyKeep 之前折叠出来的长期数据）按日起点入窗。窗口判定只写一处，
 // 改口径时不会在这里漂移成第二套。
 //
 // r 为 nil（用量记录未启用）返回 nil：调用方按「窗口内没有任何消耗」处理，不能
@@ -55,41 +55,41 @@ func (r *Recorder) ModelWindow(w Window) []ModelUsage {
 	from, to := w.bounds()
 	windowed := !from.IsZero() || !to.IsZero()
 
+	// 读增量汇总（与 SnapshotWindow 同一份 scopeSummary）：每个 (时间片, realm,
+	// uid, model) 行已经是跨 rate 的预聚合，这里只按窗口把行并成 (realm, uid,
+	// model) 结果。窗口判定与旧实现同口径（bucketTime / Window.bounds）。
 	r.mu.Lock()
-	agg := make(map[modelUsageKey]ModelUsage, len(r.buckets))
-	for _, b := range r.buckets {
-		// ts 一直算：窗口判定要用它，FirstAt 也要用它（脏 scope 只是没有 FirstAt，
-		// 不影响其余字段的统计）。
-		ts, hasTS := bucketTime(b.Scope)
+	agg := make(map[modelUsageKey]ModelUsage)
+	for _, ss := range r.summary {
 		if windowed {
-			if !hasTS {
-				continue // 脏 scope 不进任何口径（与 BucketRows 一致）
+			if !ss.hasTS {
+				continue // 脏 scope 不进任何窗口口径（与 BucketRows 一致）
 			}
-			if !from.IsZero() && ts.Before(from) {
+			if !from.IsZero() && ss.ts.Before(from) {
 				continue
 			}
-			if !to.IsZero() && ts.After(to) {
+			if !to.IsZero() && ss.ts.After(to) {
 				continue
 			}
 		}
-		key := modelUsageKey{
-			realm: strings.ToLower(strings.TrimSpace(b.Realm)),
-			uid:   b.UID,
-			// 归并口径与 /panel/api/usage 的 ByModel 一致（同一个上游模型不该
-			// 因为调用名不同在两处被拆成两行）。
-			model: r.statsModel(b.Realm, b.Model),
+		for key, row := range ss.rows {
+			k := modelUsageKey{
+				realm: strings.ToLower(strings.TrimSpace(key.realm)),
+				uid:   key.uid,
+				// 归并口径与 /panel/api/usage 的 ByModel 一致。
+				model: r.statsModel(key.realm, key.model),
+			}
+			cur := agg[k]
+			cur.Tokens += row.acc.TotalTokens
+			cur.Requests += row.acc.Requests
+			cur.Errors += row.acc.Errors
+			cur.Credits += row.acc.Credits
+			cur.CreditSamples += row.acc.CreditSamples
+			if ss.hasTS && (cur.FirstAt.IsZero() || ss.ts.Before(cur.FirstAt)) {
+				cur.FirstAt = ss.ts
+			}
+			agg[k] = cur
 		}
-		// 值类型累加：桶数多、并发低，指针 map 换不来什么，反而多一层解引用与生命周期。
-		cur := agg[key]
-		cur.Tokens += b.TT
-		cur.Requests += b.Req
-		cur.Errors += b.Err
-		cur.Credits += b.CR
-		cur.CreditSamples += b.CRN
-		if hasTS && (cur.FirstAt.IsZero() || ts.Before(cur.FirstAt)) {
-			cur.FirstAt = ts
-		}
-		agg[key] = cur
 	}
 	r.mu.Unlock()
 
@@ -211,15 +211,9 @@ func (r *Recorder) BuildModelIndex() *ModelIndex {
 	if r == nil {
 		return nil
 	}
+	// statsModel 的锁内等价物：aliasMerge 在锁内取一份快照，避免与 SetAliasMerge 竞争。
 	r.mu.Lock()
-	bs := make([]bucket, 0, len(r.buckets))
-	for _, b := range r.buckets {
-		bs = append(bs, *b)
-	}
 	merge := r.aliasMerge
-	r.mu.Unlock()
-
-	// statsModel 的锁外等价物：aliasMerge 在锁内取一份快照，避免与 SetAliasMerge 竞争。
 	statsModel := func(realm, model string) string {
 		if merge != nil {
 			if dst := merge(realm, model); dst != "" {
@@ -234,26 +228,30 @@ func (r *Recorder) BuildModelIndex() *ModelIndex {
 		points []indexPoint
 	}
 	groups := map[indexPair]map[string]*acc{}
-	for i := range bs {
-		b := &bs[i]
-		pair := indexPair{uid: b.UID, model: statsModel(b.Realm, b.Model)}
-		realm := strings.ToLower(strings.TrimSpace(b.Realm))
-		byRealm := groups[pair]
-		if byRealm == nil {
-			byRealm = map[string]*acc{}
-			groups[pair] = byRealm
-		}
-		a := byRealm[realm]
-		if a == nil {
-			a = &acc{series: &indexSeries{realm: realm}}
-			byRealm[realm] = a
-		}
-		if ts, ok := bucketTime(b.Scope); ok {
-			a.points = append(a.points, indexPoint{ts: ts, tokens: b.TT})
-		} else {
-			a.series.dirtyTokens += b.TT
+	// 直接读增量汇总的 (时间片, realm, uid, model) 行：同一行的 rate 桶已合并，
+	// token 合计与旧实现逐桶累加相同。
+	for _, ss := range r.summary {
+		for key, row := range ss.rows {
+			pair := indexPair{uid: key.uid, model: statsModel(key.realm, key.model)}
+			realm := strings.ToLower(strings.TrimSpace(key.realm))
+			byRealm := groups[pair]
+			if byRealm == nil {
+				byRealm = map[string]*acc{}
+				groups[pair] = byRealm
+			}
+			a := byRealm[realm]
+			if a == nil {
+				a = &acc{series: &indexSeries{realm: realm}}
+				byRealm[realm] = a
+			}
+			if ss.hasTS {
+				a.points = append(a.points, indexPoint{ts: ss.ts, tokens: row.acc.TotalTokens})
+			} else {
+				a.series.dirtyTokens += row.acc.TotalTokens
+			}
 		}
 	}
+	r.mu.Unlock()
 
 	ix := &ModelIndex{byPair: make(map[indexPair][]*indexSeries, len(groups))}
 	for pair, byRealm := range groups {

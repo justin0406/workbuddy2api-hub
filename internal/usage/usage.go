@@ -12,7 +12,11 @@
 //   - 日桶保留 dayKeep（默认 400 天）：超出即淘汰，内存与落盘体积因此有上界。
 //     取舍见 dayKeep 的注释——预测与统计回看多远的数据。
 //
-// 落盘：data/usage.json，原子替换 + 防抖刷新（默认 30s），重启不丢。
+// 落盘：按本地日历日分片到 data/usage-YYYYMMDD.json（只重写变脏的日期分片），
+// 分片文件保留最近 shardKeepDays 天（默认 14，WB2A_USAGE_SHARD_DAYS 可调）；
+// 更早的日桶（受 dayKeep 约束）与无法解析时间的脏桶冷存回 data/usage.json
+// （旧版单文件格式），所以 dayKeep=400 天的「同比」报表口径不变，旧 usage.json
+// 也在启动时照常读入。原子替换 + 防抖刷新（默认 30s），重启不丢。
 // 桶数上界 ≈ 账号数 × 模型数 × (hourlyKeep + dayKeep 天数)，实测单桶约 90 字节。
 package usage
 
@@ -59,6 +63,14 @@ var dayKeep = 400 * 24 * time.Hour
 // 桶数超 maxBuckets 时不看这个间隔，立即折（硬上限优先）。
 const rollupEvery = time.Hour
 
+// shardKeepDays 按天分片文件保留的天数（含今天），默认 14。
+//
+// 分片只承载「最近 N 个本地日历日」的桶（小时桶 + 日桶）；比这更早的日桶会
+// 移到冷存文件 usage.json 里继续保留到 dayKeep（400 天），所以缩短分片窗口
+// 不会缩短报表可回看的历史。var 而非 const：测试要把它调小才能覆盖清理路径；
+// WB2A_USAGE_SHARD_DAYS（>0 生效）让线上可按磁盘/文件数预算调整。
+var shardKeepDays = 14
+
 // flushInterval 防抖落盘间隔。
 const flushInterval = 30 * time.Second
 
@@ -78,6 +90,11 @@ func init() {
 			maxBuckets = n
 		}
 	}
+	if v := strings.TrimSpace(os.Getenv("WB2A_USAGE_SHARD_DAYS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			shardKeepDays = n
+		}
+	}
 }
 
 // hourLayout / dayLayout 分片键的时间格式（本地时区，与用户直觉一致）。
@@ -86,10 +103,11 @@ const (
 	dayLayout  = "2006-01-02"
 )
 
-// fileVersion 是 usage.json 的当前格式版本。版本 2 增加积分观测字段，版本 3
-// 增加模型生效倍率分区，版本 4 增加前缀缓存命中/未命中累计；
+// fileVersion 是 usage 落盘文件（分片与冷存 usage.json）的当前格式版本。
+// 版本 2 增加积分观测字段，版本 3 增加模型生效倍率分区，版本 4 增加前缀缓存
+// 命中/未命中累计，版本 5 按天分片（多了 day 字段，桶结构不变）；
 // 旧版本缺失字段按零值加载，旧数据不会丢弃。
-const fileVersion = 4
+const fileVersion = 5
 
 // bucket 一个 (时间片, realm, uid, model, rate) 的累计量。
 // JSON 字段名刻意取短，因为桶数量会随时间增长。
@@ -122,8 +140,11 @@ type bucket struct {
 
 // file 落盘结构。
 type file struct {
-	Version int      `json:"version"`
-	Saved   string   `json:"saved"`
+	Version int    `json:"version"`
+	Saved   string `json:"saved"`
+	// Day 是按天分片文件名里的本地日历日（"2006-01-02"）；冷存 usage.json
+	// （旧格式）没有这个字段，为空。
+	Day     string   `json:"day,omitempty"`
 	Buckets []bucket `json:"buckets"`
 }
 
@@ -139,8 +160,21 @@ type Recorder struct {
 	flushMu sync.Mutex
 	path    string
 	buckets map[string]*bucket // key: scope|realm|uid|model|rate
-	dirty   bool
-	started time.Time
+	// summary 是增量维护的 (时间片, realm, uid, model) 汇总，见 summary.go。
+	// 与 buckets 同受 mu 保护；Add 同步更新，Rollup/load 整表重建。
+	summary map[string]*scopeSummary
+
+	// 分片落盘状态（同受 mu 保护）：
+	//   - dirtyShards：需要重写的日期分片（"2006-01-02"）
+	//   - archiveDirty：冷存 usage.json 需要重写
+	//   - shardCutoff：当前分片窗口下界（含），早于它的桶归冷存
+	//   - shardPrune：窗口滚动后，需要删除早于 shardCutoff 的旧分片文件
+	dirtyShards  map[string]bool
+	archiveDirty bool
+	shardCutoff  string
+	shardPrune   bool
+	dirty        bool
+	started      time.Time
 	// lastRollup 上次 Rollup 的时刻（仅用于后台节流）。
 	lastRollup time.Time
 	// warnedOverCap 日桶本身超上限的 WARN 只打一次（否则每 30s 刷屏）。
@@ -174,11 +208,14 @@ type Recorder struct {
 // New 创建记录器。path 为空时禁用落盘（纯内存，测试用）。
 func New(path string) *Recorder {
 	r := &Recorder{
-		path:    path,
-		buckets: make(map[string]*bucket),
-		started: time.Now(),
-		stop:    make(chan struct{}),
-		done:    make(chan struct{}),
+		path:        path,
+		buckets:     make(map[string]*bucket),
+		summary:     make(map[string]*scopeSummary),
+		dirtyShards: make(map[string]bool),
+		shardCutoff: shardCutoffDay(time.Now()),
+		started:     time.Now(),
+		stop:        make(chan struct{}),
+		done:        make(chan struct{}),
 	}
 	if path != "" {
 		if err := r.load(); err != nil {
@@ -270,55 +307,83 @@ func (r *Recorder) Add(now time.Time, realm, uid, model string, d Delta, ok bool
 	scope := "h:" + now.Format(hourLayout)
 	key := scope + "|" + realm + "|" + uid + "|" + model + "|" + d.ModelRate
 
+	// 先算出本次请求的增量（一个只带数值的临时桶），再同时并入原始桶与增量
+	// 汇总——两条路径用同一份增量，口径不会漂。
+	var inc bucket
+	inc.Req = 1
+	if !ok {
+		inc.Err = 1
+	}
+	if d.HasPromptTokens {
+		inc.PT = d.PromptTokens
+	}
+	if d.HasCompletion {
+		inc.CT = d.CompletionTokens
+	}
+	if d.HasTotal {
+		inc.TT = d.TotalTokens
+	} else if d.HasPromptTokens || d.HasCompletion {
+		// 上游没给 total：用 pt+ct 兜底，保证总量口径连续。
+		inc.TT = d.PromptTokens + d.CompletionTokens
+	}
+	if d.HasCredit {
+		inc.CR = d.Credit
+		inc.CRN = 1
+		// 比例只使用同一次请求同时具备 credit 与 token 的样本，避免把
+		// 仅 token 的旧记录或仅 credit 的观测混进分母。
+		if d.HasTotal {
+			inc.CRT = d.TotalTokens
+		} else if d.HasPromptTokens || d.HasCompletion {
+			inc.CRT = d.PromptTokens + d.CompletionTokens
+		}
+	}
+	if d.HasLatency {
+		inc.LatMs = d.LatencyMs
+		inc.LatN = 1
+	}
+	if d.HasTPS {
+		inc.TPS = d.TokensPerSecond
+		inc.TPSN = 1
+	}
+	if d.HasCache {
+		inc.CH = d.CacheHitTokens
+		inc.CM = d.CacheMissTokens
+	}
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	b := r.buckets[key]
+	isNew := false
 	if b == nil {
 		b = &bucket{Scope: scope, Realm: realm, UID: uid, Model: model, Rate: d.ModelRate}
 		r.buckets[key] = b
+		isNew = true
 	}
-	b.Req++
-	if !ok {
-		b.Err++
-	}
-	if d.HasPromptTokens {
-		b.PT += d.PromptTokens
-	}
-	if d.HasCompletion {
-		b.CT += d.CompletionTokens
-	}
-	if d.HasTotal {
-		b.TT += d.TotalTokens
-	} else if d.HasPromptTokens || d.HasCompletion {
-		// 上游没给 total：用 pt+ct 兜底，保证总量口径连续。
-		b.TT += d.PromptTokens + d.CompletionTokens
-	}
-	if d.HasCredit {
-		b.CR += d.Credit
-		b.CRN++
-		// 比例只使用同一次请求同时具备 credit 与 token 的样本，避免把
-		// 仅 token 的旧记录或仅 credit 的观测混进分母。
-		if d.HasTotal {
-			b.CRT += d.TotalTokens
-		} else if d.HasPromptTokens || d.HasCompletion {
-			b.CRT += d.PromptTokens + d.CompletionTokens
-		}
-	}
-	if d.HasLatency {
-		b.LatMs += d.LatencyMs
-		b.LatN++
-	}
-	if d.HasTPS {
-		b.TPS += d.TokensPerSecond
-		b.TPSN++
-	}
-	if d.HasCache {
-		b.CH += d.CacheHitTokens
-		b.CM += d.CacheMissTokens
-	}
+	wasCredit := b.CRN > 0
+	b.merge(&inc)
+	r.addSummaryLocked(b, &inc, isNew, wasCredit)
+	r.markDirtyLocked(now.Format(dayLayout))
 	r.dirty = true
 	r.version++ // 桶内容变了：ModelIndex 缓存据此失效
+}
+
+// merge 把 o 的全部数值累计量并入 b（不改 Scope/Realm/UID/Model/Rate 等标识字段）。
+func (b *bucket) merge(o *bucket) {
+	b.Req += o.Req
+	b.Err += o.Err
+	b.PT += o.PT
+	b.CT += o.CT
+	b.TT += o.TT
+	b.CH += o.CH
+	b.CM += o.CM
+	b.CR += o.CR
+	b.CRN += o.CRN
+	b.CRT += o.CRT
+	b.LatMs += o.LatMs
+	b.LatN += o.LatN
+	b.TPS += o.TPS
+	b.TPSN += o.TPSN
 }
 
 // Rollup 把超出 hourlyKeep 的小时桶折叠为日桶（按本地日历日）；桶数超 maxBuckets
@@ -377,22 +442,11 @@ func (r *Recorder) Rollup(now time.Time) {
 			dst = &cp
 			r.buckets[m.to] = dst
 		} else {
-			dst.Req += src.Req
-			dst.Err += src.Err
-			dst.PT += src.PT
-			dst.CT += src.CT
-			dst.TT += src.TT
-			dst.CH += src.CH
-			dst.CM += src.CM
-			dst.CR += src.CR
-			dst.LatMs += src.LatMs
-			dst.LatN += src.LatN
-			dst.TPS += src.TPS
-			dst.TPSN += src.TPSN
-			dst.CRN += src.CRN
-			dst.CRT += src.CRT
+			dst.merge(src)
 		}
 		delete(r.buckets, m.from)
+		// 折叠只改「小时桶 → 同一天的日桶」，脏的日期分片就是这一天。
+		r.markDirtyLocked(m.ts.Format(dayLayout))
 		folded++
 	}
 	if folded > 0 {
@@ -417,6 +471,7 @@ func (r *Recorder) Rollup(now time.Time) {
 		}
 		if ts.Before(dayCutoff) {
 			delete(r.buckets, k)
+			r.markDirtyLocked(ts.Format(dayLayout))
 			evicted++
 		}
 	}
@@ -425,6 +480,12 @@ func (r *Recorder) Rollup(now time.Time) {
 		r.version++
 		log.Printf("[usage] 淘汰 %d 个超期日桶（保留最近 %v，现 %d 桶）", evicted, dayKeep, len(r.buckets))
 	}
+	if folded > 0 || evicted > 0 {
+		// 汇总依赖桶集合；结构变化后整表重建（Add 的增量路径不受影响）。
+		r.rebuildSummaryLocked()
+	}
+	// 分片窗口随本地日历日滚动：跨出窗口的桶归冷存，旧分片文件待 flush 删除。
+	r.rotateShardsLocked(now)
 	// 上限只靠折叠小时桶回收；日桶要守 dayKeep（同比口径），折不动就是折不动。
 	// 这里明确说出来，免得运维以为「配了上限就一定不超」。
 	if len(r.buckets) > maxBuckets && !r.warnedOverCap {
@@ -435,27 +496,272 @@ func (r *Recorder) Rollup(now time.Time) {
 }
 
 // ---------------------------------------------------------------- 持久化 ----
+//
+// 落盘布局（目录 = r.path 的目录）：
+//   - usage-YYYYMMDD.json：按本地日历日分片，承载该日 >= shardCutoff 的桶
+//     （小时桶 + 已折叠日桶）。flush 只重写变脏的日期分片，不再每 30s 全量
+//     序列化所有桶。
+//   - usage.json：冷存（沿用旧单文件格式，version 5）。承载早于 shardCutoff 的
+//     桶与无法按日期归类的脏 scope 桶。它同时就是旧版升级时的历史来源，启动
+//     时照旧读入；dayKeep（400 天）的日桶继续保留在这里。
+//
+// 一天跨出分片窗口时 Rollup 前移 shardCutoff：内存桶按新窗口重新分区，冷存
+// 在 flush 时重写并删除旧分片。为防「写完冷存、删旧分片前崩溃」与「旧文件比
+// 某个分片更新」两类恢复场景，加载时按天比较两个来源的 saved 时间，取较新
+// 的那份；同一天两个来源都在只应出现在崩溃窗口。
+
+const shardFilePrefix = "usage-"
+
+// shardPathFor 返回 path（usage.json）同目录下某日分片的路径。
+func shardPathFor(path, day string) string {
+	return filepath.Join(filepath.Dir(path), shardFilePrefix+day+".json")
+}
+
+// parseShardName 从文件名解析分片日期；不是本包的分片名返回 false。
+func parseShardName(name string) (string, bool) {
+	if !strings.HasPrefix(name, shardFilePrefix) || !strings.HasSuffix(name, ".json") {
+		return "", false
+	}
+	day := strings.TrimSuffix(strings.TrimPrefix(name, shardFilePrefix), ".json")
+	if len(day) != len(dayLayout) {
+		return "", false
+	}
+	ts, err := time.ParseInLocation(dayLayout, day, time.Local)
+	if err != nil || ts.Format(dayLayout) != day {
+		return "", false
+	}
+	return day, true
+}
+
+// shardCutoffDay 是按 shardKeepDays 算出的分片窗口下界（本地日历日，含当天）。
+func shardCutoffDay(now time.Time) string {
+	n := shardKeepDays
+	if n < 1 {
+		n = 1
+	}
+	return now.Local().AddDate(0, 0, -(n - 1)).Format(dayLayout)
+}
+
+// markDirtyLocked 标记某个本地日历日（或无法归日）的数据需要落盘。
+func (r *Recorder) markDirtyLocked(day string) {
+	if day != "" && day >= r.shardCutoff {
+		r.dirtyShards[day] = true
+		return
+	}
+	r.archiveDirty = true
+}
+
+// rotateShardsLocked 滚动分片窗口（由 Rollup(now) 调用）：前移下界，重标脏
+// 新窗口内的所有日期分片，并让冷存与旧分片待重写/清理。
+func (r *Recorder) rotateShardsLocked(now time.Time) {
+	cutoff := shardCutoffDay(now)
+	if cutoff == r.shardCutoff {
+		return
+	}
+	movedBack := cutoff < r.shardCutoff
+	r.shardCutoff = cutoff
+	dirty := make(map[string]bool, len(r.dirtyShards))
+	for day := range r.dirtyShards {
+		if day >= cutoff {
+			dirty[day] = true
+		}
+	}
+	archiveDirty := r.archiveDirty
+	for _, b := range r.buckets {
+		if day, ok := bucketDay(b.Scope); ok && day >= cutoff {
+			dirty[day] = true
+		} else {
+			archiveDirty = true
+		}
+	}
+	if movedBack {
+		// 窗口往回挪（测试/手工调整）时冷存里可能有已不属冷存的日期，必须重写。
+		archiveDirty = true
+	}
+	r.dirtyShards = dirty
+	r.archiveDirty = archiveDirty
+	r.shardPrune = true
+	log.Printf("[usage] 分片窗口滚动到 %s 起（保留 %d 天）", cutoff, shardKeepDays)
+}
+
+// readUsageFile 读一个落盘文件；不存在返回 (nil, nil)。
+func readUsageFile(path string) (*file, error) {
+	// safefile.Read：正文坏（掉电留全 0、被截断）时回退 .bak，统计不归零。
+	raw, err := safefile.Read(path, nil)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var f file
+	if err := json.Unmarshal(raw, &f); err != nil {
+		return nil, err
+	}
+	return &f, nil
+}
+
+// savedTime 解析落盘文件的 saved。
+func savedTime(s string) time.Time {
+	t, err := time.Parse(time.RFC3339, strings.TrimSpace(s))
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
 
 func (r *Recorder) load() error {
-	// safefile.Read：正文坏（掉电留全 0、被截断）时回退 .bak，统计不归零。
-	raw, err := safefile.Read(r.path, nil)
+	dir := filepath.Dir(r.path)
+	r.shardCutoff = shardCutoffDay(time.Now())
+
+	legacy, legacyErr := readUsageFile(r.path)
+	if legacyErr != nil {
+		log.Printf("[usage] 忽略无法读取的旧文件 %s: %v", r.path, legacyErr)
+	}
+	legacySaved := time.Time{}
+	if legacy != nil {
+		legacySaved = savedTime(legacy.Saved)
+	}
+
+	// 读全部分片（不先按窗口过滤：窗口外的分片可能还没完成冷存搬迁，先读进
+	// 来再按窗口/保留策略处理，不丢数据）。
+	type shardRead struct {
+		f     *file
+		saved time.Time
+	}
+	shards := map[string]shardRead{}
+	entries, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		day, ok := parseShardName(e.Name())
+		if !ok {
+			continue
+		}
+		path := filepath.Join(dir, e.Name())
+		f, rerr := readUsageFile(path)
+		if rerr != nil {
+			log.Printf("[usage] 忽略无法读取的分片 %s: %v", path, rerr)
+			continue
+		}
+		if f == nil {
+			continue
+		}
+		if f.Day != "" && f.Day != day {
+			log.Printf("[usage] 分片 %s 的 day=%q 与文件名不符，按文件名 %s 处理", path, f.Day, day)
+		}
+		shards[day] = shardRead{f: f, saved: savedTime(f.Saved)}
+	}
+
+	// 旧文件按日期分组；解析不出日期的脏 scope 只可能来自旧文件。
+	legacyByDay := map[string][]bucket{}
+	var legacyNoDay []bucket
+	if legacy != nil {
+		for _, b := range legacy.Buckets {
+			if day, ok := bucketDay(b.Scope); ok {
+				legacyByDay[day] = append(legacyByDay[day], b)
+			} else {
+				legacyNoDay = append(legacyNoDay, b)
+			}
+		}
+	}
+
+	add := func(b bucket) {
+		bb := b
+		r.buckets[b.Scope+"|"+b.Realm+"|"+b.UID+"|"+b.Model+"|"+b.Rate] = &bb
+	}
+	// 同一天两个来源都在只应出现在崩溃窗口：比较 saved，取更新的那份。
+	usedShard := map[string]bool{}
+	for day, sr := range shards {
+		lb := legacyByDay[day]
+		if len(lb) > 0 && legacySaved.After(sr.saved) {
+			for _, b := range lb {
+				add(b)
+			}
+			continue
+		}
+		for _, b := range sr.f.Buckets {
+			add(b)
+		}
+		usedShard[day] = true
+	}
+	for day, lb := range legacyByDay {
+		if _, ok := shards[day]; ok {
+			continue
+		}
+		for _, b := range lb {
+			add(b)
+		}
+	}
+	for _, b := range legacyNoDay {
+		add(b)
+	}
+
+	// 迁移/恢复后的写回标记：
+	//   - 窗口内、却由旧文件（没有可用分片）承载的日期 → 需要写分片；
+	//   - 窗口外、却由分片承载的日期 → 需要并入冷存；
+	//   - 窗口外还留着分片文件 → 待清理。
+	for day := range legacyByDay {
+		if !usedShard[day] && day >= r.shardCutoff {
+			r.dirtyShards[day] = true
+		}
+	}
+	for day := range shards {
+		if day < r.shardCutoff {
+			r.shardPrune = true
+			if usedShard[day] {
+				r.archiveDirty = true
+			}
+		}
+	}
+
+	r.rebuildSummaryLocked()
+	r.version++
+	log.Printf("[usage] 已恢复 %d 个用量桶（%d 个分片 + %s）", len(r.buckets), len(shards), r.path)
+	return nil
+}
+
+// markShardFailed 把写失败的分片日期重新标脏，等下个 tick 重试。
+func (r *Recorder) markShardFailed(day string) {
+	r.mu.Lock()
+	if r.dirtyShards == nil {
+		r.dirtyShards = make(map[string]bool)
+	}
+	r.dirtyShards[day] = true
+	r.mu.Unlock()
+}
+
+// pruneShards 删除早于 cutoff 的旧分片文件（冷存已落盘之后再调）。
+func (r *Recorder) pruneShards(cutoff string) error {
+	dir := filepath.Dir(r.path)
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
 		return err
 	}
-	var f file
-	if err := json.Unmarshal(raw, &f); err != nil {
-		return err
+	var firstErr error
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		day, ok := parseShardName(e.Name())
+		if !ok || day >= cutoff {
+			continue
+		}
+		p := filepath.Join(dir, e.Name())
+		if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) && firstErr == nil {
+			firstErr = err
+		}
+		// 分片自己的 .bak 也一起清掉，免得已过期的桶在备份里长期滞留。
+		_ = os.Remove(safefile.Bak(p))
 	}
-	for i := range f.Buckets {
-		b := f.Buckets[i]
-		r.buckets[b.Scope+"|"+b.Realm+"|"+b.UID+"|"+b.Model+"|"+b.Rate] = &b
-	}
-	r.version++
-	log.Printf("[usage] 已恢复 %d 个用量桶（%s）", len(r.buckets), r.path)
-	return nil
+	return firstErr
 }
 
 func (r *Recorder) flush(force bool) {
@@ -469,29 +775,138 @@ func (r *Recorder) flush(force bool) {
 	defer r.flushMu.Unlock()
 
 	r.mu.Lock()
-	if !r.dirty && !force {
+	// full = 强制落盘整份（Save/Stop），或只剩聚合脏标记（外部直接改桶的兜底）。
+	full := force || (r.dirty && len(r.dirtyShards) == 0 && !r.archiveDirty && !r.shardPrune)
+	if !full && !r.dirty && len(r.dirtyShards) == 0 && !r.archiveDirty && !r.shardPrune {
 		r.mu.Unlock()
 		return
 	}
-	snap := file{Version: fileVersion, Saved: time.Now().Format(time.RFC3339), Buckets: make([]bucket, 0, len(r.buckets))}
+	cutoff := r.shardCutoff
+	shardData := map[string][]bucket{}
+	var archiveData []bucket
 	for _, b := range r.buckets {
-		snap.Buckets = append(snap.Buckets, *b)
+		if day, ok := bucketDay(b.Scope); ok && day >= cutoff {
+			shardData[day] = append(shardData[day], *b)
+		} else {
+			archiveData = append(archiveData, *b)
+		}
 	}
+	writeDays := map[string]bool{}
+	if full {
+		for day := range shardData {
+			writeDays[day] = true
+		}
+	}
+	archiveDirty := r.archiveDirty
+	for day := range r.dirtyShards {
+		if day < cutoff {
+			// 窗口已挪走却还标着分片脏：该日数据现在归冷存。
+			archiveDirty = true
+			continue
+		}
+		writeDays[day] = true
+	}
+	// 首次迁移或整份保存时，冷存里若有历史桶也要写（空冷存不造空文件）。
+	if full && len(archiveData) > 0 {
+		archiveDirty = true
+	}
+	prune := r.shardPrune
+	r.dirtyShards = make(map[string]bool)
+	r.archiveDirty = false
+	r.shardPrune = false
 	r.dirty = false
 	r.mu.Unlock()
 
-	raw, err := json.Marshal(snap)
-	if err != nil {
-		r.noteFlushFailure("序列化失败", err)
-		return
-	}
-	if err := os.MkdirAll(filepath.Dir(r.path), 0o755); err != nil {
+	dir := filepath.Dir(r.path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		r.noteFlushFailure("建目录失败", err)
+		r.restoreDirty(writeDays, archiveDirty, prune)
 		return
 	}
-	if err := safefile.WriteKeep(r.path, raw, 0o600); err != nil {
-		r.noteFlushFailure("原子替换失败", err)
+
+	// 分片先写、冷存后写：冷存的 saved 保证更新，崩溃后按「较新者」恢复时
+	// 冷存优先，不会拿旧分片盖过刚写进冷存的数据。
+	var lastSaved time.Time
+	for day := range writeDays {
+		buckets := shardData[day]
+		path := shardPathFor(r.path, day)
+		if len(buckets) == 0 {
+			if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				r.noteFlushFailure("删除空分片失败", err)
+				r.markShardFailed(day)
+			} else {
+				_ = os.Remove(safefile.Bak(path))
+			}
+			continue
+		}
+		saved := time.Now()
+		if !saved.After(lastSaved) {
+			saved = lastSaved.Add(time.Nanosecond)
+		}
+		lastSaved = saved
+		raw, err := json.Marshal(file{Version: fileVersion, Saved: saved.Format(time.RFC3339Nano), Day: day, Buckets: buckets})
+		if err != nil {
+			r.noteFlushFailure("序列化失败", err)
+			r.markShardFailed(day)
+			continue
+		}
+		if err := safefile.WriteKeep(path, raw, 0o600); err != nil {
+			r.noteFlushFailure("原子替换失败", err)
+			r.markShardFailed(day)
+		}
 	}
+	archiveOK := !archiveDirty
+	if archiveDirty {
+		saved := time.Now()
+		if !saved.After(lastSaved) {
+			saved = lastSaved.Add(time.Nanosecond)
+		}
+		raw, err := json.Marshal(file{Version: fileVersion, Saved: saved.Format(time.RFC3339Nano), Buckets: archiveData})
+		if err != nil {
+			r.noteFlushFailure("序列化失败", err)
+			r.mu.Lock()
+			r.archiveDirty = true
+			r.mu.Unlock()
+		} else if err := safefile.WriteKeep(r.path, raw, 0o600); err != nil {
+			r.noteFlushFailure("原子替换失败", err)
+			r.mu.Lock()
+			r.archiveDirty = true
+			r.mu.Unlock()
+		} else {
+			archiveOK = true
+		}
+	}
+	if prune && archiveOK {
+		if err := r.pruneShards(cutoff); err != nil {
+			log.Printf("[usage] 清理旧分片失败（下轮重试）: %v", err)
+			r.mu.Lock()
+			r.shardPrune = true
+			r.mu.Unlock()
+		}
+	} else if prune {
+		r.mu.Lock()
+		r.shardPrune = true
+		r.mu.Unlock()
+	}
+}
+
+// restoreDirty 在落盘前的准备阶段失败时把标记还回去，避免改动等不到下个 tick。
+func (r *Recorder) restoreDirty(writeDays map[string]bool, archiveDirty, prune bool) {
+	r.mu.Lock()
+	if r.dirtyShards == nil {
+		r.dirtyShards = make(map[string]bool)
+	}
+	for day := range writeDays {
+		r.dirtyShards[day] = true
+	}
+	if archiveDirty {
+		r.archiveDirty = true
+	}
+	if prune {
+		r.shardPrune = true
+	}
+	r.dirty = true
+	r.mu.Unlock()
 }
 
 // noteFlushFailure 记一次落盘失败并恢复 dirty：此前 dirty 在写盘前就被清掉且
@@ -733,122 +1148,124 @@ func (r *Recorder) SnapshotWindow(w Window, nicks map[string]string, currentRate
 	explicit := !w.From.IsZero() || !w.To.IsZero()
 	windowed := !from.IsZero() || !to.IsZero()
 
-	r.mu.Lock()
-	bs := make([]bucket, 0, len(r.buckets))
-	for _, b := range r.buckets {
-		bs = append(bs, *b)
-	}
-	lastErr, failedFlushes := r.lastErr, r.failedFlushes
-	r.mu.Unlock()
-
 	var total aggAcc
 	realmAgg := map[string]*aggAcc{}
 	acctAgg := map[string]*aggAcc{}
 	acctRealm := map[string]string{}
 	modelAgg := map[string]*aggAcc{}
-	hourSeries := map[string]*aggAcc{}
-	daySeries := map[string]*aggAcc{}
+	var dayPoints, hourPoints []Point
 	creditAcctAgg := map[string]*creditAcc{}
 	creditModelAgg := map[string]*creditAcc{}
 	rateCache := map[string]string{}
-
-	// 数据起点（全库最早分片）：不受窗口影响，表示"记录自何时开始"。scope 字典序
-	// 即时间序（同前缀内同格式排序；"d:" 恒早于 "h:"——日桶只来自 hourlyKeep 之前的小时折叠）。
 	since := ""
 	matched := 0
-	for i := range bs {
-		b := &bs[i]
-		if b.Scope < since || since == "" {
-			since = b.Scope
+	var lastErr string
+	var failedFlushes int
+
+	r.mu.Lock()
+	lastErr, failedFlushes = r.lastErr, r.failedFlushes
+	merge := r.aliasMerge
+	statsModel := func(realm, model string) string {
+		if merge != nil {
+			if dst := merge(realm, model); dst != "" {
+				model = dst
+			}
+		}
+		return canonicalUsageModel(model)
+	}
+	// 只读增量汇总（scopeSummary.rows 按 (realm, uid, model) 预聚合过，rate 已折叠），
+	// 不再逐桶重算。
+	for _, ss := range r.summary {
+		// since 是全库最早分片，不随窗口变化。
+		if since == "" || ss.scope < since {
+			since = ss.scope
 		}
 		if windowed {
-			ts, ok := bucketTime(b.Scope)
-			// 解析失败的脏桶不进窗口聚合（也不该出现在任何口径里）。
-			if !ok {
+			// 解析失败的脏 scope 不进窗口聚合（也不该出现在任何口径里）。
+			if !ss.hasTS {
 				continue
 			}
-			if !from.IsZero() && ts.Before(from) {
+			if !from.IsZero() && ss.ts.Before(from) {
 				continue
 			}
-			if !to.IsZero() && ts.After(to) {
+			if !to.IsZero() && ss.ts.After(to) {
 				continue
 			}
 		}
-		matched++
-		total.add(b)
+		matched += ss.buckets
+		total.merge(&ss.total)
 
-		if realmAgg[b.Realm] == nil {
-			realmAgg[b.Realm] = &aggAcc{}
-		}
-		realmAgg[b.Realm].add(b)
-
-		if acctAgg[b.UID] == nil {
-			acctAgg[b.UID] = &aggAcc{}
-		}
-		acctAgg[b.UID].add(b)
-		// 一个账号只属于一个 realm，这里记下来供前端展示「域」列；
-		// keyed() 的 Realm 字段默认是空的（它按 key 分组，不知道 realm）。
-		if acctRealm[b.UID] == "" {
-			acctRealm[b.UID] = b.Realm
-		}
-
-		// 报表按「归并后」的模型名分组：models.aliases 的客户端名并到真实模型，
-		// 否则同一个上游模型会按调用名分裂成多行（hub 5ca55c6 的口径）。
-		mName := r.statsModel(b.Realm, b.Model)
-		if modelAgg[mName] == nil {
-			modelAgg[mName] = &aggAcc{}
-		}
-		modelAgg[mName].add(b)
-
-		if strings.HasPrefix(b.Scope, "h:") {
-			scope := strings.TrimPrefix(b.Scope, "h:")
-			if hourSeries[scope] == nil {
-				hourSeries[scope] = &aggAcc{}
+		for key, row := range ss.rows {
+			a := &row.acc
+			if realmAgg[key.realm] == nil {
+				realmAgg[key.realm] = &aggAcc{}
 			}
-			hourSeries[scope].add(b)
-		} else {
-			scope := strings.TrimPrefix(b.Scope, "d:")
-			if daySeries[scope] == nil {
-				daySeries[scope] = &aggAcc{}
+			realmAgg[key.realm].merge(a)
+
+			if acctAgg[key.uid] == nil {
+				acctAgg[key.uid] = &aggAcc{}
 			}
-			daySeries[scope].add(b)
+			acctAgg[key.uid].merge(a)
+			// 一个账号只属于一个 realm，这里记下来供前端展示「域」列；
+			// keyed() 的 Realm 字段默认是空的（它按 key 分组，不知道 realm）。
+			if acctRealm[key.uid] == "" {
+				acctRealm[key.uid] = key.realm
+			}
+
+			// 报表按「归并后」的模型名分组：models.aliases 的客户端名并到真实模型。
+			mName := statsModel(key.realm, key.model)
+			if modelAgg[mName] == nil {
+				modelAgg[mName] = &aggAcc{}
+			}
+			modelAgg[mName].merge(a)
 		}
-		if b.CRN > 0 {
-			ca := creditAcctAgg[b.UID]
+
+		// credit 明细按桶的 (realm, uid, model, rate) 维护，CreditByAccount 与
+		// CreditByModel 都从这里合并（旧实现只统计 CreditSamples>0 的桶，且按
+		// 桶整体计入 Req/CH/CM —— 所以不能从跨 rate 的 rows 反推）。
+		for ck, cr := range ss.credit {
+			// CreditByAccount 按 uid 合并（不区分域/模型/倍率）。
+			ca := creditAcctAgg[ck.uid]
 			if ca == nil {
 				ca = &creditAcc{CreditAgg: CreditAgg{
-					Key:      b.UID,
-					Realm:    b.Realm,
-					Nickname: nicks[b.UID],
+					Key:      ck.uid,
+					Realm:    ck.realm,
+					Nickname: nicks[ck.uid],
 				}}
-				creditAcctAgg[b.UID] = ca
+				creditAcctAgg[ck.uid] = ca
 			}
-			ca.add(b)
+			ca.merge(cr)
 
-			model := canonicalUsageModel(b.Model)
-			rate := b.Rate
+			// CreditByModel 按 (域, 归一化模型, 生效倍率) 合并（不区分账号）。
+			model := canonicalUsageModel(ck.model)
+			rate := ck.rate
 			if rate == "" && currentRate != nil {
-				cacheKey := b.Realm + "\x00" + model
+				cacheKey := ck.realm + "\x00" + model
 				if cached, ok := rateCache[cacheKey]; ok {
 					rate = cached
 				} else {
-					rate = currentRate(b.Realm, model)
+					rate = currentRate(ck.realm, model)
 					rateCache[cacheKey] = rate
 				}
 			}
-			// 行键带域前缀：cn / global 同名模型的倍率和实扣是两笔账，裸模型名会把它们
-			// 并成一行，也看不出某行属于哪个域。展示口径与 /v1/models 一致——模型 id
-			// 就是调用时要填的那个完整值。
-			label := b.Realm + ":" + model
+			label := ck.realm + ":" + model
 			modelKey := label + "\x00" + rate
 			cm := creditModelAgg[modelKey]
 			if cm == nil {
-				cm = &creditAcc{CreditAgg: CreditAgg{Key: label, Realm: b.Realm, Rate: rate}}
+				cm = &creditAcc{CreditAgg: CreditAgg{Key: label, Realm: ck.realm, Rate: rate}}
 				creditModelAgg[modelKey] = cm
 			}
-			cm.add(b)
+			cm.merge(cr)
+		}
+
+		// 时序点：该时间片全部桶的合计就是 Point（旧实现逐桶累加同一 scope）。
+		if strings.HasPrefix(ss.scope, "h:") {
+			hourPoints = append(hourPoints, Point{T: strings.TrimPrefix(ss.scope, "h:"), Scope: "hour", Agg: ss.total.finish()})
+		} else {
+			dayPoints = append(dayPoints, Point{T: strings.TrimPrefix(ss.scope, "d:"), Scope: "day", Agg: ss.total.finish()})
 		}
 	}
+	r.mu.Unlock()
 
 	snap := Snapshot{
 		Totals: total.finish(),
@@ -871,28 +1288,13 @@ func (r *Recorder) SnapshotWindow(w Window, nicks map[string]string, currentRate
 	}
 
 	// 日点（升序）+ 小时点（升序）拼成一条连续时序。
-	dayKeys := make([]string, 0, len(daySeries))
-	for k := range daySeries {
-		dayKeys = append(dayKeys, k)
-	}
-	sort.Strings(dayKeys)
-	for _, k := range dayKeys {
-		snap.Series = append(snap.Series, Point{T: k, Scope: "day", Agg: daySeries[k].finish()})
-	}
-	hourKeys := make([]string, 0, len(hourSeries))
-	for k := range hourSeries {
-		hourKeys = append(hourKeys, k)
-	}
-	sort.Strings(hourKeys)
-	for _, k := range hourKeys {
-		snap.Series = append(snap.Series, Point{T: k, Scope: "hour", Agg: hourSeries[k].finish()})
-	}
+	sort.Slice(dayPoints, func(i, j int) bool { return dayPoints[i].T < dayPoints[j].T })
+	sort.Slice(hourPoints, func(i, j int) bool { return hourPoints[i].T < hourPoints[j].T })
+	snap.Series = append(snap.Series, dayPoints...)
+	snap.Series = append(snap.Series, hourPoints...)
 
-	if r.path != "" {
-		if fi, err := os.Stat(r.path); err == nil {
-			snap.FileBytes = fi.Size()
-		}
-	}
+	// FileBytes 是目录下用量数据文件（全部分片 + 冷存 usage.json）的总字节数。
+	snap.FileBytes = r.diskBytes()
 	// since 去掉 scope 前缀（"h:2026-09-16T13" → "2026-09-16T13"）给前端展示；
 	// 无任何桶时保持空（无数据不伪造起点）。
 	snap.Since = strings.TrimPrefix(strings.TrimPrefix(since, "h:"), "d:")
@@ -916,7 +1318,10 @@ func (r *Recorder) SetAliasMerge(fn func(realm, model string) string) {
 	if r == nil {
 		return
 	}
+	// 汇总快照在 r.mu 内读取别名函数；这里必须同样持锁，避免与并发快照竞争。
+	r.mu.Lock()
 	r.aliasMerge = fn
+	r.mu.Unlock()
 }
 
 // statsModel 报表口径的模型名：先归并别名，再归一化（去域前缀 / 空值占位）。
@@ -991,11 +1396,34 @@ func (r *Recorder) Describe() string {
 	r.mu.Lock()
 	n := len(r.buckets)
 	r.mu.Unlock()
-	var sz int64
-	if r.path != "" {
-		if fi, err := os.Stat(r.path); err == nil {
-			sz = fi.Size()
+	return fmt.Sprintf("%d buckets, files %d bytes", n, r.diskBytes())
+}
+
+// diskBytes 汇总目录下用量落盘文件（全部分片 + 冷存 usage.json）的字节数。
+// 旧 Snapshot.FileBytes 是单个 usage.json 的大小；分片后口径改成「全部用量
+// 文件之和」，供面板展示实际磁盘占用。
+func (r *Recorder) diskBytes() int64 {
+	if r == nil || r.path == "" {
+		return 0
+	}
+	var total int64
+	if fi, err := os.Stat(r.path); err == nil {
+		total += fi.Size()
+	}
+	entries, err := os.ReadDir(filepath.Dir(r.path))
+	if err != nil {
+		return total
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if _, ok := parseShardName(e.Name()); !ok {
+			continue
+		}
+		if fi, err := e.Info(); err == nil {
+			total += fi.Size()
 		}
 	}
-	return fmt.Sprintf("%d buckets, file %d bytes", n, sz)
+	return total
 }

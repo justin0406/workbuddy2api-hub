@@ -75,6 +75,8 @@ func seedIndexFixture(t *testing.T) *Recorder {
 	// 脏 scope：解析不出时间，窗口口径下必须被排除，无窗口口径下必须计入。
 	r.buckets["d:坏日期|cn|u1|m1|"] = &bucket{Scope: "d:坏日期", Realm: "cn", UID: "u1", Model: "m1", Req: 1, TT: 9999}
 	r.buckets["x:2026-01-01|cn|u1|m1|"] = &bucket{Scope: "x:2026-01-01", Realm: "cn", UID: "u1", Model: "m1", Req: 1, TT: 8888}
+	// 本 fixture 直接往桶表里塞了日桶/脏桶（绕过 Add），补一次汇总重建。
+	r.rebuildSummaryLocked()
 	r.mu.Unlock()
 	r.SetAliasMerge(func(realm, model string) string {
 		if model == "m2" {

@@ -93,7 +93,8 @@ func TestRollupIdempotent(t *testing.T) {
 func TestFlushLoadRoundtrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "usage.json")
 	r1 := New(path)
-	r1.Add(time.Now(), "cn", "u1", "glm-5.2", Delta{PromptTokens: 42, HasPromptTokens: true, TotalTokens: 42, HasTotal: true}, true)
+	at := time.Now()
+	r1.Add(at, "cn", "u1", "glm-5.2", Delta{PromptTokens: 42, HasPromptTokens: true, TotalTokens: 42, HasTotal: true}, true)
 	r1.Save()
 
 	r2 := New(path)
@@ -101,10 +102,17 @@ func TestFlushLoadRoundtrip(t *testing.T) {
 	if s.Totals.Requests != 1 || s.Totals.TotalTokens != 42 {
 		t.Fatalf("恢复后 totals = %d/%d, want 1/42", s.Totals.Requests, s.Totals.TotalTokens)
 	}
-	raw, _ := os.ReadFile(path)
+	// 新布局：当天的桶落在 usage-YYYYMMDD.json 分片里。
+	raw, err := os.ReadFile(shardPathFor(path, at.Format(dayLayout)))
+	if err != nil {
+		t.Fatalf("读当天分片失败: %v", err)
+	}
 	var f file
 	if err := json.Unmarshal(raw, &f); err != nil || f.Version != fileVersion || len(f.Buckets) != 1 {
 		t.Fatalf("落盘文件异常: err=%v buckets=%d", err, len(f.Buckets))
+	}
+	if f.Day != at.Format(dayLayout) {
+		t.Fatalf("分片 day=%q, want %q", f.Day, at.Format(dayLayout))
 	}
 }
 
@@ -323,9 +331,10 @@ func TestLifecycleFlush(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "usage.json")
 	r := New(path)
 	r.Start()
-	r.Add(time.Now(), "cn", "u", "m", Delta{PromptTokens: 9, HasPromptTokens: true}, true)
+	at := time.Now()
+	r.Add(at, "cn", "u", "m", Delta{PromptTokens: 9, HasPromptTokens: true}, true)
 	r.Stop()
-	if _, err := os.Stat(path); err != nil {
+	if _, err := os.Stat(shardPathFor(path, at.Format(dayLayout))); err != nil {
 		t.Fatalf("Stop 后应有落盘文件: %v", err)
 	}
 }
@@ -409,5 +418,10 @@ func TestRetentionAndCapBoundedByMemory(t *testing.T) {
 	// dayKeep 的同比口径不动（400 天）。
 	if dayKeep != 400*24*time.Hour {
 		t.Fatalf("dayKeep = %v, want 400d（同比口径不应改动）", dayKeep)
+	}
+	// 按天分片只保留最近 14 个分片文件；更早的日桶冷存到 usage.json，不缩短
+	// 上面这条 400 天口径。
+	if shardKeepDays != 14 {
+		t.Fatalf("shardKeepDays = %d, want 14 天分片窗口", shardKeepDays)
 	}
 }
