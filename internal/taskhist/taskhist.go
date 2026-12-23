@@ -11,7 +11,9 @@
 //     读取结果里。
 //  2. 记录失败**绝不能**拖垮签到主流程：写盘错误只置 Store.err，由面板读取
 //     端点带出去。
-//  3. 只记**真实尝试**。门控跳过（禁用/无 refresh token/企业号/活动未开）和
+//  3. 切日一律按 CST（internal/cst）：调度与补跑标记都按 CST 切天，UTC 容器里
+//     若这里按宿主时区切，面板「今天」与补跑口径会错位 8 小时。
+//  4. 只记**真实尝试**。门控跳过（禁用/无 refresh token/企业号/活动未开）和
 //     纯读轮询不入表——否则一天几十轮巡检会把历史冲成一堆噪音，真正要回答的
 //     问题（昨天签成没有）反而看不出来。
 package taskhist
@@ -29,6 +31,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/justin0406/workbuddy2api-hub/internal/cst"
 )
 
 // 任务名固定枚举。写、读、前端三处是同一套协议，改这里必须三处同改，
@@ -175,7 +179,7 @@ func (s *Store) RecordOnce(e Entry) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
-	day := now.Format(dayLayout)
+	day := cst.Day(now)
 	if s.seenDay != day {
 		s.seenDay = day
 		s.seen = map[string]bool{}
@@ -189,7 +193,7 @@ func (s *Store) RecordOnce(e Entry) error {
 }
 
 func (s *Store) recordLocked(e Entry, now time.Time) error {
-	day := now.Format(dayLayout)
+	day := cst.Day(now)
 	if e.UID == "" || e.Task == "" {
 		return nil // 缺主键的行对排查无用，不写
 	}
@@ -266,7 +270,7 @@ func (s *Store) Close() error {
 
 // pruneOldLocked 删掉超过保留天数的日文件。
 func (s *Store) pruneOldLocked(now time.Time) {
-	cutoff := now.AddDate(0, 0, -s.days).Format(dayLayout)
+	cutoff := cst.Day(now.AddDate(0, 0, -s.days))
 	ents, err := os.ReadDir(s.dir)
 	if err != nil {
 		s.fail(fmt.Errorf("taskhist: 读目录: %w", err))
@@ -389,7 +393,7 @@ func (s *Store) Read(f Filter) ([]Entry, error) {
 	}
 	day := strings.TrimSpace(f.Day)
 	if day == "" {
-		day = time.Now().Format(dayLayout)
+		day = cst.Day(time.Now())
 	}
 	limit := f.Limit
 	if limit <= 0 {

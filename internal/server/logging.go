@@ -56,10 +56,14 @@ type chatStat struct {
 	toks  int // <0 表示 usage 缺失 → 显示 "-"
 	// think：本次 completion_tokens 里有多少是思考 token（上游把思考算进 completion）。
 	// <0 = 上游没给该字段（非推理模型/旧形态），此时行里不显示 think=。
-	think     int
-	status    int
-	requestID string
-	outcome   string
+	think  int
+	status int
+	// healthStatus 上游劣化滑窗用的状态码；0 = 用 status。
+	// 仅在「响应头已提交（客户端拿到 200）、但实际是失败」时与 status 不同：
+	// 流水/reqlog 按客户端实际拿到的 200 记，滑窗仍按真实失败码记，别把失败洗成成功。
+	healthStatus int
+	requestID    string
+	outcome      string
 	// finishReason 上游末帧 finish_reason 原值（流式路径，空 = 未走到末帧）。
 	finishReason string
 	attempts     int
@@ -140,7 +144,11 @@ func (s *chatStat) done() {
 	s.budget.observeCache(int64(s.cacheHit), int64(s.cacheMiss), s.hasCache)
 	// 上游劣化滑窗采样（见 upstreamhealth.go）：收口处唯一能同时拿到 status /
 	// outcome / TTFB 的地方。纯观测，不改路径。
-	chatUpHealth.record(s.status, s.outcome, s.ttfb)
+	healthStatus := s.status
+	if s.healthStatus != 0 {
+		healthStatus = s.healthStatus
+	}
+	chatUpHealth.record(healthStatus, s.outcome, s.ttfb)
 	noteProm(s, total)
 }
 

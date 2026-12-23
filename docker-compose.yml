@@ -30,6 +30,18 @@ services:
       - WB2A_PORT=7863
     ports:
       - "7863:7863"
+    # 资源上限（2C/407MB 小机器）：没有上限时一次 body 峰值就能把宿主机打到 OOM，
+    # fork 炸弹/连接泄漏也没有兜底。生产若用自定义 compose，请照抄这一段。
+    # 内存给 300m：进程常驻 ~120MB + 单请求峰值；超限会被 OOM killer 干掉而不是拖垮整机。
+    mem_limit: 300m
+    cpus: 1.5
+    pids_limit: 256
+    # 日志轮转：默认 json-file 无上限，一个长跑容器能把磁盘写满。
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     # 显式覆盖镜像自带的 HEALTHCHECK：端口走 WB2A_PORT（$$ 转义，交给容器内的 shell
     # 展开而不是 compose 插值），start_period 20s —— 读配置 + 起调度器在 2C 小机器上
     # 常常超过镜像默认的 5s。

@@ -469,6 +469,7 @@ var publicPanelPaths = map[string]struct{}{
 //     面板与 /v1 共用一把 key 时，任何拿到网关 key 的客户端都能开面板并导出凭证，
 //     因此反代后面板不再因为「来源是 127.0.0.1」而放行（fail-closed）；
 //     逃生开关 WB2A_ALLOW_INSECURE=1 退回旧行为。
+//
 // 高危端点（导出凭证 / 移除账号 / 改配置 / 装更新）在口令模式下还要过一次
 // requirePanelPassword（不走已验证缓存，用当前信封重算 PBKDF2）。
 func (p *Panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -587,24 +588,45 @@ func bearerOf(r *http.Request) string {
 
 // remoteIP 取客户端 IP，用于登录限速分桶。
 //
-// 与 server 侧 requestClientIP（logging.go）同一判据：**直连对端是回环/私网**
-// 时才采信 X-Forwarded-For 首段——常规反代（Caddy 同机、Docker 桥接）的 TCP 对端
-// 恒为代理，XFF 才是真实客户端。这个口径不是可选项：Docker Desktop 实测里容器
-// 看到的对端恒为 192.168.65.1，不采信 XFF 的话所有用户共享一个限速桶，一个人
-// 试错五次把全家锁在门外（2026-11-29 公网 v6 部署实锤）。反过来，端口若被直连
-// 暴露，XFF 由对端自己填——伪造头只能换限速桶（多几个并行桶），打不动 PBKDF2
-// 本身；限速分桶的精度损失换取「有意义的按 IP 分桶」，是划算的取舍。
+// 信任口径与 server 侧 requestClientIP（logging.go）一致：**直连对端是回环/私网**
+// 时才采信 X-Forwarded-For——常规反代（Caddy 同机、Docker 桥接）的 TCP 对端恒为代理，
+// XFF 才是真实客户端。Docker Desktop 实测里容器看到的对端恒为 192.168.65.1，不采信
+// XFF 的话所有用户共享一个限速桶，一个人试错五次把全家锁在门外（2026-11-29 实锤）。
+//
+// 取的是 XFF **末段**而不是首段（#P1）：反代（Caddy 默认 append）把真实对端追加在
+// 末尾，首段是客户端自己就能填的——每请求换一个假首段即换一个新桶，限速形同虚设。
+// 末段由代理写，客户端伪造不了。若前面还有一层可信代理（CDN → Caddy），末段会变成
+// 那一层的 IP，所有人共享一个桶：那种部署请把 CDN 的回源 IP 段加白名单或改走回环。
 func remoteIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
 	if err != nil {
 		host = strings.TrimSpace(r.RemoteAddr)
 	}
 	if ip, perr := netip.ParseAddr(host); perr == nil && (ip.IsLoopback() || ip.IsPrivate()) {
-		if fwd := upstream.ExtractClientIP(r); fwd != "" {
+		if fwd := lastForwardedHop(r); fwd != "" {
 			return fwd
 		}
 	}
 	return host
+}
+
+// lastForwardedHop 取 X-Forwarded-For 末段（代理追加的真实对端）；没有 XFF 时回落
+// X-Real-IP（nginx 风格，单值）。取到的不是合法 IP 就当没有（回落对端地址）。
+func lastForwardedHop(r *http.Request) string {
+	xff := r.Header.Get("X-Forwarded-For")
+	if xff == "" {
+		xff = r.Header.Get("X-Real-IP")
+	} else if i := strings.LastIndexByte(xff, ','); i >= 0 {
+		xff = xff[i+1:]
+	}
+	hop := strings.TrimSpace(xff)
+	if hop == "" {
+		return ""
+	}
+	if _, err := netip.ParseAddr(hop); err != nil {
+		return ""
+	}
+	return hop
 }
 
 // crossSiteRequest 判定是否浏览器跨站写请求：只认浏览器必带的跨站证据

@@ -5,7 +5,6 @@ on:
     branches: [main]
     tags: ["v*"]
     paths-ignore:
-      - ".github/workflows/autobot.yml"
       - "AutoBot.yml"
       - "scripts/autobot.py"
   # PR 阶段也要跑：此前只有 push/tag 触发，等于合并前零门禁，坏代码合进 main
@@ -13,15 +12,19 @@ on:
   pull_request:
   workflow_dispatch:
 
-permissions:
-  contents: write
+# 默认拒绝一切权限；每个 job 只给自己真正需要的（test 只读，发版才写）。
+# 旧实现把 contents: write 放在 workflow 级，PR 上的 test job 也拿到了写权限。
+permissions: {}
 
 jobs:
-  build:
+  # 测试单独成 job：PR 阶段只跑它，token 只有 contents: read。
+  test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
 
@@ -33,6 +36,17 @@ jobs:
       # 改夹具必须同时说明抓包依据，否则等于自己给自己放水。
       - name: official-head parity
         run: WB2A_PARITY=1 go test ./internal/upstream -run TestOfficialParity -v
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # 仅 gh release create 需要
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
 
       # ponytail: 标签发版用标签名，避免 CI 时钟和标签差一分钟变成两个号。
       - name: version
@@ -86,32 +100,32 @@ jobs:
           (cd dist && shasum -a 256 *.ipk >> sha256sums.txt) 2>/dev/null || true
 
       # ponytail: 四个 upload，每个系统架构一个 artifact。matrix 等构建时间不够再用。
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: wb2api-hub-${{ env.VERSION }}-windows-amd64
           path: dist/windows-amd64
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: wb2api-hub-${{ env.VERSION }}-windows-arm64
           path: dist/windows-arm64
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: wb2api-hub-${{ env.VERSION }}-linux-amd64
           path: dist/linux-amd64
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: wb2api-hub-${{ env.VERSION }}-linux-arm64
           path: dist/linux-arm64
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: wb2api-hub-${{ env.VERSION }}-darwin-amd64
           path: dist/darwin-amd64
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: wb2api-hub-${{ env.VERSION }}-darwin-arm64
           path: dist/darwin-arm64

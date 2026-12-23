@@ -17,6 +17,8 @@ package panel
 // 一个人忘口令把全家锁在门外；按 IP + 封禁时长翻倍已经足够拦住自动化爆破。
 
 import (
+	"os"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -27,12 +29,34 @@ const (
 	loginBaseBlock = 15 * time.Minute // 首次封禁时长
 	loginMaxBlock  = time.Hour        // 连续封禁的时长上限
 	loginGCAfter   = 24 * time.Hour   // 多久没有任何交互就整条丢弃
+
+	// loginGlobalMaxFailsDefault 全局（不区分 IP）窗口内失败上限的缺省值。
+	// 按 IP 分桶挡不住「每请求换一个假 XFF / 扫段换 IP」的分布式爆破：每个桶都凑不满
+	// 5 次。超过这个总数就整体封禁（时长同样翻倍、封顶 loginMaxBlock）。
+	// 可用 WB2A_PANEL_LOGIN_GLOBAL_MAX_FAILS 覆盖（0 = 关闭全局闸）。
+	loginGlobalMaxFailsDefault = 100
+
+	// loginMaxEntries 分桶表硬上限：超过就按最久未交互淘汰（先淘汰未封禁的）。
+	// 旧实现只有「>4096 才清扫且只删 24h 无交互条目」——百万级伪造 IP 会把表撑到
+	// 100MB 常驻，且每次请求都 O(n) 扫全表。
+	loginMaxEntries = 8192
+	// loginSweepInterval 全表清扫的最小间隔：超阈值后最多每分钟扫一次，不是每请求都扫。
+	loginSweepInterval = time.Minute
 )
 
 type loginLimiter struct {
 	mu      sync.Mutex
 	entries map[string]*loginFail
 	now     func() time.Time // 测试注入
+
+	lastSweep time.Time // 上次全表清扫时刻（节流用）
+
+	// 全局失败闸（不区分 IP）。
+	globalMaxFails     int
+	globalFails        int
+	globalWindowStart  time.Time
+	globalBlockedUntil time.Time
+	globalBlockDur     time.Duration
 }
 
 const loginSweepThreshold = 4096
@@ -51,18 +75,34 @@ type loginFail struct {
 }
 
 func newLoginLimiter() *loginLimiter {
+	max := loginGlobalMaxFailsDefault
+	if v := os.Getenv("WB2A_PANEL_LOGIN_GLOBAL_MAX_FAILS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			max = n
+		}
+	}
 	return &loginLimiter{
-		entries: map[string]*loginFail{},
-		now:     time.Now,
+		entries:        map[string]*loginFail{},
+		now:            time.Now,
+		globalMaxFails: max,
+		globalBlockDur: loginBaseBlock,
 	}
 }
 
 // maybeSweepLocked 在条目数超过阈值时清掉长期无交互的桶（封禁中的保留）。
 // 调用方须持有 l.mu。
+//
+// 两条限制避免旧实现的「每请求 O(n) 扫全表」：
+//   - 最多每 loginSweepInterval 扫一次；
+//   - 表本身有硬上限（trimLocked），清扫只是回收内存的常规手段。
 func (l *loginLimiter) maybeSweepLocked(now time.Time) {
 	if len(l.entries) <= loginSweepThreshold {
 		return
 	}
+	if !l.lastSweep.IsZero() && now.Sub(l.lastSweep) < loginSweepInterval {
+		return
+	}
+	l.lastSweep = now
 	for ip, e := range l.entries {
 		if now.Before(e.blockedUntil) {
 			continue
@@ -73,12 +113,52 @@ func (l *loginLimiter) maybeSweepLocked(now time.Time) {
 	}
 }
 
+// trimLocked 分桶表硬上限：超限时按最久未交互淘汰到 7/8 水位（留滞回区间，避免
+// 每次请求都触发 O(n) 淘汰）。未封禁的先淘汰，全在封禁中才动封禁中的。调用方须持有 l.mu。
+func (l *loginLimiter) trimLocked(now time.Time) {
+	if len(l.entries) <= loginMaxEntries {
+		return
+	}
+	target := loginMaxEntries * 7 / 8
+	for len(l.entries) > target {
+		var oldestKey string
+		var oldest time.Time
+		var oldestBlockedKey string
+		var oldestBlocked time.Time
+		for ip, e := range l.entries {
+			if now.Before(e.blockedUntil) {
+				if oldestBlockedKey == "" || e.lastSeen.Before(oldestBlocked) {
+					oldestBlockedKey, oldestBlocked = ip, e.lastSeen
+				}
+				continue
+			}
+			if oldestKey == "" || e.lastSeen.Before(oldest) {
+				oldestKey, oldest = ip, e.lastSeen
+			}
+		}
+		switch {
+		case oldestKey != "":
+			delete(l.entries, oldestKey)
+		case oldestBlockedKey != "":
+			delete(l.entries, oldestBlockedKey)
+		default:
+			return
+		}
+	}
+}
+
 // allow 返回是否放行；被拦时返回还剩多久解封（调用方据此写 Retry-After）。
 func (l *loginLimiter) allow(ip string) (bool, time.Duration) {
 	now := l.now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.maybeSweepLocked(now)
+	l.trimLocked(now)
+	// 全局闸：不区分 IP。分布式爆破（每请求换假 XFF / 扫段换 IP）凑不满单桶 5 次，
+	// 但总数到点就整体封禁。
+	if l.globalMaxFails > 0 && now.Before(l.globalBlockedUntil) {
+		return false, l.globalBlockedUntil.Sub(now)
+	}
 	e, ok := l.entries[ip]
 	if !ok {
 		return true, 0
@@ -104,6 +184,23 @@ func (l *loginLimiter) recordFailure(ip string) {
 	now := l.now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.maybeSweepLocked(now)
+	l.trimLocked(now)
+	// 全局失败计数（不区分 IP）。
+	if l.globalMaxFails > 0 {
+		if l.globalFails == 0 || now.Sub(l.globalWindowStart) > loginWindow {
+			l.globalWindowStart = now
+			l.globalFails = 0
+		}
+		l.globalFails++
+		if l.globalFails >= l.globalMaxFails {
+			l.globalBlockedUntil = now.Add(l.globalBlockDur)
+			if l.globalBlockDur < loginMaxBlock {
+				l.globalBlockDur *= 2
+			}
+			l.globalFails = 0
+		}
+	}
 	e := l.entries[ip]
 	if e == nil {
 		e = &loginFail{windowStart: now, blockDur: loginBaseBlock}
@@ -131,6 +228,8 @@ func (l *loginLimiter) recordSuccess(ip string) {
 	if _, ok := l.entries[ip]; ok {
 		delete(l.entries, ip)
 	}
+	// 一次真实成功说明不是爆破：全局失败计数归零（已生效的全局封禁不解除）。
+	l.globalFails = 0
 }
 
 func (l *loginLimiter) size() int {

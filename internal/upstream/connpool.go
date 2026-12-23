@@ -232,9 +232,12 @@ func (p *credPools) closeAll() {
 }
 
 // closeKey 只回收一个凭据的池（请求失败时用，别清别人的）。
-func (p *credPools) closeKey(key string) {
+//
+// 返回是否真的回收了一个派生池：调用方据此决定要不要回落清基座
+// （未分池 / 匿名 / 测试裸构造时请求走的就是基座，不清它等于没清）。
+func (p *credPools) closeKey(key string) bool {
 	if key == "" {
-		return
+		return false
 	}
 	p.mu.Lock()
 	e := p.entries[key]
@@ -244,7 +247,9 @@ func (p *credPools) closeKey(key string) {
 	p.mu.Unlock()
 	if e != nil {
 		e.tr.CloseIdleConnections()
+		return true
 	}
+	return false
 }
 
 // baseTransport 读基座（transport()/SetBase 可能并发改它，故统一走锁内读）。
@@ -287,12 +292,20 @@ func (c *Client) clientFor(base *http.Client, a *auth.Auth) *http.Client {
 	return &cp
 }
 
-// CloseIdleFor 回收某账号的空闲连接（该账号失败后别牵连其他账号）。
+// CloseIdleFor 回收某账号失败后的空闲连接（该账号失败后别牵连其他账号）。
+//
+// 请求实际走的是哪条通道，取决于分池开关：
+//   - 分池开启且该账号有派生池 → 只回收它自己的池（别人共用基座也不受影响）；
+//   - 否则（未分池 / 匿名 / 测试裸构造）→ 回落清基座 Transport，保持改动前行为。
+//
+// 第二条不是多余：传输层失败后不清池，坏连接会留在空闲池里被下一个请求捡到。
 func (c *Client) CloseIdleFor(a *auth.Auth) {
-	if c.connPools == nil {
+	if c.connPools != nil && c.connPools.closeKey(credKey(a)) {
 		return
 	}
-	c.connPools.closeKey(credKey(a))
+	if cl := c.chatHTTP(); cl != nil {
+		roundTripCloseIdle(cl.Transport)
+	}
 }
 
 // Configure 应用连接池配置（热生效，main 每次配置重载时调用）。

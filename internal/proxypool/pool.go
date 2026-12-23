@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -56,10 +57,55 @@ func DefaultSettings() Settings {
 	return Settings{"https://www.workbuddy.cn/", 60, 30, 3, 2}
 }
 
-func (s Settings) validate() error {
+// healthHostAllowlist 健康检查 URL 的域名白名单（后缀匹配，含子域）。
+//
+// 探测是**经代理节点发出**的：健康 URL 若能填任意地址，等于给了一个「用任意出口
+// 打任意目标」的探测面（内网地址、云元数据端点都够得着）。健康检查只需要回答
+// 「这个节点能不能通到上游」，所以只放行上游自己的域。
+var healthHostAllowlist = []string{
+	"workbuddy.cn",
+	"codebuddy.ai",
+	"workbuddy.ai",
+}
+
+// healthHostAllowed 报告 host 是否命中白名单（精确相等或为其子域）。
+// WB2A_PROXY_HEALTH_HOSTS（逗号分隔）可在白名单之外追加自有域。
+func healthHostAllowed(host string) bool {
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	allow := healthHostAllowlist
+	if extra := os.Getenv("WB2A_PROXY_HEALTH_HOSTS"); extra != "" {
+		allow = append(append([]string{}, allow...), strings.Split(extra, ",")...)
+	}
+	for _, d := range allow {
+		d = strings.ToLower(strings.TrimSpace(strings.TrimSuffix(d, ".")))
+		if d == "" {
+			continue
+		}
+		if host == d || strings.HasSuffix(host, "."+d) {
+			return true
+		}
+	}
+	return false
+}
+
+// validate 校验新写入的健康检查设置（含域名白名单）。
+func (s Settings) validate() error { return s.validateWith(true) }
+
+// validateLoaded 校验从磁盘读回的设置：其余规则照常，但域名白名单只打 WARN 不拒绝——
+// 既有部署若配过自有探测地址，不因为这次收紧而启动失败。
+func (s Settings) validateLoaded() error { return s.validateWith(false) }
+
+func (s Settings) validateWith(enforceHost bool) error {
 	u, err := url.Parse(s.URL)
 	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Fragment != "" {
 		return errors.New("health URL must be an HTTP(S) URL without credentials or fragment")
+	}
+	if !healthHostAllowed(u.Hostname()) {
+		if enforceHost {
+			return fmt.Errorf("health URL host %q is not an upstream domain (allowed: %s; 可用 WB2A_PROXY_HEALTH_HOSTS 追加)",
+				u.Hostname(), strings.Join(healthHostAllowlist, ", "))
+		}
+		log.Printf("WARN: [proxypool] 健康检查 URL 的域名 %q 不在上游白名单内（探测经代理节点发出，等于用任意出口打任意目标）；建议改回上游域或用 WB2A_PROXY_HEALTH_HOSTS 显式放行", u.Hostname())
 	}
 	if s.IntervalSeconds < 1 || s.IntervalSeconds > 86400 || s.TimeoutSeconds < 1 || s.TimeoutSeconds > 300 ||
 		s.FailureThreshold < 1 || s.FailureThreshold > 100 || s.SuccessThreshold < 1 || s.SuccessThreshold > 100 {
@@ -204,7 +250,7 @@ func New(path string, base *http.Transport, dialer *net.Dialer) (*Manager, error
 			}
 		}
 	}
-	if err := m.data.Settings.validate(); err != nil {
+	if err := m.data.Settings.validateLoaded(); err != nil {
 		return nil, err
 	}
 	seen := map[string]bool{}

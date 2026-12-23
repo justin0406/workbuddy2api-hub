@@ -165,9 +165,14 @@ type Pool struct {
 	// randInt64N 仅供测试注入确定性随机源；nil 时用 math/rand/v2 全局源。
 	// 生产代码不应设置此字段。
 	randInt64N func(n int64) int64
-	// persistFails 本地 state.json 连续落盘失败计数（仅 saveLocked 在持锁下读写，无需 atomic）。
+	// persistFails 本地 state.json 连续落盘失败计数（仅 writeState 在持 persistMu 下读写）。
 	// 用于落盘失败的日志节流：首败/每 N 次提醒/恢复各打一条，避免磁盘满时刷屏。
 	persistFails int
+	// persistMu 写盘单飞锁：state.json 的 fsync 与 Redis 镜像在**锁外**做（不持 p.mu），
+	// 同一时刻只有一个写盘者；persistWritten 记已写完的最大序号，小于它的写直接丢弃。
+	persistMu      sync.Mutex
+	persistSeq     atomic.Uint64
+	persistWritten uint64
 	// pickSeq 单调递增的选号序号：每次 pick 选中账号时自增并记到 entry.usedSeq，
 	// 为 LRU 兜底/防惊群提供与 time.Now() 精度无关的严格全序（Windows ~0.5ms 精度下
 	// lastUsed 墙钟会全等）。仅 pick 写锁路径读写，无需 atomic。
@@ -734,6 +739,45 @@ func (p *Pool) Acquire(uid string) bool {
 	}
 }
 
+// AcquireWithEstimate 占一个在途名额，并按预估 token 数**预扣** TPM 窗口。
+//
+// 纯事后记账挡不住突发并发：N 个请求同时进来时窗口还是空的，全部先通过 selectable，
+// token 回来才把窗口顶满。预扣让在途请求也占额度；响应后 noteTPM 用真实值校正
+// （多退少补），失败请求的预扣随 60s 窗口自然滑出。estimate<=0 等价于 Acquire。
+func (p *Pool) AcquireWithEstimate(uid string, estimate int64) bool {
+	if !p.Acquire(uid) {
+		return false
+	}
+	if estimate <= 0 {
+		return true
+	}
+	p.reserveTPM(uid, estimate)
+	return true
+}
+
+// reserveTPM 给该号记一条 TPM 预扣（上限关闭时零开销）。
+func (p *Pool) reserveTPM(uid string, estimate int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byUID[uid]
+	if !ok {
+		return
+	}
+	limit := p.tpmLimit(e)
+	if limit <= 0 {
+		return
+	}
+	c := p.tpm[uid]
+	if c == nil {
+		if p.tpm == nil {
+			p.tpm = map[string]*tpmCounter{}
+		}
+		c = &tpmCounter{}
+		p.tpm[uid] = c
+	}
+	c.reserve(limit, estimate, time.Now())
+}
+
 // Release 释放一个在途名额。幂等减到 0 为止（防重复释放扣成负数）。
 func (p *Pool) Release(uid string) {
 	p.mu.RLock()
@@ -791,7 +835,6 @@ func (p *Pool) AuthFor(uid string) *auth.Auth {
 // 剔除结果持久化回 state.json，避免已删账号在下次启动时被 load() 复活。
 func (p *Pool) SyncToDir(auths []*auth.Auth) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	seen := make(map[string]bool, len(auths))
 	for _, a := range auths {
 		seen[a.UID] = true
@@ -804,7 +847,13 @@ func (p *Pool) SyncToDir(auths []*auth.Auth) {
 			changed = true
 		}
 	}
-	if changed && !p.saveLocked() {
+	var job *persistJob
+	if changed {
+		j := p.marshalStateLocked() // 锁内只取字节；写盘在锁外
+		job = &j
+	}
+	p.mu.Unlock()
+	if job != nil && !p.writeState(*job) {
 		p.dirty.Store(true) // 剔除结果没落盘：交给 flusher 重试，否则已删账号下次启动复活
 	}
 }
@@ -826,14 +875,13 @@ func (p *Pool) InFlight(uid string) int64 {
 
 // RemoveMany 批量剔除账号并只落盘一次；返回实际剔除的 uid。热重载用。
 //
-// 与逐个 Remove 的差别：一次 saveLocked，避免 N 个账号批量消失时写 N 次 state.json。
+// 与逐个 Remove 的差别：只落盘一次，避免 N 个账号批量消失时写 N 次 state.json。
 // 不在池里的 uid 静默忽略（并发下另一个调用可能已经删过）。
 func (p *Pool) RemoveMany(uids []string) []string {
 	if len(uids) == 0 {
 		return nil
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	var removed []string
 	for _, uid := range uids {
 		if _, ok := p.byUID[uid]; !ok {
@@ -842,7 +890,13 @@ func (p *Pool) RemoveMany(uids []string) []string {
 		delete(p.byUID, uid)
 		removed = append(removed, uid)
 	}
-	if len(removed) > 0 && !p.saveLocked() {
+	var job *persistJob
+	if len(removed) > 0 {
+		j := p.marshalStateLocked() // 锁内只取字节；写盘在锁外
+		job = &j
+	}
+	p.mu.Unlock()
+	if job != nil && !p.writeState(*job) {
 		p.dirty.Store(true)
 	}
 	return removed
@@ -853,14 +907,16 @@ func (p *Pool) RemoveMany(uids []string) []string {
 // 在途请求的 Release 对已删条目是 no-op，无需等待。
 func (p *Pool) Remove(uid string) *auth.Auth {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
 	if !ok {
+		p.mu.Unlock()
 		return nil
 	}
 	delete(p.byUID, uid)
 	p.dirty.Store(true)
-	p.saveLocked()
+	job := p.marshalStateLocked() // 锁内只取字节；写盘在锁外
+	p.mu.Unlock()
+	p.writeState(job)
 	return e.a
 }
 
@@ -922,7 +978,6 @@ func (p *Pool) Reconcile(a *auth.Auth) ReconcileResult {
 // 与 RemoveMany 的差别只在暂存：面板手动删除是「不要了」，热重载删除是「文件暂时不见了」。
 func (p *Pool) ParkMany(uids []string) []string {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	var removed []string
 	for _, uid := range uids {
 		e, ok := p.byUID[uid]
@@ -938,7 +993,13 @@ func (p *Pool) ParkMany(uids []string) []string {
 		}
 		removed = append(removed, uid)
 	}
-	if len(removed) > 0 && !p.saveLocked() {
+	var job *persistJob
+	if len(removed) > 0 {
+		j := p.marshalStateLocked() // 锁内只取字节；写盘在锁外
+		job = &j
+	}
+	p.mu.Unlock()
+	if job != nil && !p.writeState(*job) {
 		p.dirty.Store(true)
 	}
 	return removed

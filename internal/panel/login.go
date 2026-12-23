@@ -19,6 +19,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -405,6 +406,33 @@ func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
 		"realm": site.Realm, "site": site.ID, "proxy": p.loginRouteLabel(route)})
 }
 
+// publicUpstreamError 把上游错误压成前端可用的枚举。
+//
+// *url.Error 的 Error() 带**完整 URL**（OAuth 轮询 URL 里就是 state）与代理地址：
+// 原样进 JSON 响应等于把 state 与出口代理交给浏览器，还会被 logPollOnce 落进日志。
+// 前端只需要知道「哪一类失败」（继续轮询 / 提示重试），URL、state、代理地址只留
+// 服务端日志（调用方各自 log.Printf 原文）。
+//
+// 非 url.Error（上游业务信封 loginEnvelopeError、`http_error: upstream %d` 这类
+// 已经不含 URL 的枚举）原样返回。
+func publicUpstreamError(err error) string {
+	if err == nil {
+		return ""
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		if ue.Timeout() {
+			return "upstream timeout"
+		}
+		var opErr *net.OpError
+		if errors.As(ue.Err, &opErr) && opErr.Op == "dial" {
+			return "dial failed"
+		}
+		return "upstream request failed"
+	}
+	return err.Error()
+}
+
 // logPollOnce 上游轮询结果变了才落一行日志（state 前缀 + 上游原文）。
 //
 // 为什么需要：浏览器侧报「登录失败」时，面板此前只有「发起 OAuth」一行记录——
@@ -486,8 +514,8 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// pending（11217/12151）或其它可重试错误：面板前端继续轮询。
-		p.logPollOnce(state, err.Error())
-		writeJSON(w, http.StatusOK, map[string]any{"done": false, "message": err.Error()})
+		p.logPollOnce(state, err.Error()) // 原文只进服务端日志
+		writeJSON(w, http.StatusOK, map[string]any{"done": false, "message": publicUpstreamError(err)})
 		return
 	}
 	var tok struct {
@@ -516,8 +544,8 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		var envErr *loginEnvelopeError
 		if errors.As(errAcct, &envErr) {
 			if loginCodePending(envErr.Code) {
-				p.logPollOnce(state, errAcct.Error())
-				writeJSON(w, http.StatusOK, map[string]any{"done": false, "message": errAcct.Error()})
+				p.logPollOnce(state, errAcct.Error()) // 原文只进服务端日志
+				writeJSON(w, http.StatusOK, map[string]any{"done": false, "message": publicUpstreamError(errAcct)})
 				return
 			}
 			if loginCodeFatal(envErr.Code) {
@@ -605,14 +633,14 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		// 注册激活（幂等）：region required 时自动补地区（白名单首个，HK）后重新激活。
 		// 失败不阻断登录结果（auth 已落盘），只在返回字段里体现。
 		if activated, err := p.cfg.Upstream.GlobalCompleteRegistration(a); err != nil {
-			checkinMsg = "注册激活失败: " + err.Error()
+			checkinMsg = "注册激活失败: " + publicUpstreamError(err)
 			log.Printf("panel: global 注册激活 uid=%s: %v", acct.UID, err)
 		} else if activated {
 			log.Printf("panel: global 注册激活 uid=%s 完成", acct.UID)
 		}
 		// trial 加油包（幂等 14051 = 已领过，非错误）。
 		if claimed, err := p.cfg.Upstream.ClaimTrial(a); err != nil {
-			checkinMsg = joinMsg(checkinMsg, "trial 领取失败: "+err.Error())
+			checkinMsg = joinMsg(checkinMsg, "trial 领取失败: "+publicUpstreamError(err))
 			log.Printf("panel: global trial uid=%s: %v", acct.UID, err)
 		} else if claimed {
 			log.Printf("panel: global trial uid=%s 已领", acct.UID)
@@ -623,7 +651,7 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		// 返回。判据与 import / 签到端点 / 成长任务同一把闸（SupportsPersonalGrowth），
 		// 不再单看 IsEnterprise 而漏掉 API Key。下方 UserResource 余额查询照常。
 		if err := p.cfg.Upstream.DailyCheckin(a); err != nil {
-			checkinMsg = err.Error()
+			checkinMsg = publicUpstreamError(err)
 		}
 	}
 	balanceErr := ""
@@ -634,7 +662,7 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		// 凭据已落盘但上游仍拒绝 billing（典型：旧会话没清干净 / 渠道降级 token）。
 		// 不判登录失败（chat 可能可用），但必须如实回传，否则运维只会看到「已添加」
 		// 却继续 401，误以为重新登录没用。
-		balanceErr = err.Error()
+		balanceErr = publicUpstreamError(err)
 		log.Printf("panel: 登录后余额校验失败 uid=%s: %v", acct.UID, err)
 	}
 

@@ -21,6 +21,7 @@ import (
 
 	"github.com/justin0406/workbuddy2api-hub/internal/auth"
 	"github.com/justin0406/workbuddy2api-hub/internal/httpauth"
+	"github.com/justin0406/workbuddy2api-hub/internal/jsonscan"
 	"github.com/justin0406/workbuddy2api-hub/internal/livecfg"
 	"github.com/justin0406/workbuddy2api-hub/internal/logfmt"
 	"github.com/justin0406/workbuddy2api-hub/internal/pool"
@@ -173,6 +174,9 @@ type Config struct {
 	// 同上：Live 非 nil 时以热快照为准。
 	ThreeDEnabled bool
 
+	// ResponsesStoreMaxBytes /v1/responses 进程内档案总字节上限
+	// （server.responses_store_max_bytes，0 = 默认 16MiB）。改动需重启进程。
+	ResponsesStoreMaxBytes int64
 	// MaxPayloadBytes 入站请求体安全上限（字节，server.max_payload_bytes，默认 8MiB）。
 	// 只挡「大到能把进程读死」的上传，不做大请求预拦截（见 bodylimit.go）。启动时读取。
 	MaxPayloadBytes int64
@@ -360,7 +364,7 @@ func NewHandler(cfg Config) *Handler {
 		threeDProbe:  newTaskProber(threeDProbeConfig),
 		budget:       newDailyBudget(cfg.BudgetLimit).withShadow(cfg.BudgetShadow),
 		callers:      newCallerGates(cfg.Callers),
-		respStore:    newResponsesStore(),
+		respStore:    newResponsesStoreSized(cfg.ResponsesStoreMaxBytes),
 	}
 	h.budget.setGuards(cfg.BurstCreditLimit, cfg.CacheLowRate)
 	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletions))
@@ -1567,7 +1571,55 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		Stream bool   `json:"stream"`
 		Model  string `json:"model"`
 	}
-	_ = json.Unmarshal(body, &peek)
+	// 快路径：只读 stream/model 两个顶层字段，不整树解析（body 常 100~500KB）。
+	// 扫描器拿不准时回落整树解析，语义不变。
+	if stream, model, ok := jsonscan.ChatPeek(body); ok {
+		peek.Stream, peek.Model = stream, model
+	} else {
+		_ = json.Unmarshal(body, &peek)
+	}
+	// 顶层 model 改写收敛成「解析一次 obj → 改 → 最后 marshal 一次」：auto 兜底 /
+	// 别名 / 每次降级原本各做一遍整树 Unmarshal + Marshal（body 常 100~500KB）。
+	// 缓存按 body 切片身份失效：任何其它改写（提示词注入、11115 降额、aftertools…）
+	// 换了 body，缓存自动作废并重新解析——绝不会拿旧 obj 序列化出去盖掉别人的修改。
+	var modelObj map[string]any
+	var modelObjSrc []byte
+	modelObjOf := func() (map[string]any, bool) {
+		if modelObj != nil && len(body) > 0 && len(modelObjSrc) == len(body) && &modelObjSrc[0] == &body[0] {
+			return modelObj, true
+		}
+		var obj map[string]any
+		if json.Unmarshal(body, &obj) != nil {
+			return nil, false
+		}
+		modelObj, modelObjSrc = obj, body
+		return modelObj, true
+	}
+	modelDirty := false
+	// setBodyModel 只记「顶层 model 要改成 to」；真正序列化推迟到 flushBodyModel。
+	setBodyModel := func(to string) bool {
+		obj, ok := modelObjOf()
+		if !ok {
+			return false
+		}
+		obj["model"] = to
+		modelDirty = true
+		return true
+	}
+	// flushBodyModel 把待定的 model 改写落到 body（无待定时零开销）。返回是否写成功。
+	flushBodyModel := func() bool {
+		if !modelDirty || modelObj == nil {
+			return true
+		}
+		modelDirty = false
+		nb, err := json.Marshal(modelObj)
+		if err != nil {
+			return false
+		}
+		body = nb
+		modelObjSrc = nb
+		return true
+	}
 	// 缓存告警的「按对话归因」需要一个跨轮可比的维度：消息条数。只多一次轻量解析
 	// （不 unmarshal 成结构体，只数 messages 数组的元素个数），失败返回 0 时仅让
 	// 「条数变少」那条归因分支失效，其余归因照常（见 logging.go 的 noteCache）。
@@ -1578,13 +1630,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// an empty model id and turning a harmless omission into 400
 		// model_unavailable. Requests that name a model are untouched.
 		peek.Model = "auto"
-		var obj map[string]any
-		if json.Unmarshal(body, &obj) == nil {
-			obj["model"] = "auto"
-			if nb, merr := json.Marshal(obj); merr == nil {
-				body = nb
-			}
-		}
+		setBodyModel("auto")
+		flushBodyModel()
 	}
 	// 会话上下文（面板「请求事件日志」展开看）：/messages 与 /responses 都先转成
 	// chat 体再进来，所以这一处就覆盖三条入站协议。开关关时为零值 nil，不落盘。
@@ -1620,12 +1667,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	modelEcho := ""
 	routeModel := peek.Model
 	if aliasTarget, aliased := h.modelAlias(realm, bareModel); aliased && aliasTarget != "" {
-		var obj map[string]any
-		if json.Unmarshal(body, &obj) == nil {
+		if obj, ok := modelObjOf(); ok {
 			if cur, isStr := obj["model"].(string); isStr && cur == peek.Model {
-				obj["model"] = aliasTarget
-				if nb, merr := json.Marshal(obj); merr == nil {
-					body = nb
+				setBodyModel(aliasTarget)
+				if flushBodyModel() {
 					realm, bareModel = resolveModel(aliasTarget)
 					modelEcho = peek.Model
 					routeModel = aliasTarget
@@ -1746,13 +1791,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 出站 body 重写：上游必须收到等价模型名。与上方 models.aliases 同一手法
 		// （解析 → 改顶层 model → 重序列化），保持单一路径、避免两套改写逻辑漂移。
 		// 解析失败时不动 body —— 那说明请求体本就不是合法 JSON，后续会按原样失败。
-		var obj map[string]any
-		if json.Unmarshal(body, &obj) == nil {
-			obj["model"] = to
-			if nb, merr := json.Marshal(obj); merr == nil {
-				body = nb
-			}
-		}
+		// 真正的序列化推迟到出站前（flushBodyModel），多次改写只 marshal 一次。
+		setBodyModel(to)
 		return true
 	}
 	// applyFallback 把本轮模型切到等价模型，并记下「这个账号已经试过这个目标」。
@@ -1798,6 +1838,17 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		st.requestID = tr.id
 	}
 	defer st.done()
+	// head_keepalive 已把 200 提交给客户端（注释帧写出）时，末端错误只能在协议内写成
+	// error 帧：客户端拿到的是 200，流水行与 reqlog 也必须按 200 + stream_error 记，
+	// 否则面板上「客户端成功 / 流水 503」对不上（#P1）。滑窗仍按真实失败码记
+	// （healthStatus），别把失败洗成成功。
+	defer func() {
+		if k, ok := w.(*sseCommitWriter); ok && k.Committed() && st.status != http.StatusOK {
+			st.healthStatus = st.status
+			st.status = http.StatusOK
+			st.outcome = reqlog.OutcomeStreamError
+		}
+	}()
 
 	// 每 key 模型白名单：在全局白名单之前判，理由与它相反——这是「你这个 key 能看什么」，
 	// 不是「网关有没有这个模型」。两条都要过，所以先后不影响结果，但先把 key 的越权
@@ -2055,6 +2106,19 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	// 在途租约：成功选中即占名额；函数出口（含成功 return 与 panic）统一释放。
 	var heldUID string
+	// 流式续写层（continueReader）的唯一关闭闸：循环外单 defer + 变量持有。
+	// 旧实现把 `defer cont.Close()` 写在 StreamHint **之后**且在 for 循环内：
+	// StreamHint panic 时 defer 还没注册 → 上游 body 泄漏；每次轮转还多攒一个
+	// defer，上一轮的 cont 要等函数结束才关（上游连接与 fd 白占）。现在 cont 一建
+	// 出来就挂到 openCont 上，轮转出口显式 closeStreamCont()，兜底由循环外 defer 负责。
+	var openCont *continueReader
+	closeStreamCont := func() {
+		if openCont != nil {
+			_ = openCont.Close()
+			openCont = nil
+		}
+	}
+	defer closeStreamCont()
 	defer func() {
 		if heldUID != "" {
 			h.cfg.Pool.Release(heldUID)
@@ -2204,6 +2268,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	//   - append：开头连续 system/developer 块后插自有提示词，既有消息逐字不动
 	//     （客户端项目规范/工具约定与网关提示词并用，issue #129）。
 	//   - passthrough：透传客户端原始 system。
+	// 轮转前的 model 改写（auto 兜底 / 别名）先落到 body：后面的提示词改写要在
+	// 已改写的 body 上做，且它们的产物会让缓存失效——先落一次只 marshal 一遍。
+	flushBodyModel()
 	if h.cfg.PromptMode == "custom" && h.cfg.PromptText != "" {
 		body = prompt.Rewrite(body, h.cfg.PromptText)
 	} else if h.cfg.PromptMode == "append" && h.cfg.PromptText != "" {
@@ -2412,7 +2479,35 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 11115 降额重试只做一次（每请求）：同一份 body 只压一次 max_tokens 才有意义，
 	// 压两次等于把输出上限反复砍半，第二次起上游不会再因为额度超限而拒绝。
 	promptTooLongRetried := false
+	// 轮转硬闸（P1）：for 条件里的 i 会被十几处 i-- 退回（重排/等待不占槽位），
+	// 循环真正的终止条件退化成「账号被试完」，退避也因 i 不前进而恒回落 500ms。
+	// 下面两个闸门与 i 无关，任一到点即 break 走末端错误：
+	//   - upstreamTries：本请求真实发出的上游调用总数（含同号重试/降级链/救援重发）；
+	//   - rotateStarted：轮转的墙钟预算（单次上游调用本身仍只受首字节超时约束，不被打断）。
+	upstreamTries := 0
+	maxUpstreamTries := h.cfg.MaxRotate + rotateTryBudgetExtra
+	rotateStarted := time.Now()
+	// 退避阶梯用独立序号：i 不前进时 backoffAfter(i) 恒为基数（500ms），指数退避失效。
+	rotateStep := 0
+	nextBackoff := func() bool {
+		n := rotateStep
+		rotateStep++
+		return rotateBackoff(n, r.Context())
+	}
+	// chatStreamTry 与直接调用等价，只多记一次上游尝试计数（硬闸用）。
+	chatStreamTry := func(acct *auth.Auth, body []byte, ip string, meta upstream.ChatMeta, timing *upstream.ChatTiming) (io.ReadCloser, int, []byte, error) {
+		upstreamTries++
+		return h.cfg.Upstream.ChatStreamContext(r.Context(), acct, body, ip, meta, timing)
+	}
 	for i := 0; i < h.cfg.MaxRotate; i++ {
+		if upstreamTries >= maxUpstreamTries || time.Since(rotateStarted) >= rotateWallBudget {
+			log.Printf("WARN: [server] rotate hard gate: tries=%d/%d elapsed=%s model=%s -> terminal error",
+				upstreamTries, maxUpstreamTries, time.Since(rotateStarted).Round(time.Millisecond), bareModel)
+			break
+		}
+		// 上一轮降级改的是顶层 model：进入本轮先把待定改写落到 body（无待定时零开销），
+		// 本轮后续所有读 body 的地方（aftertools / 出站 / 重试体）看到的都是最新模型。
+		flushBodyModel()
 		// 6004 处理顺序锚在原请求模型，不跟着降级后的 curModel 变：链上的目标模型
 		// 通常没有自己的顺序配置，跟着 curModel 查会退回默认 account_first，把已经
 		// 进入“先换模型”的请求半路改成“先换号”。整轮只认原模型 M 的策略。
@@ -2639,13 +2734,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		triedFor(curModel)[acct.UID] = true
 
 		// 占用在途名额：Pick 已跳过满额账号，此处 CAS 兜底并发抢名额的竞态。
-		if !h.cfg.Pool.Acquire(acct.UID) {
+		// 预扣 TPM：按 body 字节粗估 prompt token（字节/4），让在途请求也占额度；
+		// 响应后 pool.noteTPM 用上游真实 usage 校正（多退少补）。上限关闭时零开销。
+		if !h.cfg.Pool.AcquireWithEstimate(acct.UID, estimatePromptTokens(body)) {
 			// 若被抢的正是粘性号，立即解绑并回落普通轮换，避免下一轮仍撞同一个
 			// 满载粘性号再浪费一次 PickByUID 往返（语义与 fail()/PickByUID-nil 的解绑一致）。
 			if stickyUID != "" && acct.UID == stickyUID {
 				demoteSticky()
 			}
-			if !rotateBackoff(i, r.Context()) {
+			if !nextBackoff() {
 				// 客户端已断连：换号重试无意义，终止轮转走末端错误透传。
 				break
 			}
@@ -2682,7 +2779,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 						h.cfg.Pool.NoteError(acct.UID)
 					}
 					fail(acct.UID)
-					if !rotateBackoff(i, r.Context()) {
+					if !nextBackoff() {
 						break // ctx 取消：终止轮转（refresh 失败换号退避）
 					}
 					continue
@@ -2703,7 +2800,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 11153 记忆：该模型拒过「工具结果后直接跟 user」的历史 → 出站前先补空
 		// assistant（aftertools.go），不必每条都先吃一次 400 再重试。
 		body = upstream.ReplyAfterToolsIfKnown(bareModel, body)
-		rc, status, respBody, terr := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, body, clientIP, chatMeta, &hopTiming)
+		rc, status, respBody, terr := chatStreamTry(acct, body, clientIP, chatMeta, &hopTiming)
 		// 11-128 / 11128「请求被拦截，请重新发送」：上游渠道校验的**建议重发**暂停，
 		// 不是对报文本身的判决。同一账号、同一 body 重发最多 advisoryResendMax 次
 		// （400ms、800ms 退避）；其它 4xx 一次都不重试。
@@ -2724,7 +2821,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 			attemptStarted = time.Now()
-			rc, status, respBody, terr = h.cfg.Upstream.ChatStreamContext(r.Context(), acct, body, clientIP, chatMeta, &hopTiming)
+			rc, status, respBody, terr = chatStreamTry(acct, body, clientIP, chatMeta, &hopTiming)
 		}
 		st.prep, st.do = hopTiming.Prep, hopTiming.Do
 		st.effort = hopTiming.Effort
@@ -2748,7 +2845,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					logfmt.Label(acct.UID, acct.Nickname), bareModel, promptTooLongRetryMaxTokens)
 				body = nb
 				attemptStarted = time.Now()
-				rc, status, respBody, terr = h.cfg.Upstream.ChatStreamContext(r.Context(), acct, body, clientIP, chatMeta, &hopTiming)
+				rc, status, respBody, terr = chatStreamTry(acct, body, clientIP, chatMeta, &hopTiming)
 				st.prep, st.do = hopTiming.Prep, hopTiming.Do
 				st.effort, st.effortReq = hopTiming.Effort, hopTiming.RequestedEffort
 				uerr = nil
@@ -2992,7 +3089,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					}
 					break
 				}
-				if !rotateBackoff(i, r.Context()) {
+				if !nextBackoff() {
 					break // ctx 取消：终止轮转（排队满载换号退避）
 				}
 				continue
@@ -3099,7 +3196,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if kind == upstream.ErrWafBlock && h.wafIP.noteWaf(acct.UID) {
 				break
 			}
-			if !rotateBackoff(i, r.Context()) {
+			if !nextBackoff() {
 				break // ctx 取消：终止轮转（分类错误换号退避）
 			}
 			continue
@@ -3136,11 +3233,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// max_tokens 补回可用值（与出站抬额度同一口径、按目录封顶，见 upstream.OutputBudgetFloor）。
 			cont := newContinueReaderWithFloor(r.Context(), h.cfg.Upstream, acct, body, clientIP, chatMeta, rc,
 				h.cfg.Upstream.OutputBudgetFloor(acct.Realm(), curModel, hopTiming.Effort))
+			// 立刻挂到关闭闸上：下面 StreamHint panic 时也不会漏掉这条上游 body。
+			openCont = cont
 			live := h.loadLive()
 			cont.narrationOff = live.NarrationOff
 			cont.toolOnlyOff = live.ToolOnlyOff
-			// defer 在下面可能发生的一次「首包后卡死重开」之后再登记：
-			// 重开会换掉 cont，提前 defer 只会关掉旧的那条。
 			stats := newChatStatsReaderSince(cont, st.start)
 			// gateway_hint（SSE）：成功状态 200 已开流，中途 error 帧透传时附加
 			// hint 字段（hintFn 惰性求值——正常流零开销，只有真撞到 error 帧才
@@ -3179,13 +3276,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					rc.Close()
 				}
 				attemptStarted = time.Now()
-				rc2, status2, _, terr2 := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, body, clientIP, chatMeta, &hopTiming)
+				rc2, status2, _, terr2 := chatStreamTry(acct, body, clientIP, chatMeta, &hopTiming)
 				if terr2 == nil && status2 < 400 && rc2 != nil {
 					rc = rc2
 					st.prep, st.do = hopTiming.Prep, hopTiming.Do
 					st.effort, st.effortReq = hopTiming.Effort, hopTiming.RequestedEffort
 					cont = newContinueReaderWithFloor(r.Context(), h.cfg.Upstream, acct, body, clientIP, chatMeta, rc,
 						h.cfg.Upstream.OutputBudgetFloor(acct.Realm(), curModel, hopTiming.Effort))
+					openCont = cont // 旧的那条上面已显式 Close；关闭闸跟到新的这条
 					live := h.loadLive()
 					cont.narrationOff = live.NarrationOff
 					cont.toolOnlyOff = live.ToolOnlyOff
@@ -3205,7 +3303,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if errors.As(sErr, &stall) {
 				upstream.WriteEmptyStreamFallback(w)
 			}
-			defer cont.Close()
+			openCont = cont // 重开之后仍是这一条（无重开时是幂等赋值）
 			var hv *upstream.HeadVetoError
 			if errors.As(sErr, &hv) {
 				// 客户端一个字节没收到，但续写层在首帧之前可能已经跑完过一段（零输出的首段
@@ -3216,6 +3314,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				st.outcome = reqlog.OutcomeStreamError
 				// 上游 body 是活的（200 长流），随轮转立即关闭，不留给函数末尾的 defer 堆 fd。
 				rc.Close()
+				// 续写层也随轮转立即关（停 open 定时器、排掉在途续写段），本块所有出口都覆盖。
+				closeStreamCont()
 				frameKind := upstream.ErrNone
 				if hv.Payload != "" {
 					frameKind = upstream.FrameKind(hv.Payload)
@@ -3292,7 +3392,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 						break
 					}
 				}
-				if !rotateBackoff(i, r.Context()) {
+				if !nextBackoff() {
 					break // ctx 取消：终止轮转（首帧否决换号退避）
 				}
 				continue
@@ -3575,7 +3675,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					if h.noteRestriction(acct, kind, fe.Payload) {
 						break
 					}
-					if !rotateBackoff(i, r.Context()) {
+					if !nextBackoff() {
 						break // ctx 取消：终止轮转（流内错误帧换号退避）
 					}
 					continue
@@ -3584,7 +3684,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				fail(acct.UID)
 				log.Printf("WARN: [server] pseudo-stream acct=%s model=%s: 聚合失败（客户端零内容）换号: %s",
 					logfmt.Label(acct.UID, acct.Nickname), bareModel, logfmt.Truncate(aerr.Error(), 200))
-				if !rotateBackoff(i, r.Context()) {
+				if !nextBackoff() {
 					break
 				}
 				continue
@@ -3597,7 +3697,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				fail(acct.UID)
 				log.Printf("WARN: [server] pseudo-stream acct=%s model=%s: 空完成（零正文/零工具）换号",
 					logfmt.Label(acct.UID, acct.Nickname), bareModel)
-				if !rotateBackoff(i, r.Context()) {
+				if !nextBackoff() {
 					break
 				}
 				continue
@@ -3691,7 +3791,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					if h.noteRestriction(acct, kind, fe.Payload) {
 						break
 					}
-					if !rotateBackoff(i, r.Context()) {
+					if !nextBackoff() {
 						break // ctx 取消：终止轮转（流内错误帧换号退避）
 					}
 					continue
@@ -3713,7 +3813,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		var billUsage map[string]any
 		if aggregateStarved(resp) && bodyHasOutputLimit(body) {
 			if rb, ok := starvedRetryBodyWithFloor(body, h.cfg.Upstream.OutputBudgetFloor(acct.Realm(), curModel, hopTiming.Effort)); ok {
-				if rc2, st2, _, e2 := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, rb, clientIP, chatMeta, nil); e2 == nil && st2 < 400 && rc2 != nil {
+				if rc2, st2, _, e2 := chatStreamTry(acct, rb, clientIP, chatMeta, nil); e2 == nil && st2 < 400 && rc2 != nil {
 					if resp2, e3 := upstream.Aggregate(rc2); e3 == nil {
 						rc2.Close()
 						// 客户端只收到救援这次的内容，看到的 usage 也只是这次的；记账两次相加。
@@ -3746,7 +3846,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if declared || toolTurn {
 				if rb, ok := browserCompleteRetryBody(body, resp,
 					h.cfg.Upstream.OutputBudgetFloor(acct.Realm(), curModel, hopTiming.Effort)); ok {
-					if rc2, st2, _, e2 := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, rb, clientIP, chatMeta, nil); e2 == nil && st2 < 400 && rc2 != nil {
+					if rc2, st2, _, e2 := chatStreamTry(acct, rb, clientIP, chatMeta, nil); e2 == nil && st2 < 400 && rc2 != nil {
 						if resp2, e3 := upstream.Aggregate(rc2); e3 == nil {
 							rc2.Close()
 							u1, _ := resp["usage"].(map[string]any)
@@ -4709,7 +4809,16 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 // ---------------------------------------------------------------------------
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
-	raw, _ := json.Marshal(v)
+	raw, err := json.Marshal(v)
+	if err != nil {
+		// 序列化失败不能写 `null`（旧实现 `raw, _ :=` 吞错）：客户端会把 null 当成
+		// 「成功但结果为空」。如实回 500 + 错误体，并留一行日志。
+		log.Printf("ERR: [server] writeJSON: marshal failed (status=%d): %v", status, err)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":{"message":"response serialization failed","type":"api_error","code":"internal_error"}}`))
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_, _ = w.Write(raw)
@@ -4861,10 +4970,19 @@ func imagePartIfPresent(body []byte) bool {
 	return bytes.Contains(body, []byte(`"image_url"`)) && hasImagePart(body)
 }
 
+// estimatePromptTokens 粗估一次请求的 prompt token 数（字节/4），只用于 TPM 预扣。
+// 真实值由响应 usage 校正（pool.noteTPM 的 reconcile），估偏不会长期占额度。
+func estimatePromptTokens(body []byte) int64 { return int64(len(body)/4) + 1 }
+
 // hasImagePart 报告聊天请求体是否携带多模态 image_url part（OpenAI 兼容形态
 // messages[].content[] {type:"image_url"}）。畸形/其他形态一律 false（hint 侧
 // 宁缺勿滥：判不出带图就不给「模型不支持图片」指向）。
 func hasImagePart(body []byte) bool {
+	// 快路径：零分配的形态扫描（jsonscan），与下方整树解析逐语义等价；
+	// 扫描器拿不准（大小写变体 / 重复键 / 转义键 / 坏形态）时 ok=false 回落整树解析。
+	if has, ok := jsonscan.HasImagePart(body); ok {
+		return has
+	}
 	var peek struct {
 		Messages []struct {
 			Content json.RawMessage `json:"content"`

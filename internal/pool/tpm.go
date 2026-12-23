@@ -36,6 +36,12 @@ type tpmCounter struct {
 	mu      sync.Mutex
 	samples []tpmSample
 	sum     int64
+	// reserved 在途请求的**预扣**（按预估 prompt token 数），按时间先后排。
+	// 纯事后记账挡不住突发并发：N 个请求同时进来时窗口还是空的，全部先通过 selectable，
+	// token 回来才把窗口顶满 —— 上限形同虚设。预扣让「已经发出去、还没回来」的请求
+	// 也占额度；响应后由 reconcile 用真实值校正（多退少补），失败请求的预扣随窗口滑出。
+	reserved []tpmSample
+	rsum     int64
 }
 
 // pruneLocked 淘汰窗口外样本并同步扣减 sum（清空时 sum 归零防漂移）。调用方持 c.mu。
@@ -62,6 +68,23 @@ func (c *tpmCounter) pruneLocked(now time.Time) {
 	} else if c.sum < 0 {
 		c.sum = 0
 	}
+	// 预扣同样按窗口滑出：请求失败/进程卡住时不会永久占着额度。
+	j := 0
+	for j < len(c.reserved) && !c.reserved[j].at.After(cut) {
+		c.rsum -= c.reserved[j].tokens
+		j++
+	}
+	if j > 0 {
+		c.reserved = append(c.reserved[:0], c.reserved[j:]...)
+	}
+	if len(c.reserved) == 0 {
+		c.rsum = 0
+		if cap(c.reserved) > 128 {
+			c.reserved = nil
+		}
+	} else if c.rsum < 0 {
+		c.rsum = 0
+	}
 }
 
 // full 窗口内累计 token 已达到 limit；limit <= 0 不限（恒 false，且不碰样本）。
@@ -72,7 +95,8 @@ func (c *tpmCounter) full(limit int64, now time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.pruneLocked(now)
-	return c.sum >= limit
+	// 预扣也算：已经发出去、还没回来的请求同样占额度。
+	return c.sum+c.rsum >= limit
 }
 
 // add 在开着上限且 tokens > 0 时写入一条样本；limit <= 0 不限、也不记（零分配）。
@@ -85,6 +109,40 @@ func (c *tpmCounter) add(limit, tokens int64, now time.Time) {
 	c.pruneLocked(now)
 	c.samples = append(c.samples, tpmSample{at: now, tokens: tokens})
 	c.sum += tokens
+}
+
+// reserve 在途请求的预估 token 预扣（limit<=0 或 tokens<=0 时什么都不做）。
+func (c *tpmCounter) reserve(limit, tokens int64, now time.Time) {
+	if limit <= 0 || tokens <= 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pruneLocked(now)
+	c.reserved = append(c.reserved, tpmSample{at: now, tokens: tokens})
+	c.rsum += tokens
+}
+
+// reconcile 响应回来：结清最早一条预扣，并按真实 token 数记账（多退少补）。
+// 没有预扣可结（预扣未启用/已滑出）时退化为 add。
+func (c *tpmCounter) reconcile(limit, tokens int64, now time.Time) {
+	if limit <= 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pruneLocked(now)
+	if len(c.reserved) > 0 {
+		c.rsum -= c.reserved[0].tokens
+		c.reserved = c.reserved[1:]
+		if c.rsum < 0 {
+			c.rsum = 0
+		}
+	}
+	if tokens > 0 {
+		c.samples = append(c.samples, tpmSample{at: now, tokens: tokens})
+		c.sum += tokens
+	}
 }
 
 // deltaTokens 提取本次尝试计入 TPM 滑动窗的真实 token 数：优先 TotalTokens，
@@ -153,7 +211,7 @@ func (p *Pool) noteTPM(e *entry, delta TokenUsageDelta) {
 		c = &tpmCounter{}
 		p.tpm[uid] = c
 	}
-	c.add(limit, tokens, time.Now())
+	c.reconcile(limit, tokens, time.Now()) // 结清一条预扣 + 按真实值记账
 	// 惰性清扫：账号被移出池（SyncToDir/Remove 等）后计数器不该常驻。
 	// 只在表比池大时扫一遍——正常情况下两者等长，O(1) 判定即跳过。
 	if len(p.tpm) > len(p.byUID) {

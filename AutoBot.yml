@@ -1,5 +1,9 @@
-# AutoBot.yml —— 参考仓库清单与策略声明。
-# 谁来读它见 .github/workflows/autobot.yml；改行为只改这里，不用改代码。
+# AutoBot.yml —— 参考仓库清单与策略声明。改行为只改这里，不用改代码。
+#
+# ⚠️ 当前没有执行者：本仓没有 .github/workflows/autobot.yml，scripts/autobot.py
+# 也没有任何 workflow 调用它。也就是说下面 policy 里的 never / off_limits 目前
+# 没有任何自动化在执行——它们只在「有人（或某个 agent）按这份清单手工跑」时
+# 才生效。要恢复自动执行需要新建 workflow（本次不做：那会改变行为）。
 
 version: 2
 

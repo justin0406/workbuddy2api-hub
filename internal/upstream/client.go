@@ -1015,6 +1015,11 @@ type Client struct {
 	// DumpRequestMax 落盘文件里出站请求体片段的上限（字节）；0 = 默认 256 KB。
 	// 见 dump.go。
 	DumpRequestMax int
+	// DumpDirMaxBytes dump 目录总字节配额；0 = 默认 64MiB。超限后不再开新文件
+	// （已开的只停写、不掐流）。见 dump.go。
+	DumpDirMaxBytes int64
+	// DumpSample dump 采样率 ∈ (0,1)：按概率落盘，0 或 1 = 全落。见 dump.go。
+	DumpSample float64
 	// DumpDir 非空时把每次 chat 请求的出站报文与上游原始响应落盘（诊断用，
 	// 见 dump.go）。启动后只读，空 = 不落盘。
 	DumpDir string
@@ -1985,16 +1990,17 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 			cancel()
 			herr := fmt.Errorf("header timeout after %s (model=%s)", hdrTimeout, meta.Model)
 			log.Printf("ERR: [upstream] chat_stream acct=%s: %v", logfmt.Label(a.UID, a.Nickname), herr)
-			roundTripCloseIdle(c.chatHTTP().Transport)
+			c.CloseIdleFor(a)
 			return nil, 0, nil, herr
 		}
 		if err != nil {
 			cancel()
 			log.Printf("ERR: [upstream] chat_stream acct=%s: transport error: %v", logfmt.Label(a.UID, a.Nickname), err)
-			// 传输层失败 → 清空共享连接池的空闲连接（连接层加固）：失败连接可能仍
-			// 留在空闲池里，下一个请求会继续捡到它——仅靠 IdleConnTimeout 等过期
-			// 不够，主动清池才断根。
-			roundTripCloseIdle(c.chatHTTP().Transport)
+			// 传输层失败 → 清空空闲连接（连接层加固）：失败连接可能仍留在空闲池
+			// 里，下一个请求会继续捡到它——仅靠 IdleConnTimeout 等过期不够，主动
+			// 清池才断根。必须按账号清（CloseIdleFor）：分池开启时请求走的是按
+			// 凭据派生的 Transport，清基座等于清错了对象（#P1）。
+			c.CloseIdleFor(a)
 			return nil, 0, nil, err
 		}
 		if resp.StatusCode >= 400 {
@@ -2008,13 +2014,14 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 				return nil, 0, nil, fmt.Errorf("read body: %w", rerr)
 			}
 			kind := Classify(resp.StatusCode, string(raw))
-			// 这一行是排查「上游到底回了什么」的唯一入口，截断长度不能太短：
-			// 200 字符时连 `retry_policy:{retry:true,retry_af…` 都截在值前面（#188
-			// 实案），运维据此判断不了 retry_after 是秒还是毫秒。512 足够把业务码、
-			// 文案、retry_policy 与 requestId 一起带出来，又不至于把日志冲成一片。
+			// 这一行是排查「上游到底回了什么」的唯一入口，但上游 body 可能带模型
+			// 输出/用户数据（审核拦截会回显原文），整段进 stdout 等于把对话内容落进
+			// 日志采集。缺省只打长度 + 前 32 字节的不可逆摘要（bodyForLog）；
+			// 需要原文时显式开 WB2A_DEBUG_UPSTREAM_BODY=1（截断 512：200 字符时连
+			// `retry_policy:{retry:true,retry_af…` 都截在值前面，#188 实案）。
 			// Error.Msg 仍按 200 截断——那条会透传给客户端，不跟着放大。
 			log.Printf("WARN: [upstream] chat_stream acct=%s: upstream %d %s body=%s",
-				logfmt.Label(a.UID, a.Nickname), resp.StatusCode, kind, truncate(string(raw), 512))
+				logfmt.Label(a.UID, a.Nickname), resp.StatusCode, kind, bodyForLog(raw, 512))
 			// ≥400 直接返回（#119 后 global 单路径 /v2，chat 层无 fallback 链）。
 			// 分类一次、随 Kind 信封返回（含 Retry-After 头解析）：
 			// ErrNone 是防御分支（≥400 不应产生 None），返回原文让 handler 兜底。

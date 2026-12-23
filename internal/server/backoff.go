@@ -177,3 +177,15 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 		return true
 	}
 }
+
+// 轮转硬闸（P1）：for 条件里的 i 会被十几处 i-- 退回（重排/等待不占槽位），循环
+// 真正的终止条件退化成「账号被试完」。下面两个预算与 i 无关，任一到点即走末端错误。
+var (
+	// rotateTryBudgetExtra 在 MaxRotate 之外允许的额外上游尝试数：降级链每换一次
+	// 模型、同号重试（11-128 重发 / 11115 降额 / 首帧否决重试 / 救援重发）都不占
+	// 槽位，但都必须有界。给足余量，正常多形态重试不会被误伤。
+	rotateTryBudgetExtra = 16
+	// rotateWallBudget 单请求轮转的墙钟预算。首字节超时长（慢模型 240~600s）的
+	// 单次调用本身不受影响：闸门只在每轮开头检查，已发出的调用不被打断。
+	rotateWallBudget = 90 * time.Second
+)

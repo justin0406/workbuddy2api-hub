@@ -15,6 +15,8 @@
 #   3. 回到这里按 y → poll 拿 token+uid+nickname → 签到（仅 CN）→ 落盘 auths/workbuddy-<uid>.json
 #   4. 重启 workbuddy2api 容器加载新账号
 set -euo pipefail
+# 凭据文件只给属主读写：auth 文件含 access/refresh token，落到 0644 等于同机任何用户可读。
+umask 077
 
 cd "$(dirname "$0")"
 AUTH_DIR="./auths"
@@ -206,9 +208,12 @@ auth = {
         "realm": os.environ["WB2A_LOGIN_REALM"],
     },
 }
-with open(os.environ["WB2A_LOGIN_AUTH_FILE"], "w") as f:
+path = os.environ["WB2A_LOGIN_AUTH_FILE"]
+with open(path, "w") as f:
     json.dump(auth, f, indent=1)
-print(f"已保存（{os.environ['WB2A_LOGIN_ACTION']}）: {os.environ['WB2A_LOGIN_AUTH_FILE']}")
+# 显式收紧权限：umask 077 已让新文件是 0600，这里再钉一次（覆盖已有文件时 umask 不生效）。
+os.chmod(path, 0o600)
+print(f"已保存（{os.environ['WB2A_LOGIN_ACTION']}）: {path}")
 PYEOF
 
 # ─── 重启服务 ────────────────────────────────────────────
@@ -217,10 +222,15 @@ if docker ps --format '{{.Names}}' | grep -q "^${CONTAINER}$"; then
     echo "重启 $CONTAINER 加载新账号..."
     docker restart "$CONTAINER" >/dev/null
     sleep 2
-    # API_KEY 从 config.json 读取（该变量在脚本中未定义，fallback 仅为占位，不会通过鉴权）
-    API_KEY=$(python3 -c "import json; print(json.load(open('config.json')).get('api_key',''))" 2>/dev/null)
-    COUNT=$(curl -s http://127.0.0.1:7863/status -H "Authorization: Bearer ${API_KEY:-test_key}" 2>/dev/null | python3 -c "import json,sys; print(len(json.load(sys.stdin).get('accounts',[])))" 2>/dev/null || echo "?")
-    echo "服务已重启，当前账号数: $COUNT"
+    # API_KEY 从 config.json 读取。读不到就跳过账号数查询——不回落 test_key
+    # （旧实现回落 `Bearer test_key`：既可能把请求发到一个假凭据上，也是坏样板）。
+    API_KEY=$(python3 -c "import json; print(json.load(open('config.json')).get('api_key',''))" 2>/dev/null || true)
+    if [[ -n "$API_KEY" ]]; then
+        COUNT=$(curl -s http://127.0.0.1:7863/status -H "Authorization: Bearer ${API_KEY}" 2>/dev/null | python3 -c "import json,sys; print(len(json.load(sys.stdin).get('accounts',[])))" 2>/dev/null || echo "?")
+        echo "服务已重启，当前账号数: $COUNT"
+    else
+        echo "服务已重启（未读到 config.json 的 api_key，跳过账号数查询）"
+    fi
 else
     echo "容器 $CONTAINER 未运行，auth 文件已保存，下次启动自动加载"
 fi
@@ -231,6 +241,6 @@ echo "  登录完成！"
 echo "  站点: $(site_label "$SITE")"
 echo "  UID: $USER_ID"
 echo "  Nickname: ${NICKNAME:-（未获取到）}"
-echo "  Token: ${TOKEN:0:30}..."
+echo "  Token: ********（长度 ${#TOKEN}）"
 echo "  有效期: $(date -d "@$EXPIRES_AT" '+%Y-%m-%d %H:%M' 2>/dev/null || echo "$EXPIRES_AT")"
 echo "============================================================"

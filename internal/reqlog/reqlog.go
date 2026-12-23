@@ -179,7 +179,12 @@ type Recorder struct {
 	succeeded   int64
 	httpSuccess int64
 	durationSum int64
-	recent      []Event
+	// recent 是定长环形缓冲（最近 recentLimit 条，最新在 recentNext-1）。
+	// 旧实现每条请求都 append([]Event{e}, r.recent...) 整份复制一遍：开
+	// request_archive_context 时每条带 16KB Context → 每请求复制 ~1.6MB。
+	recent      [recentLimit]Event
+	recentNext  int // 下一次写入的位置
+	recentCount int // 已存条数（<= recentLimit）
 	archive     *archiveWriter
 }
 
@@ -191,7 +196,7 @@ func New(cfg Config) *Recorder {
 	if cfg.QueueSize <= 0 {
 		cfg.QueueSize = defaultQueue
 	}
-	r := &Recorder{started: time.Now(), recent: make([]Event, 0, recentLimit)}
+	r := &Recorder{started: time.Now()}
 	r.archive = newArchiveWriter(cfg)
 	return r
 }
@@ -233,9 +238,11 @@ func (r *Recorder) Record(e Event) {
 		r.httpSuccess++
 	}
 	r.durationSum += e.DurationMs
-	r.recent = append([]Event{e}, r.recent...)
-	if len(r.recent) > recentLimit {
-		r.recent = r.recent[:recentLimit]
+	// 环形缓冲：O(1) 覆盖最旧一条，不复制整个切片（Snapshot 时才倒序拷贝）。
+	r.recent[r.recentNext] = e
+	r.recentNext = (r.recentNext + 1) % recentLimit
+	if r.recentCount < recentLimit {
+		r.recentCount++
 	}
 	r.mu.Unlock()
 	if r.archive != nil {
@@ -249,12 +256,17 @@ func (r *Recorder) Snapshot() Snapshot {
 		return Snapshot{}
 	}
 	r.mu.Lock()
+	// 最新在前（与旧的 prepend 语义一致）：从写指针往回取。
+	recent := make([]Event, r.recentCount)
+	for i := 0; i < r.recentCount; i++ {
+		recent[i] = r.recent[(r.recentNext-1-i+recentLimit)%recentLimit]
+	}
 	s := Snapshot{
 		StartedAt: r.started,
 		Completed: r.completed,
 		InFlight:  r.inFlight,
 		Succeeded: r.succeeded,
-		Recent:    append([]Event(nil), r.recent...),
+		Recent:    recent,
 	}
 	if r.completed > 0 {
 		s.Failed = r.completed - r.succeeded

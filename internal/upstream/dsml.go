@@ -45,6 +45,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/justin0406/workbuddy2api-hub/internal/jsonscan"
 )
 
 // markupPipe 是模型原生工具调用标记的分隔符：两个全角竖线 U+FF5C。
@@ -457,6 +459,11 @@ func parseMarkupParams(body string) (string, bool) {
 // 两个来源都为空 → 返回 nil，由调用方决定是否启用弱判定（见 NewMarkupRepair）。
 // 解析失败按空处理（不编造名单）。
 func ToolNameAllowlist(body []byte) map[string]bool {
+	// 快路径：零分配的形态扫描（jsonscan），与下方整树解析逐语义等价；
+	// 扫描器拿不准（大小写变体 / 重复键 / 转义键 / 坏形态）时 ok=false 回落整树解析。
+	if names, ok := jsonscan.ToolNames(body); ok {
+		return names
+	}
 	var req struct {
 		Tools []struct {
 			Name     string `json:"name"`

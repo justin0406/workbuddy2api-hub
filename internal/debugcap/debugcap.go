@@ -19,12 +19,14 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 var (
 	mu       sync.Mutex
 	lines    = map[string]int{}
 	wrote    int64
+	dropped  int64
 	disabled atomic.Bool
 )
 
@@ -63,12 +65,21 @@ func Capture(tag string, rec any) {
 		return
 	}
 	if len(raw) > maxLineBytes {
-		raw = raw[:maxLineBytes]
+		// 不能 raw[:maxLineBytes] 直接截断：那会写出**非法 JSON** 行（读取侧解不回来，
+		// 等于白抓）。改为只截短顶层字符串字段、重新序列化；截不出合法行就整行丢弃并计数。
+		shrunk, ok := shrinkRecord(rec, maxLineBytes)
+		if !ok {
+			dropped++
+			return
+		}
+		raw = shrunk
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	// 取证内容含模型输出正文：目录 0700、文件 0600（同机其他用户不可读）。
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return
 	}
-	f, err := os.OpenFile(filepath.Join(dir, tag+".jsonl"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	_ = os.Chmod(dir, 0o700) // 目录可能是既有的 0755，MkdirAll 不会收紧它
+	f, err := os.OpenFile(filepath.Join(dir, tag+".jsonl"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return
 	}
@@ -78,6 +89,56 @@ func Capture(tag string, rec any) {
 	}
 	lines[tag]++
 	wrote++
+}
+
+// shrinkRecord 把记录里的顶层字符串字段截短，使整行落回 max 字节以内。
+// 返回 (合法 JSON 行, true)；不是 map、或截短后仍超限 → (nil, false)，调用方丢弃并计数。
+func shrinkRecord(rec any, max int) ([]byte, bool) {
+	m, ok := rec.(map[string]any)
+	if !ok {
+		return nil, false
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	const suffix = "…[truncated]"
+	for i := 0; i < 4; i++ {
+		raw, err := json.Marshal(out)
+		if err != nil {
+			return nil, false
+		}
+		if len(raw) <= max {
+			return raw, true
+		}
+		over := len(raw) - max
+		longest, longestKey := "", ""
+		for k, v := range out {
+			if s, isStr := v.(string); isStr && len(s) > len(longest) {
+				longest, longestKey = s, k
+			}
+		}
+		if longestKey == "" {
+			return nil, false
+		}
+		cut := len(longest) - (over + 128)
+		if cut < 0 {
+			cut = 0
+		}
+		if cut >= len(longest) {
+			return nil, false
+		}
+		out[longestKey] = truncateUTF8(longest[:cut]) + suffix
+	}
+	return nil, false
+}
+
+// truncateUTF8 把截断点回退到合法 UTF-8 边界（避免把多字节字符劈成两半）。
+func truncateUTF8(s string) string {
+	for len(s) > 0 && !utf8.ValidString(s) {
+		s = s[:len(s)-1]
+	}
+	return s
 }
 
 // dirBytes 目录总大小（只看一层，够用了：所有文件都直接写在该目录下）。
@@ -98,12 +159,16 @@ func dirBytes(dir string) int64 {
 // Wrote 返回已写行数（测试与日志用）。
 func Wrote() int64 { return atomic.LoadInt64(&wrote) }
 
+// Dropped 返回因「超长且截不出合法行」而丢弃的行数（测试与日志用）。
+func Dropped() int64 { return atomic.LoadInt64(&dropped) }
+
 // Reset 清空计数与熔断（仅测试用）。
 func Reset() {
 	mu.Lock()
 	defer mu.Unlock()
 	lines = map[string]int{}
 	wrote = 0
+	dropped = 0
 	disabled.Store(false)
 }
 

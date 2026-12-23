@@ -85,6 +85,8 @@ func testGatewayReuse(t *testing.T, proxied bool) {
 			t.Fatal(err)
 		}
 		defer m.Close()
+		// 测试用本地 httptest 作健康 URL：白名单的测试豁免（生产不设这个环境变量）。
+		t.Setenv("WB2A_PROXY_HEALTH_HOSTS", "health.invalid,127.0.0.1,localhost")
 		settings := proxypool.DefaultSettings()
 		settings.URL = srv.URL + "/health"
 		if err := m.Configure(settings); err != nil {

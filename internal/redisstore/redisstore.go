@@ -25,6 +25,17 @@ const keyTTL = 7 * 24 * time.Hour
 // 无信号量限制，高写入速率下可瞬时堆积）。超过的排队不丢弃——写语义不变（见 goWrite）。
 const writeConcurrencyLimit = 8
 
+// bindFlushInterval 绑定队列的批量 flush 间隔：攒一小批用 pipeline 一次往返发出。
+// Upstash 走公网 TLS（RTT 50~300ms），逐条一个 goroutine + 一个往返既慢又无界。
+const bindFlushInterval = 200 * time.Millisecond
+
+// bindOp 一次绑定写操作（set 或 del）。
+type bindOp struct {
+	del bool
+	uid string
+	ttl time.Duration
+}
+
 // Store 只放本期需要的方法。上下文由实现内部构造（读操作配短超时，写操作 fire-and-forget）。
 type Store interface {
 	// SetBind 异步镜像粘性会话绑定（key→uid），带 TTL。
@@ -79,9 +90,10 @@ func New(url, token string) Store {
 	}
 	log.Printf("[redisstore] upstash 已连接 (addr=%s)", opt.Addr)
 	return &Upstash{
-		client: client,
-		sem:    make(chan struct{}, writeConcurrencyLimit),
-		done:   make(chan struct{}),
+		client:   client,
+		sem:      make(chan struct{}, writeConcurrencyLimit),
+		done:     make(chan struct{}),
+		bindWake: make(chan struct{}, 1),
 	}
 }
 
@@ -123,6 +135,18 @@ type Upstash struct {
 	submitMu sync.Mutex
 	// wg 已提交未完成的写（Close 排空用）。
 	wg sync.WaitGroup
+
+	// 绑定写的「按 key 合并队列 + 单 goroutine 批量 flush」：
+	//   - 同一个 key 只留**最后一次**操作 —— 天然有序，DelBind 不可能先于 SetBind 到
+	//     （旧实现每个写一个 goroutine + sem 排队，同 key 的 Set/Del 没有任何顺序保证，
+	//     Del 先到会让重启后粘性恢复到死号）；
+	//   - 无界排队消失：队列按 key 去重，flush 用 pipeline 一次往返发一批；
+	//   - bindWG 记已入队未 flush 的条数，Close 排空用。
+	bindMu      sync.Mutex
+	bindPending map[string]bindOp
+	bindWake    chan struct{}
+	bindWG      sync.WaitGroup
+	flusherOnce sync.Once
 }
 
 // goWrite 以 fire-and-forget 方式执行 fn：写槽（sem）有界并发，Close 前提交的写
@@ -153,12 +177,91 @@ func (u *Upstash) goWrite(fn func()) {
 	}()
 }
 
+// enqueueBind 入队一次绑定写：同 key 只留最后一次操作。
+func (u *Upstash) enqueueBind(key string, op bindOp) {
+	u.closeOnceGuard()
+	u.submitMu.Lock()
+	select {
+	case <-u.done:
+		u.submitMu.Unlock()
+		return // 关停后提交的写直接丢弃
+	default:
+	}
+	u.bindWG.Add(1)
+	u.bindMu.Lock()
+	if u.bindPending == nil {
+		u.bindPending = make(map[string]bindOp)
+	}
+	if _, merged := u.bindPending[key]; merged {
+		u.bindWG.Done() // 被合并掉的旧操作：不再单独 flush，计数就地结清
+	}
+	u.bindPending[key] = op
+	u.bindMu.Unlock()
+	u.submitMu.Unlock()
+	u.flusherOnce.Do(func() { go u.bindFlusher() })
+	select {
+	case u.bindWake <- struct{}{}:
+	default: // 已有唤醒在途：下一次 flush 会带上这条
+	}
+}
+
+// bindFlusher 单 goroutine 批量 flush：定时 + 被唤醒时各 flush 一次，停机时把队列写完再退出。
+func (u *Upstash) bindFlusher() {
+	ticker := time.NewTicker(bindFlushInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-u.done:
+			u.flushBinds()
+			return
+		case <-u.bindWake:
+			u.flushBinds()
+		case <-ticker.C:
+			u.flushBinds()
+		}
+	}
+}
+
+// flushBinds 取走整批待写操作，用 pipeline 一次往返发出。
+func (u *Upstash) flushBinds() {
+	u.bindMu.Lock()
+	if len(u.bindPending) == 0 {
+		u.bindMu.Unlock()
+		return
+	}
+	ops := u.bindPending
+	u.bindPending = make(map[string]bindOp)
+	u.bindMu.Unlock()
+
+	if u.client != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		pipe := u.client.Pipeline()
+		for key, op := range ops {
+			if op.del {
+				pipe.Del(ctx, bindKey(key))
+			} else {
+				pipe.Set(ctx, bindKey(key), op.uid, op.ttl)
+			}
+		}
+		if _, err := pipe.Exec(ctx); err != nil {
+			log.Printf("[redisstore] debug: 绑定批量写入失败（%d 条）: %v", len(ops), err)
+		}
+		cancel()
+	}
+	for range ops {
+		u.bindWG.Done()
+	}
+}
+
 // closeOnceGuard 防零值 Upstash（未经 New 构造）在 goWrite/Close 上 nil-map 式崩溃：
 // sem/done 为 nil 时补建（cap=1）。仅测试会走到该路径。
 func (u *Upstash) closeOnceGuard() {
 	if u.sem == nil || u.done == nil {
 		u.sem = make(chan struct{}, 1)
 		u.done = make(chan struct{})
+	}
+	if u.bindWake == nil {
+		u.bindWake = make(chan struct{}, 1)
 	}
 }
 
@@ -174,7 +277,7 @@ func (u *Upstash) Close() error {
 	u.closeOnce.Do(func() { close(u.done) })
 	u.submitMu.Unlock()
 	done := make(chan struct{})
-	go func() { u.wg.Wait(); close(done) }()
+	go func() { u.wg.Wait(); u.bindWG.Wait(); close(done) }()
 	select {
 	case <-done:
 	case <-time.After(10 * time.Second):
@@ -194,29 +297,17 @@ func (u *Upstash) closeClient() error {
 
 func bindKey(key string) string { return bindPrefix + key }
 
-// SetBind 异步镜像粘性会话绑定。
+// SetBind 异步镜像粘性会话绑定（入队；同 key 只留最后一次操作）。
 func (u *Upstash) SetBind(key, uid string, ttl time.Duration) {
 	if ttl <= 0 {
 		ttl = keyTTL
 	}
-	u.goWrite(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := u.client.Set(ctx, bindKey(key), uid, ttl).Err(); err != nil {
-			log.Printf("[redisstore] debug: SetBind %s: %v", key, err)
-		}
-	})
+	u.enqueueBind(key, bindOp{uid: uid, ttl: ttl})
 }
 
-// DelBind 异步删除粘性会话绑定。
+// DelBind 异步删除粘性会话绑定（入队；同 key 只留最后一次操作）。
 func (u *Upstash) DelBind(key string) {
-	u.goWrite(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := u.client.Del(ctx, bindKey(key)).Err(); err != nil {
-			log.Printf("[redisstore] debug: DelBind %s: %v", key, err)
-		}
-	})
+	u.enqueueBind(key, bindOp{del: true})
 }
 
 // SaveState 异步写池状态 JSON 快照。

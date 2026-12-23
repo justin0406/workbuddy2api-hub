@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 FROM golang:1.26.10-alpine AS build
 # Go module 代理：默认官方源（境外/CI 不多绕一跳）；境内或镜像环境用
 # --build-arg 覆盖，容器内直连 proxy.golang.org 在境内会长时间卡住：
@@ -7,12 +8,16 @@ FROM golang:1.26.10-alpine AS build
 ARG GOPROXY=https://proxy.golang.org,direct
 ENV GOPROXY=${GOPROXY}
 WORKDIR /src
-COPY go.mod ./
-RUN go mod download
+COPY go.mod go.sum ./
+# 模块与编译缓存挂载为 BuildKit cache：任何源码改动都不再让 4 个二进制的依赖下载/
+# 编译层全量失效（cache 不进镜像层，CI 与本地都受益）。需要 BuildKit（docker buildx
+# / DOCKER_BUILDKIT=1，Docker 23+ 默认开启）。
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . .
 ARG APP_VERSION=dev
 # 一次编译全部二进制（工具进镜像，容器内可直接跑脚本）。全部 -trimpath -s -w。
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.appVersion=${APP_VERSION}" -o /out/wb2api ./cmd/server \
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.appVersion=${APP_VERSION}" -o /out/wb2api ./cmd/server \
  && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/signin_bin ./cmd/signin \
  && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/login ./cmd/login \
  && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/credit ./cmd/credit

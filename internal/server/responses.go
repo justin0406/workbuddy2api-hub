@@ -2307,7 +2307,11 @@ const (
 	// responsesStoreMaxEntries / responsesStoreMaxBytes 进程内档案上限（双闸：条目数
 	// + 总字节），防止长跑 agent 的会话把内存顶穿。
 	responsesStoreMaxEntries = 512
-	responsesStoreMaxBytes   = 64 << 20
+	// responsesStoreMaxBytes 进程内档案总字节缺省上限。旧值 64MiB 是按「内存宽裕」
+	// 定的，对 407MB 的小机器偏大（这一份只是 24h TTL 的会话回放缓存，丢了客户端
+	// 下一轮自己会重发）。缺省收紧到 16MiB；需要旧行为可配
+	// server.responses_store_max_bytes（1–64 MiB）。
+	responsesStoreMaxBytes = 16 << 20
 	// responsesStoredMaxBytes 单条档案上限：input+response 超过就不落库（打 WARN）。
 	// 落一条几十 MB 的对话没有意义，GET 也只会把网关的内存再放大一份。
 	responsesStoredMaxBytes = 4 << 20
@@ -2355,11 +2359,17 @@ type responsesStore struct {
 	now        func() time.Time
 }
 
-func newResponsesStore() *responsesStore {
+func newResponsesStore() *responsesStore { return newResponsesStoreSized(0) }
+
+// newResponsesStoreSized 按配置建表；maxBytes<=0 用缺省上限。
+func newResponsesStoreSized(maxBytes int64) *responsesStore {
+	if maxBytes <= 0 {
+		maxBytes = responsesStoreMaxBytes
+	}
 	return &responsesStore{
 		byID:       map[string]*storedResponse{},
 		maxEntries: responsesStoreMaxEntries,
-		maxBytes:   responsesStoreMaxBytes,
+		maxBytes:   int(maxBytes),
 		now:        time.Now,
 	}
 }

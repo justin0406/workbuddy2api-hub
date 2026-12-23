@@ -127,6 +127,14 @@ type Scheduler struct {
 	// stampMu 串行化补跑标记文件的读写（见 runstamps.go）。
 	stampMu sync.Mutex
 
+	// balanceRunning 余额刷新单飞闸：后台 ticker / 面板手动两路同时进来时只跑一路
+	// （旧实现无重入保护：两次全量刷新会把上游余额接口的请求量直接翻倍）。
+	balanceRunning atomic.Bool
+	// balanceSemOnce/balanceFetchSem 余额查询的全局并发上限（账号数）。
+	// 签到内联的那一路也走同一把信号量 —— 三路叠加时不会把余额接口打成并发风暴。
+	balanceSemOnce  sync.Once
+	balanceFetchSem chan struct{}
+
 	// retryMu/retryPending 正在延后补签的账号（checkin_retry.go）：手动与排程签到各自排补签时去重。
 	retryMu      sync.Mutex
 	retryPending map[string]bool
@@ -589,8 +597,7 @@ func (s *Scheduler) Run(ctx context.Context) {
 		if !sleepCtx(ctx, wakeupGraceDelay) {
 			return // 开机瞬间网络/DNS 可能未就绪（同 issue #152 的宽限口径）
 		}
-		s.runBatch(ctx, missed)
-		s.markRan(missed, cst.Now())
+		s.markRan(s.runBatch(ctx, missed), cst.Now())
 	}
 	for {
 		next, kinds := s.nextWake(cst.Now())
@@ -620,7 +627,11 @@ func (s *Scheduler) Run(ctx context.Context) {
 			// 多号 × 间隔 ≈ 数分钟睡眠）不再阻塞同槽其他任务族；返回前等全部
 			// 任务收尾（下一轮 nextWake 照旧从"现在"起算，多轮重叠的风险与
 			// 串行版相同——nextWake 只挑现在之后的时点）。
-			s.runBatch(ctx, kinds)
+			//
+			// 正常到点这一批也必须盖「今天已跑」的章：旧实现只有启动补跑分支调
+			// markRan，正常 runBatch 后不写 —— 于是每次发版/崩溃重启，missedToday
+			// 都判「今天的时点全过了、还没跑」，把全池签到/活跃/保活再打一轮。
+			s.markRan(s.runBatch(ctx, kinds), cst.Now())
 		}
 	}
 }
@@ -636,14 +647,19 @@ var spreadRunning [6]atomic.Bool
 //
 // 账号摊开启用时不等待：一批可能持续到下一个时点，等它等于让后面所有时点排队漏跑
 // （Run() 只挑现在之后的时点，过了就是漏掉，不是延迟）。收尾靠 spreadRunning。
-func (s *Scheduler) runBatch(ctx context.Context, kinds []taskKind) {
+//
+// 返回**真正派发出去**的任务族（摊开时上一批未收尾而被跳过的不算）：调用方据此
+// 盖「今天已跑」的章，没跑过的不许盖 —— 否则重启后连那一次补跑也被吞掉。
+func (s *Scheduler) runBatch(ctx context.Context, kinds []taskKind) []taskKind {
 	spread := s.spreadEnabled()
 	var wg sync.WaitGroup
+	dispatched := make([]taskKind, 0, len(kinds))
 	for _, k := range kinds {
 		if spread && !spreadRunning[k].CompareAndSwap(false, true) {
 			log.Printf("spread: %s 上一批尚未收尾，跳过本时点", k)
 			continue
 		}
+		dispatched = append(dispatched, k)
 		wg.Add(1)
 		go func(k taskKind) {
 			defer wg.Done()
@@ -667,6 +683,7 @@ func (s *Scheduler) runBatch(ctx context.Context, kinds []taskKind) {
 	if !spread {
 		wg.Wait()
 	}
+	return dispatched
 }
 
 // spreadEnabled 账号摊开是否启用（窗口 > 0）。
@@ -750,7 +767,12 @@ func (s *Scheduler) runCheckin(ctx context.Context, spread bool) {
 		}
 		// 分桶查余额：配置窗口内的积分单独标记，同时记录最早未来到期批次与
 		// 按自然日聚合的全部批次（首页快照与明细共用同一口径）。
+		// 与后台/手动余额刷新共用同一把并发信号量（三路叠加不打爆余额接口）。
+		if !s.acquireBalanceSlot(ctx) {
+			return // ctx 取消
+		}
 		remain, total, expiring, earliestAt, earliestRemaining, buckets, err := s.cfg.Upstream.UserResourceSnapshot(a, expiringSoon)
+		s.releaseBalanceSlot()
 		if err != nil {
 			log.Printf("WARN: user-resource %s: %v", logfmt.Label(st.UID, st.Nickname), err)
 			continue
@@ -942,6 +964,22 @@ func poolExpiryBuckets(in []upstream.ExpiryBucket) []pool.ExpiryBucket {
 	return out
 }
 
+// balanceFetchConcurrency 余额查询的全局并发上限（账号数）。
+const balanceFetchConcurrency = 8
+
+// acquireBalanceSlot 取一个余额查询名额；ctx 取消返回 false（排队可取消）。
+func (s *Scheduler) acquireBalanceSlot(ctx context.Context) bool {
+	s.balanceSemOnce.Do(func() { s.balanceFetchSem = make(chan struct{}, balanceFetchConcurrency) })
+	select {
+	case s.balanceFetchSem <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (s *Scheduler) releaseBalanceSlot() { <-s.balanceFetchSem }
+
 // RunBalanceRefreshNow 并发查询余额并更新池内 credits。
 // 账号范围：默认跳过禁用账号；schedule.include_disabled_in_tasks 打开时一并刷新
 // （轮换用法下据此判断下一个该启用谁）。注意 ReenableIfCredits 对 disabled 是
@@ -949,7 +987,16 @@ func poolExpiryBuckets(in []upstream.ExpiryBucket) []pool.ExpiryBucket {
 // 解冻语义与签到一致（ReenableIfCredits：余额 > 0 的冷却账号自动解冻），
 // 但不做签到、不刷新 token——只让"积分"这个观测量保持新鲜。
 // 供两类入口复用：后台周期任务（StartBalanceRefresh）与面板手动全量刷新。
-func (s *Scheduler) RunBalanceRefreshNow() {
+func (s *Scheduler) RunBalanceRefreshNow() { s.RunBalanceRefresh(context.Background()) }
+
+// RunBalanceRefresh 带 ctx 的余额刷新：单飞（占用即返回并记日志）+ 全局并发上限
+// + 错峰等待/名额排队都可取消。ctx 取消即收手，不等睡满。
+func (s *Scheduler) RunBalanceRefresh(ctx context.Context) {
+	if !s.balanceRunning.CompareAndSwap(false, true) {
+		log.Printf("scheduler: 余额刷新已在进行中，跳过本轮（单飞）")
+		return
+	}
+	defer s.balanceRunning.Store(false)
 	var wg sync.WaitGroup
 	expiringSoon := s.ExpiringSoonWindow()
 	includeDisabled := s.includeDisabledInTasks()
@@ -970,10 +1017,14 @@ func (s *Scheduler) RunBalanceRefreshNow() {
 		wg.Add(1)
 		go func(a *auth.Auth, uid string, wait time.Duration) {
 			defer wg.Done()
-			if wait > 0 && !sleepCtx(context.Background(), wait) {
+			if wait > 0 && !sleepCtx(ctx, wait) {
 				return
 			}
+			if !s.acquireBalanceSlot(ctx) {
+				return // ctx 取消：不再排队打上游
+			}
 			remain, total, expiring, earliestAt, earliestRemaining, buckets, err := s.cfg.Upstream.UserResourceSnapshot(a, expiringSoon)
+			s.releaseBalanceSlot()
 			if err != nil {
 				log.Printf("WARN: balance %s: %v", logfmt.Label(uid, a.Nickname), err)
 				s.noteBalanceAuthFailure(a, uid, err)
@@ -1049,7 +1100,7 @@ func (s *Scheduler) StartBalanceRefresh(ctx context.Context, interval time.Durat
 		// 启动即刷一轮：进程重启（含升级到带按日批次的版本）后旧 state 可能没有
 		// credits_expiry_buckets；不等第一个 ticker，首页快照就能拿到与明细
 		// 同口径的完整数据，避免升级后前 5 分钟仍显示旧口径。
-		s.RunBalanceRefreshNow()
+		s.RunBalanceRefresh(ctx)
 		var logged time.Duration
 		for {
 			cur := time.Duration(s.balanceInterval.Load())
@@ -1080,7 +1131,7 @@ func (s *Scheduler) StartBalanceRefresh(ctx context.Context, interval time.Durat
 			case <-s.rearmBalance:
 				timer.Stop() // 间隔已变：立刻按新值重算
 			case <-timer.C:
-				s.RunBalanceRefreshNow()
+				s.RunBalanceRefresh(ctx)
 			}
 		}
 	}()

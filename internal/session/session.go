@@ -36,6 +36,18 @@ import (
 type entry struct {
 	uids       []string
 	lastActive time.Time
+	// lastMirror 上次把这条绑定镜像进 Redis 的时刻（节流用，见 touchMirrorInterval）。
+	lastMirror time.Time
+}
+
+// touchMirrorInterval 绑定镜像的最小间隔：绑定值没变时，Redis 里的 TTL 只需要
+// 「定期续」，不需要每个请求续一次。旧实现快路径每请求一次 SetBind（公网 TLS，
+// RTT 50~300ms，fire-and-forget goroutine + 排队），把 Redis 写放大到与 QPS 同阶。
+const touchMirrorInterval = 30 * time.Second
+
+// shouldMirror 报告这条绑定现在该不该镜像（值未变时的定期续期）。
+func (e entry) shouldMirror(now time.Time) bool {
+	return e.lastMirror.IsZero() || now.Sub(e.lastMirror) >= touchMirrorInterval
 }
 
 // lead 返回列表首位的 uid（无绑定时空串）。单值语义的调用方（touch 的 CAS 校验、
@@ -77,6 +89,13 @@ type Config struct {
 	// 长度与基数都不可控，没有上限就是一颗内存炸弹。
 	MaxEntries int
 
+	// AvailableSnapshotTTL 可用集合快照的 TTL（0 = 关闭，每次现算，行为与引入前一致）。
+	//
+	// 快路径每请求都要问「lead 在这个模型上可用吗」：旧实现每次分配一个 map + 持 RLock
+	// 全表扫 + 排序。开启后每 TTL 只算一次（建议 200ms~1s）。代价是最多 TTL 的陈旧：
+	// 调用方（handler）拿到 lead 后还会用 PickByUIDForModel 复核，陈旧不会变成错号。
+	AvailableSnapshotTTL time.Duration
+
 	// HistoryDepth 每个会话保留的候选账号数量（MRU 列表长度）。
 	// 0 或负数取默认 3；1 = 退回单值绑定（与引入本字段之前的行为逐字一致）。
 	//
@@ -94,6 +113,53 @@ type Router struct {
 	stop    chan struct{}
 	// lastGC 上次 gcOnce 的时刻（入口惰性 GC 的节流依据）。
 	lastGC time.Time
+	// leadCount 增量维护的 lead 计数（uid → 作为某会话 lead 的条目数）。
+	// 慢路径的「空闲账号」判定用它，不再遍历全部 entries（#P1）。只经
+	// putEntryLocked / delEntryLocked 改，保证与 entries 一致。
+	leadCount map[string]int
+	// availSnap 可用集合的短 TTL 快照（cfg.AvailableSnapshotTTL>0 时启用）。
+	availSnap atomic.Pointer[availSnapshot]
+}
+
+// availSnapshot 某个模型上的可用集合快照。set/slice 都是只读的，调用方不得修改。
+type availSnapshot struct {
+	model string
+	set   map[string]bool
+	slice []string
+	at    time.Time
+}
+
+// putEntryLocked 写入/覆盖一条绑定并同步维护 leadCount。调用方须持写锁。
+func (r *Router) putEntryLocked(key string, e entry) {
+	if old, ok := r.entries[key]; ok {
+		r.decLeadLocked(old.lead())
+	}
+	r.entries[key] = e
+	if l := e.lead(); l != "" {
+		if r.leadCount == nil {
+			r.leadCount = map[string]int{}
+		}
+		r.leadCount[l]++
+	}
+}
+
+// delEntryLocked 删除一条绑定并同步维护 leadCount。调用方须持写锁。
+func (r *Router) delEntryLocked(key string) {
+	if old, ok := r.entries[key]; ok {
+		r.decLeadLocked(old.lead())
+		delete(r.entries, key)
+	}
+}
+
+func (r *Router) decLeadLocked(uid string) {
+	if uid == "" || r.leadCount == nil {
+		return
+	}
+	if n := r.leadCount[uid] - 1; n <= 0 {
+		delete(r.leadCount, uid)
+	} else {
+		r.leadCount[uid] = n
+	}
 }
 
 // DefaultMaxEntries 会话表条数缺省上限。4096 条 ×（MRU 列表 + 时间戳）不到 1MB，
@@ -207,7 +273,7 @@ func (r *Router) LoadFromStore() {
 		if _, exists := r.entries[key]; exists {
 			continue
 		}
-		r.entries[key] = entry{uids: []string{uid}, lastActive: now}
+		r.putEntryLocked(key, entry{uids: []string{uid}, lastActive: now})
 		loaded++
 	}
 	for _, k := range r.evictOldestLocked() {
@@ -269,7 +335,8 @@ func (r *Router) ResolveForModel(key, model string) (string, bool) {
 				continue
 			}
 			promoted := promote(e2.uids, uid)
-			r.entries[key] = entry{uids: promoted, lastActive: now}
+			// lastMirror：这次镜像就是最新一次（否则紧随其后的 touch 会再镜像一遍）。
+			r.putEntryLocked(key, entry{uids: promoted, lastActive: now, lastMirror: now})
 			r.cfg.Store.SetBind(key, promoted[0], r.cfg.TTL)
 			return uid, true
 		}
@@ -281,7 +348,12 @@ func (r *Router) ResolveForModel(key, model string) (string, bool) {
 		fallbackUids = e2.uids
 	}
 
-	uids := r.availableSlice(model)
+	var uids []string
+	if s := r.availableSnapshot(model); s != nil {
+		uids = s.slice // 只读切片：本函数只读不写
+	} else {
+		uids = r.availableSlice(model)
+	}
 	if len(uids) == 0 {
 		return "", false
 	}
@@ -290,15 +362,10 @@ func (r *Router) ResolveForModel(key, model string) (string, bool) {
 	// 只把各会话的 lead 算作"已占用"：候选尾巴上的暖号只是 fallback，不是正在服务
 	// 的号。若按全部候选统计，池小（3~5 个号）时几个会话就让 idle 恒空，新会话全退化
 	// 到全池哈希、重新堆到正在服务暖会话的号上——双段分配就失效了（codex review）。
-	bound := map[string]bool{}
-	for _, v := range r.entries {
-		if lead := v.lead(); lead != "" {
-			bound[lead] = true
-		}
-	}
+	// lead 集合由 leadCount 增量维护（putEntryLocked/delEntryLocked），不再遍历全部 entries。
 	var idle []string
 	for _, u := range uids {
-		if !bound[u] {
+		if r.leadCount[u] == 0 {
 			idle = append(idle, u)
 		}
 	}
@@ -320,7 +387,7 @@ func (r *Router) ResolveForModel(key, model string) (string, bool) {
 	if len(fallbackUids) > 0 {
 		next = r.clampDepth(next)
 	}
-	r.entries[key] = entry{uids: next, lastActive: now}
+	r.putEntryLocked(key, entry{uids: next, lastActive: now, lastMirror: now})
 	// 条数硬上限：插入后按 lastActive 淘汰最旧的（新条目 lastActive 最新，不会被误淘）。
 	for _, k := range r.evictOldestLocked() {
 		r.cfg.Store.DelBind(k)
@@ -345,7 +412,7 @@ func (r *Router) evictOldestLocked() []string {
 		if oldestKey == "" {
 			break
 		}
-		delete(r.entries, oldestKey)
+		r.delEntryLocked(oldestKey)
 		evicted = append(evicted, oldestKey)
 	}
 	return evicted
@@ -411,12 +478,20 @@ func (r *Router) touch(key, uid string, now time.Time) {
 	}
 	// 用当前时刻而不是调用方的 now：now 在 ResolveForModel 入口取，持锁窗口内可能
 	// 比并发 Bind 写入的 lastActive 更早，直接赋值会把时间戳回拨、缩短 TTL（codex review）。
-	if t := time.Now(); t.After(e.lastActive) {
+	t := time.Now()
+	if t.After(e.lastActive) {
 		e.lastActive = t
 	}
-	r.entries[key] = e
+	// 绑定值没变：镜像只是给 Redis 续 TTL，按 touchMirrorInterval 节流（#P1）。
+	mirror := e.shouldMirror(t)
+	if mirror {
+		e.lastMirror = t
+	}
+	r.putEntryLocked(key, e)
 	r.mu.Unlock()
-	r.cfg.Store.SetBind(key, uid, r.cfg.TTL)
+	if mirror {
+		r.cfg.Store.SetBind(key, uid, r.cfg.TTL)
+	}
 }
 
 // Bind 显式把会话 key 绑定到 uid（幂等覆盖旧值），并异步镜像到 redisstore。
@@ -437,9 +512,16 @@ func (r *Router) Bind(key, uid string) {
 	if found && prev.lead() == uid {
 		// 已经是 lead：只滚动时间戳，跳过切片分配 + promote（每请求都会走到这里）。
 		prev.lastActive = now
-		r.entries[key] = prev
+		// 绑定值没变：镜像按 touchMirrorInterval 节流（#P1）。
+		mirror := prev.shouldMirror(now)
+		if mirror {
+			prev.lastMirror = now
+		}
+		r.putEntryLocked(key, prev)
 		r.mu.Unlock()
-		r.cfg.Store.SetBind(key, uid, r.cfg.TTL)
+		if mirror {
+			r.cfg.Store.SetBind(key, uid, r.cfg.TTL)
+		}
 		return
 	}
 	var uids []string
@@ -451,7 +533,7 @@ func (r *Router) Bind(key, uid string) {
 	} else {
 		uids = []string{uid}
 	}
-	r.entries[key] = entry{uids: uids, lastActive: now}
+	r.putEntryLocked(key, entry{uids: uids, lastActive: now, lastMirror: now})
 	for _, k := range r.evictOldestLocked() {
 		r.cfg.Store.DelBind(k)
 	}
@@ -494,7 +576,7 @@ func (r *Router) Demote(key, uid string) bool {
 	if len(e.uids) <= 1 {
 		// 唯一候选：保留（删了下次也是哈希到它附近），只刷新时间戳。
 		e.lastActive = now
-		r.entries[key] = e
+		r.putEntryLocked(key, e)
 		lead := e.lead()
 		r.mu.Unlock()
 		r.cfg.Store.SetBind(key, lead, r.cfg.TTL)
@@ -505,7 +587,8 @@ func (r *Router) Demote(key, uid string) bool {
 		demoted = append(demoted, u)
 	}
 	demoted = append(demoted, uid)
-	r.entries[key] = entry{uids: demoted, lastActive: now}
+	// mirror 为假时不记 lastMirror：下一个 touch 会立刻补一次镜像。
+	r.putEntryLocked(key, entry{uids: demoted, lastActive: now, lastMirror: now})
 	lead := demoted[0]
 	// 新首位此刻如果本身也不可用（典型：两个暖号同时进软冷却），就别把它镜像成
 	// "该用的号"——否则 Redis 里存着一个死号，且下一个请求的 Resolve 又会把真正的
@@ -517,6 +600,11 @@ func (r *Router) Demote(key, uid string) bool {
 		if !avail[lead] {
 			mirror = false
 		}
+	}
+	if !mirror {
+		e := r.entries[key]
+		e.lastMirror = time.Time{}
+		r.putEntryLocked(key, e)
 	}
 	r.mu.Unlock()
 	if mirror {
@@ -535,7 +623,7 @@ func (r *Router) Unbind(key string) bool {
 	r.mu.Lock()
 	_, found := r.entries[key]
 	if found {
-		delete(r.entries, key)
+		r.delEntryLocked(key)
 	}
 	r.mu.Unlock()
 	if found {
@@ -562,7 +650,7 @@ func (r *Router) gcOnce(now time.Time) int {
 		}
 	}
 	for _, key := range expiredKeys {
-		delete(r.entries, key)
+		r.delEntryLocked(key)
 	}
 	r.mu.Unlock()
 	for _, key := range expiredKeys {
@@ -572,13 +660,37 @@ func (r *Router) gcOnce(now time.Time) int {
 }
 
 // availableSet 把 AvailableForModel(model) 的有序列表转集合（快路径命中校验用）。
+//
+// cfg.AvailableSnapshotTTL>0 时返回短 TTL 快照里的**只读**集合（调用方不得修改）。
 func (r *Router) availableSet(model string) map[string]bool {
+	if s := r.availableSnapshot(model); s != nil {
+		return s.set
+	}
 	uids := r.availableSlice(model)
 	set := make(map[string]bool, len(uids))
 	for _, u := range uids {
 		set[u] = true
 	}
 	return set
+}
+
+// availableSnapshot 取（或重建）该模型的可用集合快照；未启用快照时返回 nil。
+func (r *Router) availableSnapshot(model string) *availSnapshot {
+	ttl := r.cfg.AvailableSnapshotTTL
+	if ttl <= 0 {
+		return nil
+	}
+	if s := r.availSnap.Load(); s != nil && s.model == model && time.Since(s.at) < ttl {
+		return s
+	}
+	uids := r.availableSlice(model)
+	set := make(map[string]bool, len(uids))
+	for _, u := range uids {
+		set[u] = true
+	}
+	s := &availSnapshot{model: model, set: set, slice: uids, at: time.Now()}
+	r.availSnap.Store(s)
+	return s
 }
 
 // availableSlice 安全调用 AvailableForModel；未注入时回落 Available（nil 视空池）。

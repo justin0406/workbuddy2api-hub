@@ -271,6 +271,10 @@ func main() {
 			// realm 感知闭包：带前缀模型名按 realm 过滤可用账号（跨 realm 不泄漏）；
 			// 裸名走 cn（现状零回归）。闭包内部 resolveModel 剥前缀，再按 realm 过滤。
 			AvailableForModel: realmAwareAvailableForModel(p),
+			// 可用集合短 TTL 快照：快路径每请求都要问「lead 在这个模型上可用吗」，
+			// 旧实现每次分配 map + 持 RLock 全表扫 + 排序。500ms 快照把这件事压到
+			// 每秒两次；陈旧最多 500ms，handler 侧 PickByUIDForModel 会再复核一次。
+			AvailableSnapshotTTL: 500 * time.Millisecond,
 		})
 		sessRouter.LoadFromStore() // 启动时从 Redis 恢复粘性（读操作仅此处）
 		sessRouter.StartGC()
@@ -414,6 +418,8 @@ func main() {
 	up.DeviceTokenFile = cfg.Upstream.DeviceTokenFile
 	up.DumpDir = cfg.Upstream.DumpDir
 	up.DumpRequestMax = cfg.Upstream.DumpMaxBytes
+	up.DumpDirMaxBytes = cfg.Upstream.DumpDirMaxBytes
+	up.DumpSample = cfg.Upstream.DumpSample
 	up.PassthroughIP = cfg.Upstream.PassthroughIP
 	// global realm 路由（config global 段）：上游侧开关（第一道闸）+ base 覆盖；
 	// auth 侧开关（auth.SetGlobalEnabled）是第二道闸，两者同 config global.enabled。
@@ -850,10 +856,11 @@ func main() {
 		BurstCreditLimit: cfg.Budget.BurstCreditLimit,
 		CacheLowRate:     cfg.Budget.CacheLowRate,
 		// 入站请求体 OOM 护栏 + 11140 连坐暂停（两处都只在启动时读，改完需重启）。
-		MaxPayloadBytes:       cfg.Server.MaxPayloadBytes,
-		MaxInflightBodyBytes:  cfg.Server.MaxInflightBodyBytes,
-		MaxConcurrentRequests: cfg.Server.MaxConcurrentRequests,
-		RestrictionHold:       time.Duration(cfg.Upstream.RestrictionHoldSeconds) * time.Second,
+		MaxPayloadBytes:        cfg.Server.MaxPayloadBytes,
+		ResponsesStoreMaxBytes: cfg.Server.ResponsesStoreMaxBytes,
+		MaxInflightBodyBytes:   cfg.Server.MaxInflightBodyBytes,
+		MaxConcurrentRequests:  cfg.Server.MaxConcurrentRequests,
+		RestrictionHold:        time.Duration(cfg.Upstream.RestrictionHoldSeconds) * time.Second,
 		// 大请求体图片整形（WB2A_SHAPE_*，默认关闭）：启动时读取，改完需重启。
 		Shape: server.ShapeOptionsFromEnv(),
 		// 等上游首帧期间的 SSE 注释帧间隔（server.head_keepalive，缺省 1.5s）。
@@ -980,7 +987,8 @@ func main() {
 		Handler:           gw,
 		ReadHeaderTimeout: 30 * time.Second,
 		// ReadTimeout 覆盖整个请求读取（含 body 上传）：防慢速 body 拖死连接。
-		// 请求体已无网关侧上限（max_body_mb 移除）。缺省 300s（issue #100：旧固定
+		// 请求体大小上限由 internal/server/bodylimit.go 把关（server.max_payload_bytes，
+		// 缺省 8MiB，超限 413），这里只管时长。缺省 300s（issue #100：旧固定
 		// 60s 会掐掉大上下文/文件块经反代链的慢速上传，客户端收到
 		// 400 "read body: ... i/o timeout"）；server.read_timeout="0" 显式关闭。
 		// 改动需重启进程。

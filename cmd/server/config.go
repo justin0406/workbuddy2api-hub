@@ -151,6 +151,10 @@ type Config struct {
 		// MaxInflightBodyBytes 全局在途请求体字节预算（0 = 自动：4×max_payload_bytes，
 		// 封顶 64MiB）。读到的 body 在整个请求期间都占预算，超预算回 503。改动需重启。
 		MaxInflightBodyBytes int64 `json:"max_inflight_body_bytes"`
+		// ResponsesStoreMaxBytes /v1/responses 进程内档案（24h TTL 的会话回放缓存）
+		// 总字节上限，缺省 16 MiB（16777216）。旧硬编码 64MiB 对 407MB 小机器偏大。
+		// 允许范围 1–64 MiB；改动需重启进程。
+		ResponsesStoreMaxBytes int64 `json:"responses_store_max_bytes"`
 		// MaxConcurrentRequests 全局在途请求数上限（0 = 默认 256）。SSE 写超时之外的
 		// 兜底：慢客户端 / 挂死上游不再无限占 goroutine 与账号在途名额。改动需重启。
 		MaxConcurrentRequests int `json:"max_concurrent_requests"`
@@ -388,6 +392,13 @@ type Config struct {
 		// 长会话把 tools 定义排在几百条 messages 之后，256 KB 常在中途截断，
 		// 排障时看不到工具声明（issue #44 的反馈）。0 = 用默认值。
 		DumpMaxBytes int `json:"dump_max_bytes"`
+		// DumpDirMaxBytes dump 目录总字节配额，0 = 默认 64MiB。旧实现只有单文件
+		// 8MB 上限、没有目录配额：开着开关跑一天就能把磁盘写满。超限后不再开新
+		// 文件（响应照常透传）。
+		DumpDirMaxBytes int64 `json:"dump_dir_max_bytes"`
+		// DumpSample dump 采样率 ∈ (0,1)，0/1 = 全落。长跑排障时按概率落盘，避免
+		// 每条请求都写一份含用户提示词的报文。
+		DumpSample float64 `json:"dump_sample"`
 		// RestrictionHoldSeconds 11140 风控连坐的全池暂停时长（秒），缺省 1800。
 		// 上游把「账号存在异常行为」判在设备/出口上：一个请求顺着换号打下去会把
 		// 一串账号送进风控。命中 11140 网关一律就地停手（不换号）；同一 15 分钟窗
@@ -891,6 +902,7 @@ func Default() *Config {
 	c.Server.ReadTimeout = "300s"
 	c.Server.ShutdownTimeout = "30s"
 	c.Server.MaxPayloadBytes = 8 << 20
+	c.Server.ResponsesStoreMaxBytes = 16 << 20
 	c.Upstream.RestrictionHoldSeconds = 1800
 	c.Panel.Path = "/panel"
 	c.Panel.PackageDetailLimit = 5
@@ -1257,6 +1269,16 @@ func applyEnv(c *Config) {
 	}
 	if v := os.Getenv("WB2A_DUMP_UPSTREAM"); v != "" {
 		c.Upstream.DumpDir = v
+	}
+	if v := os.Getenv("WB2A_DUMP_MAX_BYTES"); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+			c.Upstream.DumpDirMaxBytes = n
+		}
+	}
+	if v := os.Getenv("WB2A_DUMP_SAMPLE"); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 && f <= 1 {
+			c.Upstream.DumpSample = f
+		}
 	}
 	if v := os.Getenv("WB2A_PASSTHROUGH_IP"); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
@@ -1648,6 +1670,14 @@ func (c *Config) normalize() error {
 	}
 	if c.Server.MaxPayloadBytes < 8<<20 || c.Server.MaxPayloadBytes > 512<<20 {
 		return fmt.Errorf("server.max_payload_bytes: %d 超出允许范围 8–512 MiB", c.Server.MaxPayloadBytes)
+	}
+	// Responses 进程内档案上限：0 = 默认 16MiB；越界直接报错（静默钳会让护栏悄悄
+	// 换成另一个数）。
+	if c.Server.ResponsesStoreMaxBytes == 0 {
+		c.Server.ResponsesStoreMaxBytes = 16 << 20
+	}
+	if c.Server.ResponsesStoreMaxBytes < 1<<20 || c.Server.ResponsesStoreMaxBytes > 64<<20 {
+		return fmt.Errorf("server.responses_store_max_bytes: %d 超出允许范围 1–64 MiB", c.Server.ResponsesStoreMaxBytes)
 	}
 	// 全局在途 body 预算：0 = 自动（4×单请求上限，封顶 64MiB）；显式值越界直接报错
 	// （静默钳会让护栏悄悄换成另一个数）。

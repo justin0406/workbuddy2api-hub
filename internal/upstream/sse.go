@@ -1210,8 +1210,9 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 			// 并且整轮对话作废。这里拆成多个对象逐个走常规路径，客户端每秒都在
 			// 解析合法帧，不会看到这个形态。
 			if parts := SplitConcatenatedJSON(payload); len(parts) > 1 {
-				log.Printf("WARN: [upstream] data 帧内含 %d 个 JSON 对象（上游粘帧）→ 拆成独立帧透传，首个 %.120q",
-					len(parts), truncate(parts[0], 120))
+				// 帧原文就是模型输出，缺省只打不可逆摘要（见 logredact.go）。
+				log.Printf("WARN: [upstream] data 帧内含 %d 个 JSON 对象（上游粘帧）→ 拆成独立帧透传，首个 %s",
+					len(parts), textForLog(parts[0], 120))
 				n := 0
 				for _, part := range parts {
 					c, werr := writeFrame(part)
@@ -1225,7 +1226,8 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 			// 非 JSON 帧：原样降级写出，不计数（与修复前一致）。留下 WARN 是因为
 			// 这是「客户端收到非协议帧」的唯一线索，静默透传时线上完全查不到。
 			if looksLikeJSON(payload) {
-				log.Printf("WARN: [upstream] data 帧不是合法 JSON → 原样透传 %.160q", truncate(payload, 160))
+				// 帧原文可能是模型输出/用户数据：缺省只打不可逆摘要（见 logredact.go）。
+				log.Printf("WARN: [upstream] data 帧不是合法 JSON → 原样透传 %s", textForLog(payload, 160))
 			}
 			return 0, writeSSE(payload)
 		}
@@ -1244,7 +1246,8 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 		// code/msg 剥掉，客户端只看到「干净地停止、无任何失败」——如实透出为 error 帧，
 		// 并留一行日志（此前这种帧完全无痕，策略拦截被误记成上游断流）。
 		if code, msg, ok := StreamErrorFrame(obj); ok {
-			log.Printf("WARN: [upstream] 流内失败帧（HTTP 200 内嵌）code=%d msg=%q → 如实透出为 error 帧", code, msg)
+			// msg 是上游原文（可能回显用户内容）：缺省只打不可逆摘要，业务码照打。
+			log.Printf("WARN: [upstream] 流内失败帧（HTTP 200 内嵌）code=%d msg=%s → 如实透出为 error 帧", code, textForLog(msg, 200))
 			errorSent = true
 			if werr := writeRaw(streamErrorPayload(code, msg, payload)); werr != nil {
 				return 0, werr

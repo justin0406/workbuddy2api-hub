@@ -78,6 +78,8 @@ func TestProxyFailureDoesNotReplayAccountRequests(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer manager.Close()
+	// 测试用非上游域作健康 URL：白名单的测试豁免（生产不设这个环境变量）。
+	t.Setenv("WB2A_PROXY_HEALTH_HOSTS", "health.invalid,127.0.0.1,localhost")
 	settings := proxypool.DefaultSettings()
 	settings.URL = "http://health.invalid/health"
 	if err := manager.Configure(settings); err != nil {

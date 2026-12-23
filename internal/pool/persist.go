@@ -101,13 +101,20 @@ func (p *Pool) startFlusher() {
 		for {
 			select {
 			case <-t.C:
+				// 锁内只取字节与序号，写盘（fsync）与 Redis 镜像在锁外做：
+				// 落盘期间不再阻塞全站选号/粘性/记账（#P1）。
 				p.mu.Lock()
-				// 落盘失败 → 把 dirty 置回：变更仍待写，下一 tick 重试（失败日志由
-				// notePersistFail 节流）。此前 dirty 在写盘前就被清掉，一败即永久搁置。
-				if p.dirty.Swap(false) && !p.saveLocked() {
-					p.dirty.Store(true)
+				var job *persistJob
+				if p.dirty.Swap(false) {
+					j := p.marshalStateLocked()
+					job = &j
 				}
 				p.mu.Unlock()
+				// 落盘失败 → 把 dirty 置回：变更仍待写，下一 tick 重试（失败日志由
+				// notePersistFail 节流）。此前 dirty 在写盘前就被清掉，一败即永久搁置。
+				if job != nil && !p.writeState(*job) {
+					p.dirty.Store(true)
+				}
 			case <-stopCh:
 				return
 			}
@@ -116,12 +123,20 @@ func (p *Pool) startFlusher() {
 }
 
 // Flush 同步把内存状态落盘（幂等：无变更不写盘）。供进程退出前调用。
+//
+// 同步语义不变（返回时本次变更已写完或已被更新的写覆盖），但写盘在锁外：
+// 单飞锁 persistMu 保证同一时刻只有一个写盘者。
 func (p *Pool) Flush() {
 	p.mu.Lock()
-	if p.dirty.Swap(false) && !p.saveLocked() {
-		p.dirty.Store(true) // 同上：失败置回，留给下一次 Flush/后台 tick 重试
+	var job *persistJob
+	if p.dirty.Swap(false) {
+		j := p.marshalStateLocked()
+		job = &j
 	}
 	p.mu.Unlock()
+	if job != nil && !p.writeState(*job) {
+		p.dirty.Store(true) // 同上：失败置回，留给下一次 Flush/后台 tick 重试
+	}
 }
 
 // Add 加入账号；已存在则保留原状态、更新凭证（upsert 单账号，不影响其他账号）。
@@ -339,39 +354,77 @@ func (p *Pool) applySnapshotLocked(s snapshot) {
 	p.loadWindowsLocked(s.Windows, time.Now())
 }
 
-// saveLocked 落盘当前状态（调用方须持 p.mu）。返回是否成功：调用方在"先清 dirty
-// 再写盘"的路径上必须依据返回值把 dirty 置回，否则写盘失败后 dirty 已被清掉、磁盘
-// 恢复也不会补写，这段内存变更要等到下一次状态变更才碰巧落盘（进程在此期间退出就丢）。
-func (p *Pool) saveLocked() bool {
+// persistJob 一次落盘任务：锁内取到的字节 + 序号。
+type persistJob struct {
+	seq     uint64 // 锁内自增的写入序号（越大越新）
+	raw     []byte // state.json 字节（nil = 无需写本地）
+	snapRaw []byte // Redis 快照字节（nil = 不镜像）
+	err     error  // 序列化失败原因（nil = 成功）
+}
+
+// marshalStateLocked 锁内只做纯 CPU：序列化 + 取序号。调用方须持 p.mu。
+//
+// 真正的写盘（fsync）与 Redis 镜像在 writeState 里、锁外做 —— 旧实现把
+// MarshalIndent + fsync + 再 marshal 一份 Redis 快照全放在写锁内，落盘期间全部
+// 选号/粘性/记账阻塞（#P1）。
+func (p *Pool) marshalStateLocked() persistJob {
+	job := persistJob{seq: p.persistSeq.Add(1)}
 	if p.stateFp == "" {
-		return true
+		return job
 	}
 	sf := p.stateOverviewLocked()
 	raw, err := json.MarshalIndent(sf, "", "  ")
 	if err != nil {
-		p.notePersistFail(err)
+		job.err = err
+		return job
+	}
+	job.raw = raw
+	if p.store != nil {
+		// 同步镜像一份快照到 Redis（fire-and-forget），与本地 state.json 并存作恢复备份。
+		if snapRaw, serr := json.Marshal(snapshot{stateFile: sf, SavedAt: time.Now()}); serr == nil {
+			job.snapRaw = snapRaw
+		}
+	}
+	return job
+}
+
+// writeState 锁外单飞写盘 + 镜像 Redis。调用方**不得**持 p.mu。
+//
+// 单飞：persistMu 保证同一时刻只有一个写盘者；序号小于已写序号的写直接丢弃
+// （后发先至时不让旧字节覆盖新字节）。返回 false = 本次变更没落盘，调用方应把
+// dirty 置回让 flusher 重试。
+func (p *Pool) writeState(job persistJob) bool {
+	if job.err != nil {
+		p.persistMu.Lock()
+		p.notePersistFail(job.err)
+		p.persistMu.Unlock()
 		return false
+	}
+	if job.raw == nil {
+		return true
+	}
+	p.persistMu.Lock()
+	defer p.persistMu.Unlock()
+	if job.seq < p.persistWritten {
+		return true // 已有更新的写完成：这份是旧字节，丢弃（不算失败）
 	}
 	if dir := filepath.Dir(p.stateFp); dir != "" {
 		_ = os.MkdirAll(dir, 0o755)
 	}
 	// safefile：fsync 后 rename（掉电不会留下全 0 的 state.json），并把上一份
 	// 有效内容留成 .bak —— 读到坏文件时兜底，冷却/停牌状态不至于一次掉电全丢。
-	if err := safefile.WriteKeep(p.stateFp, raw, 0o600); err != nil {
+	if err := safefile.WriteKeep(p.stateFp, job.raw, 0o600); err != nil {
 		p.notePersistFail(err)
 		return false
 	}
+	p.persistWritten = job.seq
 	if p.persistFails > 0 {
 		// 从连续失败中恢复：打一条恢复日志，避免"错误打完却无人知道已恢复"。
 		log.Printf("pool: state.json 落盘恢复（此前连续失败 %d 次）", p.persistFails)
 		p.persistFails = 0
 	}
-	// 同步镜像一份快照到 Redis（fire-and-forget），与本地 state.json 并存作恢复备份。
-	if p.store != nil {
-		snapRaw, err := json.Marshal(snapshot{stateFile: sf, SavedAt: time.Now()})
-		if err == nil {
-			p.store.SaveState(snapRaw)
-		}
+	if job.snapRaw != nil {
+		p.store.SaveState(job.snapRaw)
 	}
 	return true
 }
@@ -379,8 +432,10 @@ func (p *Pool) saveLocked() bool {
 // notePersistFail 记录一次本地 state.json 落盘失败，并按节流规则决定是否打日志：
 // 首败（状态成功→失败）打完整错误、每 persistLogEvery 次连续失败打一条提醒、
 // 其余连续失败静默（flusher 5s 一把，磁盘持续满时不刷屏）。
-// 恢复成功的日志由 saveLocked 在成功路径统一打。与 redisstore 三处异步写的
+// 恢复成功的日志由 writeState 在成功路径统一打。与 redisstore 三处异步写的
 // "失败仅打日志、不向上抛"范式对齐，但落盘失败对运维是盲区，故多一层节流（notification）。
+//
+// 调用方须持 p.persistMu（写盘单飞锁），不再持 p.mu。
 func (p *Pool) notePersistFail(err error) {
 	if p.persistFails == 0 {
 		log.Printf("pool: state.json 落盘失败: %v", err)

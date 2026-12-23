@@ -91,6 +91,12 @@ async function api(path, opts = {}) {
   // status 挂到错误上：调用方靠它区分「可重试的抖动」与「重试无意义的终态」
   // （登录轮询据此决定继续等 OAuth 还是提示重新发起）。
   if (r.status === 401) { openKey(); const e = new Error('密钥无效或未填写'); e.status = 401; throw e; }
+  // 429 = 登录失败限速（服务端已回 Retry-After）。必须与「密钥不正确」区分开：
+  // 继续按密钥错误重试只会让封禁时长翻倍，把自己锁在门外（历史坑）。
+  if (r.status === 429) {
+    const ra = parseInt(r.headers.get('Retry-After') || '', 10);
+    const e = new Error('登录已被限流'); e.status = 429; e.retryAfter = (Number.isFinite(ra) && ra > 0) ? ra : 0; throw e;
+  }
   const d = await r.json().catch(() => ({}));
   if (!r.ok) { const e = new Error(d.error || ('HTTP ' + r.status)); e.status = r.status; throw e; }
   return d;
@@ -462,6 +468,14 @@ function formatRate(rate) {
 
 /* ── 密钥门 ───────────────────────────────────────────────────────── */
 function openKey() { $('keyVeil').classList.add('on'); setTimeout(() => $('keyInput').focus(), 60); }
+// keyErrText 按状态分支给密钥门提示：429 是「已被限流」（带服务端给的 Retry-After），
+// 不是「密钥不正确」——后者会诱导运维继续试，封禁时长翻倍。
+function keyErrText(e) {
+  if (e && e.status === 429) {
+    return '登录已被限流' + (e.retryAfter > 0 ? '，约 ' + e.retryAfter + ' 秒后重试' : '') + '。';
+  }
+  return '密钥不正确，请重试。';
+}
 $('btnKey').onclick = async () => {
   const v = $('keyInput').value.trim();
   if (!v) return;
@@ -471,7 +485,7 @@ $('btnKey').onclick = async () => {
     $('keyErr').hidden = true;
     $('keyVeil').classList.remove('on');
     start();
-  } catch (e) { $('keyErr').hidden = false; }
+  } catch (e) { $('keyErr').textContent = keyErrText(e); $('keyErr').hidden = false; }
 };
 $('keyInput').addEventListener('keydown', e => { if (e.key === 'Enter') $('btnKey').click(); });
 // 输入框包在 <form> 里：不拦 submit 的话回车会触发浏览器原生提交（整页刷新），
