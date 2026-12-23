@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"testing"
 )
 
@@ -66,7 +65,7 @@ process.stdout.write(JSON.stringify({
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
-	out, err := exec.Command(node, f.Name(), filepath.Join("app.js")).Output()
+	out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).Output()
 	if err != nil {
 		t.Fatalf("node: %v", err)
 	}

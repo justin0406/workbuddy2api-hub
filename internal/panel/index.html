@@ -25,7 +25,7 @@
   --ink-2: #94a3b8;
   --ink-3: #64748b;
   /* 余额趋势的账号身份色板（8 槽，槽 0 复用 --accent）。色相与对比度口径见
-     app.js 的 BH_COLORS 注释——那里是判据，这里只管两套主题各给一份值。
+     js/charts.js 的 BH_COLORS 注释——那里是判据，这里只管两套主题各给一份值。
      两套缺一不可：var() 引用未定义变量会静默回落，六条曲线会画成同一个颜色，
      控制台连报错都没有（issue #347）。 */
   --bh-1: #f0e070; --bh-2: #a7fa70; --bh-3: #70fa93; --bh-4: #70e1fa;
@@ -2950,6 +2950,6 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
   </div>
 </div>
 <!-- <<< modellimits-dlg -->
-<script src="app.js"></script>
+<script type="module" src="app.js"></script>
 </body>
 </html>

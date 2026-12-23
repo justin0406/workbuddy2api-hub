@@ -42,7 +42,7 @@ vm.runInContext(src.slice(start, end), ctx);
 	if err := os.WriteFile(path, []byte(script), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := exec.Command(node, path, "app.js").CombinedOutput(); err != nil {
+	if out, err := exec.Command(node, path, panelJSBundlePath(t)).CombinedOutput(); err != nil {
 		t.Fatalf("node test failed: %v\n%s", err, out)
 	}
 }

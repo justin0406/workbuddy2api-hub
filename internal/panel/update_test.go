@@ -157,7 +157,7 @@ vm.runInContext('let updateData = null, updateBusy = false;\n' +
 	if err := os.WriteFile(path, []byte(script), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := exec.Command(node, path, "app.js").CombinedOutput(); err != nil {
+	if out, err := exec.Command(node, path, panelJSBundlePath(t)).CombinedOutput(); err != nil {
 		t.Fatalf("node: %v\n%s", err, out)
 	}
 }

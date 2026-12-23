@@ -3,7 +3,8 @@
 // 签到/保活，以及运行日志环形缓冲（镜像 log 包与 chat 表格日志）。
 //
 // 设计约束：
-//   - 前端 go:embed 单文件（index.html），无任何外部构建依赖，与二进制同体部署；
+//   - 前端 go:embed（index.html + 原生 ES modules：app.js 入口与 js/*.js），
+//     无任何外部构建依赖，与二进制同体部署；
 //   - 鉴权复用网关 api_key（Bearer），与 /v1/* 同一口径；api_key 为空 = 不鉴权
 //     （仅本机/私网使用）。面板 HTML 本身无秘密，可匿名加载，密钥只发给 /panel/api/*；
 //   - 不改写既有池语义：所有运维操作落到 pool 已有入口（Revive/Disable/Remove...），
@@ -340,6 +341,10 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/{$}", p.index)
 	p.mux.HandleFunc("GET /panel/theme.js", p.themeScript)
 	p.mux.HandleFunc("GET /panel/app.js", p.appScript)
+	// 拆分后的 ES modules：按 panelScripts 白名单逐条注册（未知路径直接 404）。
+	for name := range panelScripts {
+		p.mux.HandleFunc("GET /panel/js/"+name, p.moduleScript(name))
+	}
 	p.mux.HandleFunc("GET /panel/api/overview", p.overview)
 	// 账号目录热重载（issue #199）：脚本/编排服务的确定性入口；后台轮询走同一实现。
 	p.mux.HandleFunc("POST /panel/api/accounts/reload", p.reloadAccounts)
@@ -454,6 +459,13 @@ var publicPanelPaths = map[string]struct{}{
 	"/panel/":         {},
 	"/panel/theme.js": {},
 	"/panel/app.js":   {},
+}
+
+// init 把拆分后的 js 模块路径登记为免鉴权静态资源（只登记嵌入白名单里的名字）。
+func init() {
+	for name := range panelScripts {
+		publicPanelPaths["/panel/js/"+name] = struct{}{}
+	}
 }
 
 // ServeHTTP 统一入口：先写安全响应头再分发，保证页面、静态资源、API

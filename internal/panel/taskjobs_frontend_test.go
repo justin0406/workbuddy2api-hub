@@ -78,7 +78,7 @@ const flush = async () => { for(let i=0;i<10;i++) await Promise.resolve(); };
 	if err := os.WriteFile(path, []byte(script), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := exec.Command(node, path, "app.js").CombinedOutput(); err != nil {
+	if out, err := exec.Command(node, path, panelJSBundlePath(t)).CombinedOutput(); err != nil {
 		t.Fatalf("background task UI: %v\n%s", err, out)
 	}
 }

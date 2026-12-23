@@ -79,7 +79,7 @@ process.stdout.write('OK');
 	if err := os.WriteFile(f, []byte(script), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	out, err := exec.Command(node, f, "app.js").CombinedOutput()
+	out, err := exec.Command(node, f, panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("node: %v\n%s", err, out)
 	}

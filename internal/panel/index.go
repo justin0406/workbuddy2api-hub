@@ -3,7 +3,9 @@
 // 资源经 go:embed 打进二进制（随服务部署，无外部构建步骤）：
 //   - index.html  页面骨架
 //   - theme.js    首屏主题预热（<head> 同步加载，早于样式表）
-//   - app.js      全部前端逻辑（独立文件而非内联，为了启用无需 unsafe-inline 的严格 CSP）
+//   - app.js      前端入口（原生 ES module，只负责按原单文件顺序 import js/*.js）
+//   - js/*.js     按视图拆分的原生 ES modules（core/accounts/usage/...），
+//     模块间共享运行时命名空间（globalThis），无构建链、无 npm 依赖
 //
 // 安全头对"面板页面与全部 /panel/api/* 响应"统一生效：CSP 限制脚本只能来自本服务，
 // 禁止被 iframe 嵌套（防点击劫持），禁 MIME 嗅探，并声明不泄露 Referer 出去。
@@ -11,9 +13,12 @@ package panel
 
 import (
 	"crypto/sha256"
+	"embed"
 	_ "embed"
 	"encoding/hex"
+	"io/fs"
 	"net/http"
+	"path"
 	"strings"
 )
 
@@ -25,6 +30,30 @@ var themeJS []byte
 
 //go:embed app.js
 var appJS []byte
+
+//go:embed js
+var panelJSFiles embed.FS
+
+// panelScripts 是 js/*.js 的模块名 → 内容（入口 app.js 单独处理）。
+// 路由只服务这张白名单里的文件：embed 里将来放别的文件也不会被意外暴露。
+var panelScripts = func() map[string][]byte {
+	entries, err := fs.ReadDir(panelJSFiles, "js")
+	if err != nil {
+		panic("panel: 读取嵌入的 js 模块目录失败: " + err.Error())
+	}
+	out := make(map[string][]byte, len(entries))
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".js") {
+			continue
+		}
+		b, err := panelJSFiles.ReadFile(path.Join("js", e.Name()))
+		if err != nil {
+			panic("panel: 读取嵌入的 js 模块失败: " + err.Error())
+		}
+		out[e.Name()] = b
+	}
+	return out
+}()
 
 // 内容指纹（issue #33）：把脚本 URL 绑到脚本内容上。
 //
@@ -44,18 +73,31 @@ func fingerprint(b []byte) string {
 	return hex.EncodeToString(sum[:8])
 }
 
+// appJS 是注入模块指纹之后的入口内容：每个 `import './js/NAME';` 变成
+// `import './js/NAME?v=<内容指纹>';`。模块内容变了 URL 就变，和页面/入口的
+// 指纹策略一致（issue #33）：旧模块被任何缓存层回放也命不中新入口要的 URL。
+// 原始 app.js 里的 import 保持无查询串形态（源码可读、diff 干净）。
+// 入口自身的 URL 指纹按「实际服务的字节」（即注入之后的内容）计算。
+var appJSWithImports = func() []byte {
+	s := string(appJS)
+	for name, b := range panelScripts {
+		s = strings.ReplaceAll(s, "'./js/"+name+"'", "'./js/"+name+"?v="+fingerprint(b)+"'")
+	}
+	return []byte(s)
+}()
+
 // indexHTML 是把 <script src="theme.js"> / <script src="app.js"> 换成带指纹
 // URL 之后的页面字节。原始 index.html 里的引用保持无查询串形态（源码可读、
 // diff 干净），指纹只在运行时注入。
 var indexHTML = func() []byte {
 	s := strings.ReplaceAll(string(indexHTMLRaw), `src="theme.js"`, `src="theme.js?v=`+fingerprint(themeJS)+`"`)
-	s = strings.ReplaceAll(s, `src="app.js"`, `src="app.js?v=`+fingerprint(appJS)+`"`)
+	s = strings.ReplaceAll(s, `src="app.js"`, `src="app.js?v=`+fingerprint(appJSWithImports)+`"`)
 	return []byte(s)
 }()
 
 // csp 内容安全策略（严格版，无需 unsafe-inline）：
 //   - default-src 'none'        默认全禁，逐个开口
-//   - script-src 'self'         只跑同源脚本（app.js）；页面无内联事件处理器/内联脚本
+//   - script-src 'self'         只跑同源脚本（app.js 及其同源 ES modules）；页面无内联事件处理器/内联脚本
 //   - style-src 'self' 'unsafe-inline'
 //     style 的内联是设计取舍：页面有少量 style="..." 属性（进度条宽度、表格列宽），
 //     允许内联样式不会导致脚本执行；仍禁止外部样式域与 @import 外链。
@@ -105,11 +147,25 @@ func (p *Panel) themeScript(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(themeJS)
 }
 
-// appScript 输出前端逻辑（同源脚本，供 CSP script-src 'self' 加载）。
+// appScript 输出前端入口（同源模块脚本，供 CSP script-src 'self' 加载）。
+// 输出的是注入过各模块内容指纹的 appJSWithImports，见上面的说明。
 func (p *Panel) appScript(w http.ResponseWriter, r *http.Request) {
 	setSecurityHeaders(w)
 	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(appJS)
+	_, _ = w.Write(appJSWithImports)
+}
+
+// moduleScript 输出 js/ 下的一个拆分模块。name 只能是 panelScripts 的键
+// （由 routes() 按白名单逐条注册，不接受任意路径，天然没有目录穿越面）。
+func (p *Panel) moduleScript(name string) http.HandlerFunc {
+	body := panelScripts[name]
+	return func(w http.ResponseWriter, r *http.Request) {
+		setSecurityHeaders(w)
+		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(body)
+	}
 }

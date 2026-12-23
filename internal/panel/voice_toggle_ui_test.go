@@ -13,7 +13,7 @@ func TestVoiceFeaturePanelControls(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	js, err := os.ReadFile("app.js")
+	js, err := readPanelAsset("app.js")
 	if err != nil {
 		t.Fatal(err)
 	}

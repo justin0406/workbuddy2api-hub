@@ -14,24 +14,31 @@ import (
 	"time"
 )
 
-// TestAppJSSyntax app.js 必须能通过 JS 解析器语法校验。
+// TestAppJSSyntax app.js 入口与 js/*.js 模块都必须能按 ES module 通过语法校验。
 //
-// 为什么需要：app.js 是 go:embed 进二进制的静态资源，Go 编译器不检查其内容——
+// 为什么需要：前端是 go:embed 进二进制的静态资源，Go 编译器不检查其内容——
 // 一次对象字面量键名未加引号（Model_chat_GLM5.2 被解析成属性访问 + 数字字面量）
 // 就让整个面板白屏，而所有 Go 测试依然全绿。此测试把语法校验前移到 CI。
+// 用 stdin + --input-type=module：不依赖 Node 的 .js 模块自动探测，也不改仓库
+// 的 package.json（本仓没有也不敢引入 npm 构建链）。
 // 无 node 环境时跳过（不阻塞无 Node 的构建机）。
 func TestAppJSSyntax(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {
 		t.Skip("node not available; skipping JS syntax check")
 	}
-	path, err := filepath.Abs("app.js")
-	if err != nil {
-		t.Fatal(err)
-	}
-	out, err := exec.Command(node, "--check", path).CombinedOutput()
-	if err != nil {
-		t.Fatalf("app.js syntax error:\n%s", out)
+	for _, path := range panelJSSourceFiles(t) {
+		f, err := os.Open(path)
+		if err != nil {
+			t.Fatalf("打开 %s 失败: %v", path, err)
+		}
+		cmd := exec.Command(node, "--input-type=module", "--check")
+		cmd.Stdin = f
+		out, err := cmd.CombinedOutput()
+		f.Close()
+		if err != nil {
+			t.Fatalf("%s ES module 语法错误:\n%s", path, out)
+		}
 	}
 }
 
@@ -115,7 +122,7 @@ try {
 	}
 	hf.Close()
 	for _, hash := range []string{"#taskscenter", "#accounts", "#usage", "#models", "#config", "#logs", "#packages", "#modelrules"} {
-		cmd := exec.Command(node, hf.Name(), "app.js")
+		cmd := exec.Command(node, hf.Name(), panelJSBundlePath(t))
 		cmd.Dir = "." // 测试工作目录 = internal/panel
 		cmd.Env = append(os.Environ(), "SMOKE_HASH="+hash)
 		out, err := cmd.CombinedOutput()
@@ -165,7 +172,7 @@ process.stdout.write(JSON.stringify({
 		t.Fatal(err)
 	}
 	f.Close()
-	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("credit formatting node test failed: %v\n%s", err, out)
 	}
@@ -208,7 +215,7 @@ process.stdout.write(JSON.stringify({
 		t.Fatal(err)
 	}
 	f.Close()
-	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("log level node test failed: %v\n%s", err, out)
 	}
@@ -289,7 +296,7 @@ ctx.setJobs = v => { store.jobs = v; };
 		t.Fatal(err)
 	}
 	f.Close()
-	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("task center node test failed: %v\n%s", err, out)
 	}
@@ -345,7 +352,7 @@ console.log('task row name fallback passed');`
 	if err := os.WriteFile(path, []byte(script), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := exec.Command(node, path, "app.js").CombinedOutput(); err != nil {
+	if out, err := exec.Command(node, path, panelJSBundlePath(t)).CombinedOutput(); err != nil {
 		t.Fatalf("node: %v\n%s", err, out)
 	}
 }
@@ -391,7 +398,7 @@ process.stdout.write(JSON.stringify({
 		t.Fatal(err)
 	}
 	f.Close()
-	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("rate-limit formatting node test failed: %v\n%s", err, out)
 	}
@@ -447,7 +454,7 @@ process.stdout.write(JSON.stringify({
 		t.Fatal(err)
 	}
 	f.Close()
-	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("error summary title node test failed: %v\n%s", err, out)
 	}
@@ -497,7 +504,7 @@ process.stdout.write(JSON.stringify({
 		t.Fatal(err)
 	}
 	f.Close()
-	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("request log formatting node test failed: %v\n%s", err, out)
 	}
@@ -549,7 +556,7 @@ process.stdout.write(JSON.stringify({ csv: ctx.reqCsvText(rows).replace(/\uFEFF/
 		t.Fatal(err)
 	}
 	f.Close()
-	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("request csv export node test failed: %v\n%s", err, out)
 	}
@@ -596,7 +603,7 @@ process.stdout.write(JSON.stringify({
 		t.Fatal(err)
 	}
 	f.Close()
-	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("credit history formatting node test failed: %v\n%s", err, out)
 	}
@@ -646,7 +653,7 @@ process.stdout.write(JSON.stringify({
 		t.Fatal(err)
 	}
 	f.Close()
-	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("request filter node test failed: %v\n%s", err, out)
 	}
@@ -714,7 +721,7 @@ process.stdout.write(JSON.stringify({
 		t.Fatal(err)
 	}
 	f.Close()
-	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("model filter node test failed: %v\n%s", err, out)
 	}
@@ -787,7 +794,7 @@ process.stdout.write(JSON.stringify({
 		t.Fatal(err)
 	}
 	f.Close()
-	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("model availability node test failed: %v\n%s", err, out)
 	}
@@ -855,7 +862,7 @@ process.stdout.write(JSON.stringify({
 		t.Fatal(err)
 	}
 	f.Close()
-	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("usage chart node test failed: %v\n%s", err, out)
 	}
@@ -931,7 +938,7 @@ process.stdout.write(JSON.stringify({
 		t.Fatal(err)
 	}
 	f.Close()
-	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("daily bars node test failed: %v\n%s", err, out)
 	}
@@ -1006,7 +1013,7 @@ process.stdout.write(JSON.stringify({
 		t.Fatal(err)
 	}
 	f.Close()
-	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("time range node test failed: %v\n%s", err, out)
 	}
@@ -1071,7 +1078,7 @@ process.stdout.write(JSON.stringify({
 		t.Fatal(err)
 	}
 	f.Close()
-	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("detail groups node test failed: %v\n%s", err, out)
 	}
@@ -1123,7 +1130,7 @@ process.stdout.write(JSON.stringify({
 		t.Fatal(err)
 	}
 	f.Close()
-	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("expiry summary node test failed: %v\n%s", err, out)
 	}
@@ -1186,7 +1193,7 @@ process.stdout.write(JSON.stringify({
 		t.Fatal(err)
 	}
 	f.Close()
-	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("expiry rows node test failed: %v\n%s", err, out)
 	}
@@ -1203,7 +1210,7 @@ func TestLogoutWired(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), `id="btnLogout"`) {
 		t.Error(`index.html 缺少登出按钮 id="btnLogout"`)
 	}
-	js, err := os.ReadFile("app.js")
+	js, err := readPanelAsset("app.js")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1273,7 +1280,7 @@ console.log('OK');
 		t.Fatal(err)
 	}
 	hf.Close()
-	cmd := exec.Command(node, hf.Name(), "app.js")
+	cmd := exec.Command(node, hf.Name(), panelJSBundlePath(t))
 	cmd.Dir = "."
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -1387,7 +1394,7 @@ console.log('OK');`
 		t.Fatal(err)
 	}
 	f.Close()
-	if out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput(); err != nil {
+	if out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput(); err != nil {
 		t.Fatalf("realm credits summary test failed: %v\n%s", err, out)
 	}
 }
@@ -1435,7 +1442,7 @@ console.log('OK');`
 		t.Fatal(err)
 	}
 	f.Close()
-	if out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput(); err != nil {
+	if out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput(); err != nil {
 		t.Fatalf("account credits bar test failed: %v\n%s", err, out)
 	}
 }
@@ -1490,7 +1497,7 @@ console.log('OK');`
 		t.Fatal(err)
 	}
 	f.Close()
-	if out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput(); err != nil {
+	if out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput(); err != nil {
 		t.Fatalf("accountProxyHTML test failed: %v\n%s", err, out)
 	}
 }
@@ -1523,7 +1530,7 @@ func TestAppJSLogsMergedTabsAndCsvWiring(t *testing.T) {
 		}
 	}
 
-	appBytes, err := os.ReadFile("app.js")
+	appBytes, err := readPanelAsset("app.js")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1577,7 +1584,7 @@ console.log('OK');`
 		t.Fatal(err)
 	}
 	f.Close()
-	if out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput(); err != nil {
+	if out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput(); err != nil {
 		t.Fatalf("renderEventTable empty-filter test failed: %v\n%s", err, out)
 	}
 }
@@ -1587,7 +1594,7 @@ console.log('OK');`
 // try/catch 里 —— 症状是整块视图静默空白（运行日志在合并 PR #87 时就丢过一次），
 // 而所有 Go 测试与 JS 语法检查全绿。
 func TestAppJSIdsExistInHTML(t *testing.T) {
-	app, err := os.ReadFile("app.js")
+	app, err := readPanelAsset("app.js")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1713,7 +1720,7 @@ process.stdout.write(JSON.stringify([
 		t.Fatal(err)
 	}
 	f.Close()
-	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("collectConfig node test failed: %v\n%s", err, out)
 	}
@@ -1754,7 +1761,7 @@ console.log('rateCell measured fallback passed');`
 	if err := os.WriteFile(path, []byte(script), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := exec.Command(node, path, "app.js").CombinedOutput(); err != nil {
+	if out, err := exec.Command(node, path, panelJSBundlePath(t)).CombinedOutput(); err != nil {
 		t.Fatalf("node: %v\n%s", err, out)
 	}
 }
@@ -1799,7 +1806,7 @@ console.log('trange all-history passed');`
 	if err := os.WriteFile(path, []byte(script), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := exec.Command(node, path, "app.js").CombinedOutput(); err != nil {
+	if out, err := exec.Command(node, path, panelJSBundlePath(t)).CombinedOutput(); err != nil {
 		t.Fatalf("node: %v\n%s", err, out)
 	}
 }
@@ -1811,7 +1818,7 @@ console.log('trange all-history passed');`
 // 现场是 `logging.request_client_info` 在表单里被连带删掉，而 Go 侧配置键、热生效通路、
 // README 描述都还在。
 func TestConfigFormMatchesCFGMap(t *testing.T) {
-	src, err := os.ReadFile("app.js")
+	src, err := readPanelAsset("app.js")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1914,7 +1921,7 @@ vm.runInContext("'use strict';\n" + 'let queueTimer = null, lastQueueSeq = 0; le
 		t.Fatal(err)
 	}
 	f.Close()
-	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("task center reattach node test failed: %v\n%s", err, out)
 	}
@@ -1987,7 +1994,7 @@ vm.runInContext("'use strict';\n" + src.slice(start, src.indexOf('const PROXY_ST
 		t.Fatal(err)
 	}
 	f.Close()
-	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("packages cache node test failed: %v\n%s", err, out)
 	}
@@ -2076,7 +2083,7 @@ process.stdout.write(JSON.stringify({
 		t.Fatal(err)
 	}
 	f.Close()
-	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("expiry snapshot node test failed: %v\n%s", err, out)
 	}
@@ -2157,7 +2164,7 @@ process.stdout.write(JSON.stringify({
 		t.Fatal(err)
 	}
 	f.Close()
-	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("remark name node test failed: %v\n%s", err, out)
 	}
@@ -2193,7 +2200,7 @@ func TestPanelRemarkWiring(t *testing.T) {
 			t.Fatalf("index.html 缺少 %s", want)
 		}
 	}
-	js, err := os.ReadFile("app.js")
+	js, err := readPanelAsset("app.js")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2290,7 +2297,7 @@ process.stdout.write(JSON.stringify({ opened, survived, collapsed }));`
 		t.Fatal(err)
 	}
 	f.Close()
-	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("rest toggle node test failed: %v\n%s", err, out)
 	}
@@ -2304,7 +2311,7 @@ process.stdout.write(JSON.stringify({ opened, survived, collapsed }));`
 	}
 
 	// 接线：渲染函数必须在重建 innerHTML 之后恢复状态（先恢复会被随后的重建覆盖）。
-	raw, err := os.ReadFile("app.js")
+	raw, err := readPanelAsset("app.js")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2375,7 +2382,7 @@ process.stdout.write(JSON.stringify({
 		t.Fatal(err)
 	}
 	f.Close()
-	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("model busy tag node test failed: %v\n%s", err, out)
 	}
@@ -2474,7 +2481,7 @@ process.stdout.write(JSON.stringify({
 		t.Fatal(err)
 	}
 	f.Close()
-	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("expiry snapshot node test failed: %v\n%s", err, out)
 	}
@@ -2528,7 +2535,7 @@ process.stdout.write(JSON.stringify({
 		t.Fatal(err)
 	}
 	f.Close()
-	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("acc state of node test failed: %v\n%s", err, out)
 	}
@@ -2609,7 +2616,7 @@ process.stdout.write(JSON.stringify(out));`
 		t.Fatal(err)
 	}
 	f.Close()
-	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("usage dim column test failed: %v\n%s", err, out)
 	}
@@ -2637,7 +2644,7 @@ process.stdout.write(JSON.stringify(out));`
 //
 // 不做数据流分析（那是重新实现一个 JS 解析器），但足以拦住「搬代码漏函数」这类事故。
 func TestAppJSAllCalledFunctionsDefined(t *testing.T) {
-	src, err := os.ReadFile("app.js")
+	src, err := readPanelAsset("app.js")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2795,7 +2802,7 @@ process.exit(0);
 		t.Fatal(err)
 	}
 	hf.Close()
-	out, err := exec.Command(node, hf.Name(), "app.js").CombinedOutput()
+	out, err := exec.Command(node, hf.Name(), panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("余额趋势控件接线测试失败: %v\n%s", err, out)
 	}
@@ -2898,7 +2905,7 @@ func TestIndexHTMLNoInlineEventHandlers(t *testing.T) {
 // TestKeyFormSubmitIntercepted 密钥门的 form 必须有 submit 拦截：
 // 不拦就整页刷新（CSP 下内联 onsubmit 无效，所以必须在 app.js 里 addEventListener）。
 func TestKeyFormSubmitIntercepted(t *testing.T) {
-	js, err := os.ReadFile("app.js")
+	js, err := readPanelAsset("app.js")
 	if err != nil {
 		t.Fatalf("read app.js: %v", err)
 	}
@@ -2977,7 +2984,7 @@ process.stdout.write(JSON.stringify({
 		t.Fatal(err)
 	}
 	f.Close()
-	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("acc state pref node test failed: %v\n%s", err, out)
 	}
@@ -3103,7 +3110,7 @@ process.stdout.write(JSON.stringify({
 		t.Fatal(err)
 	}
 	f.Close()
-	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("expiry three tiers node test failed: %v\n%s", err, out)
 	}

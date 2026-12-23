@@ -85,7 +85,7 @@ process.stdout.write(JSON.stringify(out));`
 	}
 	f.Close()
 
-	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("node failed: %v\n%s", err, out)
 	}

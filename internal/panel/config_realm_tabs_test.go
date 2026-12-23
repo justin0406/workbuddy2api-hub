@@ -81,7 +81,7 @@ console.log('CFG REALM OK');
 		t.Fatal(err)
 	}
 	f.Close()
-	cmd := exec.Command(node, f.Name(), "app.js")
+	cmd := exec.Command(node, f.Name(), panelJSBundlePath(t))
 	cmd.Dir = "." // 测试工作目录 = internal/panel
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("cfg realm tab test failed:\n%s", out)

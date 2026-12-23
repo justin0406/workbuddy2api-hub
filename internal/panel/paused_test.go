@@ -159,7 +159,7 @@ console.log('account row paused render passed');`
 	if err := os.WriteFile(path, []byte(script), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := exec.Command(node, path, "app.js").CombinedOutput(); err != nil {
+	if out, err := exec.Command(node, path, panelJSBundlePath(t)).CombinedOutput(); err != nil {
 		t.Fatalf("node: %v\n%s", err, out)
 	}
 }
@@ -214,7 +214,7 @@ console.log('model lock render passed');`
 	if err := os.WriteFile(path, []byte(script), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := exec.Command(node, path, "app.js").CombinedOutput(); err != nil {
+	if out, err := exec.Command(node, path, panelJSBundlePath(t)).CombinedOutput(); err != nil {
 		t.Fatalf("node: %v\n%s", err, out)
 	}
 }
@@ -291,7 +291,7 @@ vm.runInContext(src.slice(start, end) + '\nthis.loadOverview = loadOverview;', c
 	if err := os.WriteFile(path, []byte(script), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := exec.Command(node, path, "app.js").CombinedOutput(); err != nil {
+	if out, err := exec.Command(node, path, panelJSBundlePath(t)).CombinedOutput(); err != nil {
 		t.Fatalf("node: %v\n%s", err, out)
 	}
 }

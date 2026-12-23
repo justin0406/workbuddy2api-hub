@@ -57,7 +57,7 @@ process.stdout.write(JSON.stringify({
 		t.Fatal(err)
 	}
 	f.Close()
-	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("gateway effort node test failed: %v\n%s", err, out)
 	}

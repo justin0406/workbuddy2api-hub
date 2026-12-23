@@ -25,7 +25,11 @@ func TestPanelDefaultDeny(t *testing.T) {
 			t.Errorf("%s: code=%d, want 401", path, rec.Code)
 		}
 	}
-	for _, path := range []string{"/panel/", "/panel/app.js", "/panel/theme.js"} {
+	static := []string{"/panel/", "/panel/app.js", "/panel/theme.js"}
+	for _, name := range panelJSSourceFiles(t)[1:] {
+		static = append(static, "/panel/"+name)
+	}
+	for _, path := range static {
 		rec := httptest.NewRecorder()
 		p.ServeHTTP(rec, newLoopbackRequest("GET", path, nil))
 		if rec.Code != http.StatusOK {
@@ -41,6 +45,7 @@ func TestSecurityHeadersOnAllPanelResponses(t *testing.T) {
 		{"GET", "/panel/"},
 		{"GET", "/panel/theme.js"},
 		{"GET", "/panel/app.js"},
+		{"GET", "/panel/js/core.js"},
 		{"GET", "/panel/api/overview"}, // 401（未提供 key）
 		{"POST", "/panel/api/config"},  // 401
 		{"GET", "/panel/api/nonexistent"},
@@ -97,8 +102,10 @@ func TestIndexReferencesExternalScript(t *testing.T) {
 	p.ServeHTTP(rec, newLoopbackRequest("GET", "/panel/", nil))
 	body := rec.Body.String()
 
-	if !strings.Contains(body, `<script src="app.js?v=`) {
-		t.Error("index.html must load app.js externally with content fingerprint (inline script is blocked by CSP)")
+	// ES modules 入口必须标 type="module"：浏览器要把 app.js 及其 import 的 js/*.js
+	// 都按模块执行（CSP 仍是 script-src 'self'，无内联、无 CDN）。
+	if !strings.Contains(body, `<script type="module" src="app.js?v=`) {
+		t.Error("index.html must load app.js as an external module with content fingerprint (inline script is blocked by CSP)")
 	}
 	// 反例保护：出现内联 <script>...</script> 内容块即为回归
 	if strings.Contains(body, "<script>\n") || strings.Contains(body, "<script> ") {
@@ -122,6 +129,53 @@ func TestAppScriptServed(t *testing.T) {
 	}
 	if rec.Header().Get("Cache-Control") != "no-store" {
 		t.Errorf("Cache-Control=%q want no-store", rec.Header().Get("Cache-Control"))
+	}
+}
+
+// 拆分后的 js/*.js 模块：全部由同源白名单路由提供，类型/缓存头与入口一致，
+// 且 app.js 里的 import URL 必须带「所服务模块字节」的内容指纹。
+func TestModuleScriptsServedAndFingerprinted(t *testing.T) {
+	p := newTestPanel()
+
+	appRec := httptest.NewRecorder()
+	p.ServeHTTP(appRec, newLoopbackRequest("GET", "/panel/app.js", nil))
+	if appRec.Code != http.StatusOK {
+		t.Fatalf("app.js code=%d want 200", appRec.Code)
+	}
+	entry := appRec.Body.String()
+	names, err := panelJSModuleNames()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(names) == 0 {
+		t.Fatal("app.js 未 import 任何 js/*.js 模块")
+	}
+	for _, name := range names {
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, newLoopbackRequest("GET", "/panel/js/"+name, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("/panel/js/%s code=%d want 200", name, rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "javascript") {
+			t.Errorf("/panel/js/%s Content-Type=%q want javascript", name, ct)
+		}
+		if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+			t.Errorf("/panel/js/%s Cache-Control=%q want no-store", name, cc)
+		}
+		if !strings.Contains(rec.Body.String(), "globalThis") {
+			t.Errorf("/panel/js/%s body looks wrong", name)
+		}
+		sum := sha256.Sum256(rec.Body.Bytes())
+		quote := `import './js/` + name + `?v=` + hex.EncodeToString(sum[:8]) + `';`
+		if !strings.Contains(entry, quote) {
+			t.Errorf("app.js 缺少带模块内容指纹的 import：%s", quote)
+		}
+	}
+	// 未嵌入的路径不公开（默认拒绝；带鉴权时不会 200）。
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, newLoopbackRequest("GET", "/panel/js/nope.js", nil))
+	if rec.Code == http.StatusOK {
+		t.Error("/panel/js/nope.js 不得被服务")
 	}
 }
 

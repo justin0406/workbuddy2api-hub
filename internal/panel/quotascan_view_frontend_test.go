@@ -48,7 +48,7 @@ func funcBody(src, name string) (string, bool) {
 }
 
 func TestQuotaScanBindingOutsideRunFunc(t *testing.T) {
-	b, err := os.ReadFile("app.js")
+	b, err := readPanelAsset("app.js")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +92,7 @@ func TestQuotaScanViewWiring(t *testing.T) {
 			t.Fatalf("index.html 缺少 %s", want)
 		}
 	}
-	app, err := os.ReadFile("app.js")
+	app, err := readPanelAsset("app.js")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +143,7 @@ process.stdout.write(JSON.stringify(out));`
 		t.Fatal(err)
 	}
 	f.Close()
-	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("node failed: %v\n%s", err, out)
 	}

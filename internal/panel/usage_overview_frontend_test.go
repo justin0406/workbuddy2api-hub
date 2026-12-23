@@ -77,7 +77,7 @@ func TestUsageOverviewCacheHitKPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.Close()
-	raw, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	raw, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("usage overview node test failed: %v\n%s", err, raw)
 	}

@@ -41,7 +41,7 @@ console.log('task frontend regression checks passed');`
 	if err := os.WriteFile(path, []byte(script), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := exec.Command(node, path, "app.js").CombinedOutput(); err != nil {
+	if out, err := exec.Command(node, path, panelJSBundlePath(t)).CombinedOutput(); err != nil {
 		t.Fatalf("node: %v\n%s", err, out)
 	}
 }
@@ -74,7 +74,7 @@ assert(start>=0&&end>start);
 	if err := os.WriteFile(path, []byte(script), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := exec.Command(node, path, "app.js").CombinedOutput(); err != nil {
+	if out, err := exec.Command(node, path, panelJSBundlePath(t)).CombinedOutput(); err != nil {
 		t.Fatalf("node: %v\n%s", err, out)
 	}
 }
@@ -99,7 +99,7 @@ func TestAutoActionsSyncWithFrontend(t *testing.T) {
 	}
 
 	// 前端：从 app.js 切出 `const AUTO_TASKS = { ... };` 块，抠出 '键': 形式的键名。
-	src, err := os.ReadFile("app.js")
+	src, err := readPanelAsset("app.js")
 	if err != nil {
 		t.Fatal(err)
 	}

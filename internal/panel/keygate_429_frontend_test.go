@@ -3,7 +3,6 @@ package panel
 import (
 	"os"
 	"os/exec"
-	"path/filepath"
 	"testing"
 )
 
@@ -38,12 +37,12 @@ const api=src.slice(src.indexOf('async function api('),src.indexOf('function toa
 assert(api.includes('r.status === 429'),'api() 未特判 429');
 assert(api.includes("headers.get('Retry-After')"),'api() 未读取 Retry-After');
 `
-	cmd := exec.Command(node, "-e", script, filepath.Join("app.js"))
+	cmd := exec.Command(node, "-e", script, panelJSBundlePath(t))
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("app.js 密钥门 429 分支不合规: %v\n%s", err, out)
 	}
-	if _, err := os.Stat("app.js"); err != nil {
+	if _, err := os.Stat(panelJSBundlePath(t)); err != nil {
 		t.Fatal(err)
 	}
 }

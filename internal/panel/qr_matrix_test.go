@@ -68,7 +68,7 @@ fs.writeFileSync(process.argv[4], JSON.stringify(out));`
 	}
 	in, _ := json.Marshal(inputs)
 	outPath := filepath.Join(t.TempDir(), "out.json")
-	if b, err := exec.Command(node, f.Name(), "app.js", string(in), outPath).CombinedOutput(); err != nil {
+	if b, err := exec.Command(node, f.Name(), panelJSBundlePath(t), string(in), outPath).CombinedOutput(); err != nil {
 		t.Fatalf("node failed: %v\n%s", err, b)
 	}
 	raw, err := os.ReadFile(outPath)

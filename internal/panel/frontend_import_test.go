@@ -37,7 +37,7 @@ func TestAppJSImportPreviewsBeforeCommit(t *testing.T) {
 		t.Fatalf("importFile 必须带 multiple：%s", tail[:min(end+1, len(tail))])
 	}
 
-	raw, err := os.ReadFile("app.js")
+	raw, err := readPanelAsset("app.js")
 	if err != nil {
 		t.Fatal(err)
 	}

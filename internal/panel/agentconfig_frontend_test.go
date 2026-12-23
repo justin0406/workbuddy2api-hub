@@ -60,7 +60,7 @@ func TestAgentConfigFrontendNavAndView(t *testing.T) {
 }
 
 func TestAgentConfigFrontendWiring(t *testing.T) {
-	b, err := os.ReadFile("app.js")
+	b, err := readPanelAsset("app.js")
 	if err != nil {
 		t.Fatal(err)
 	}

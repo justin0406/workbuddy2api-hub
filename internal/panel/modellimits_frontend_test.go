@@ -11,7 +11,7 @@ import (
 // 面板静态资源（测试工作目录 = internal/panel）。
 func readModellimitsAsset(t *testing.T, name string) string {
 	t.Helper()
-	b, err := os.ReadFile(name)
+	b, err := readPanelAsset(name)
 	if err != nil {
 		t.Fatalf("读取 %s 失败：%v", name, err)
 	}
@@ -228,7 +228,7 @@ process.stdout.write(JSON.stringify({
 		t.Fatal(err)
 	}
 	f.Close()
-	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("model limits node test failed: %v\n%s", err, out)
 	}
@@ -441,7 +441,7 @@ process.stdout.write(JSON.stringify({
 		t.Fatal(err)
 	}
 	f.Close()
-	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("model limits new fields node test failed: %v\n%s", err, out)
 	}

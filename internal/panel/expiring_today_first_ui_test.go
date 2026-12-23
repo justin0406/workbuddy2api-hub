@@ -33,7 +33,7 @@ func TestExpiringTodayFirstPanelControl(t *testing.T) {
 			t.Fatalf("index.html 清仓窗口缺少选项 %s", want)
 		}
 	}
-	js, err := os.ReadFile("app.js")
+	js, err := readPanelAsset("app.js")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -80,7 +80,7 @@ process.stdout.write(JSON.stringify(ctx.migrate(local, accounts)));
 		t.Fatal(err)
 	}
 	f.Close()
-	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	out, err := exec.Command(node, f.Name(), panelJSBundlePath(t)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("node failed: %v\n%s", err, out)
 	}
@@ -103,7 +103,7 @@ process.stdout.write(JSON.stringify(ctx.migrate(local, accounts)));
 // 钉住的四件事：① 函数存在；② loadOverview 里调用了它；③ 它只跑一次（标志位）；
 // ④ 账号列表为空时不置标志（否则「还没加载」会被当成「迁完了」，永久放弃迁移）。
 func TestAppJSAutoMigrateRemarksWiring(t *testing.T) {
-	js, err := os.ReadFile("app.js")
+	js, err := readPanelAsset("app.js")
 	if err != nil {
 		t.Fatal(err)
 	}

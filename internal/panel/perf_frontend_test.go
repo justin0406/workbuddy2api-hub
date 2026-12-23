@@ -3,7 +3,6 @@ package panel
 import (
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -127,15 +126,8 @@ func TestAppJSPollPausedWhenHidden(t *testing.T) {
 	}
 }
 
-// appJSPath 返回 app.js 的路径（测试工作目录是 internal/panel）。
+// appJSPath 返回合并源码（原 app.js 的函数切片/内容断言用）的临时文件路径。
 func appJSPath(t *testing.T) string {
 	t.Helper()
-	p, err := filepath.Abs("app.js")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(p); err != nil {
-		t.Fatalf("app.js 不存在: %v", err)
-	}
-	return p
+	return panelJSBundlePath(t)
 }
