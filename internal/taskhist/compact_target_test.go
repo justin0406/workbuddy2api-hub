@@ -4,6 +4,8 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"github.com/justin0406/workbuddy2api-hub/internal/cst"
 )
 
 // TestCompactTargetsPreviousDay 跨天整理必须压**刚离开的那一天**，不是刚建的新文件。
@@ -29,7 +31,7 @@ func TestCompactTargetsPreviousDay(t *testing.T) {
 	// 直接把当前文件改名为昨天那份（模拟跨天前的状态）。
 	s.mu.Lock()
 	s.closeFileLocked()
-	_ = os.Rename(s.pathFor(time.Now().Format(dayLayout)), s.pathFor(yesterday))
+	_ = os.Rename(s.pathFor(cst.Day(time.Now())), s.pathFor(yesterday))
 	s.curDay = yesterday
 	s.mu.Unlock()
 
@@ -43,7 +45,7 @@ func TestCompactTargetsPreviousDay(t *testing.T) {
 	if len(old) != 3 {
 		t.Fatalf("昨天的文件应被压到 3 行, got %d", len(old))
 	}
-	today, err := readLines(s.pathFor(time.Now().Format(dayLayout)), 0)
+	today, err := readLines(s.pathFor(cst.Day(time.Now())), 0)
 	if err != nil {
 		t.Fatal(err)
 	}

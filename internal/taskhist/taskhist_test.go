@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/justin0406/workbuddy2api-hub/internal/cst"
 	"unicode/utf8"
 )
 
@@ -27,7 +29,7 @@ func TestRecordWritesOneLine(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Record: %v", err)
 	}
-	day := time.Now().Format(dayLayout)
+	day := cst.Day(time.Now())
 	b, err := os.ReadFile(filepath.Join(dir, filePrefix+day+fileSuffix))
 	if err != nil {
 		t.Fatalf("读日文件: %v", err)
@@ -45,7 +47,7 @@ func TestRecordSkipsMissingKeys(t *testing.T) {
 	s, dir := openTemp(t)
 	_ = s.Record(Entry{Task: TaskCheckin}) // 无 uid
 	_ = s.Record(Entry{UID: "u1"})         // 无 task
-	day := time.Now().Format(dayLayout)
+	day := cst.Day(time.Now())
 	if _, err := os.Stat(filepath.Join(dir, filePrefix+day+fileSuffix)); !os.IsNotExist(err) {
 		t.Fatalf("不该建文件")
 	}
@@ -99,7 +101,7 @@ func TestReadNewestFirst(t *testing.T) {
 func TestReadSkipBadLines(t *testing.T) {
 	s, dir := openTemp(t)
 	_ = s.Record(Entry{UID: "u1", Task: TaskCheckin})
-	day := time.Now().Format(dayLayout)
+	day := cst.Day(time.Now())
 	f, _ := os.OpenFile(filepath.Join(dir, filePrefix+day+fileSuffix), os.O_APPEND|os.O_WRONLY, 0o600)
 	_, _ = f.WriteString("{not json}\n")
 	_ = f.Close()
@@ -143,10 +145,10 @@ func TestCompactKeepsNewest(t *testing.T) {
 		_ = s.Record(Entry{UID: "u", Task: TaskCheckin, Note: string(rune('a' + i))})
 	}
 	s.mu.Lock()
-	s.compactDay(time.Now().Format(dayLayout))
+	s.compactDay(cst.Day(time.Now()))
 	s.mu.Unlock()
 
-	lines, err := readLines(s.pathFor(time.Now().Format(dayLayout)), 0)
+	lines, err := readLines(s.pathFor(cst.Day(time.Now())), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
