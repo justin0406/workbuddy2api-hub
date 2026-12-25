@@ -93,16 +93,18 @@ type MarkupCall struct {
 // MarkupRepair 是流式与非流式共用的标记修复状态机。
 // 非并发安全：一条响应流一个实例。零值不可用，请用 NewMarkupRepair 构造。
 type MarkupRepair struct {
-	allowed      map[string]bool
-	allowUnknown bool
-	hold         string // 已确认可能属于标记、但还不足以判定的尾部缓冲
-	inBlock      bool   // 已消费掉 markupOpen，正在块内部累积
-	seen         int    // 识别到的标记块数（含被拒绝的）
-	orphan       int    // 透出的正文里「缺外层 calls 包裹」的 invoke 头个数（只诊断，不转换）
-	residue      int    // 被剪掉的「整行只有 DSML 闭标签」残片行数（issue #346）
-	pending      string // 尾部可能是被增量边界截断的闭标签残片，留到下一片再判
-	rejected     int    // 识别到但未转换的块数（观测/排障用）
-	converted    int    // 已还原的调用数（观测用）
+	allowed        map[string]bool
+	allowUnknown   bool
+	hold           string // 已确认可能属于标记、但还不足以判定的尾部缓冲
+	inBlock        bool   // 已消费掉 markupOpen，正在块内部累积
+	seen           int    // 识别到的标记块数（含被拒绝的）
+	orphan         int    // 透出的正文里「缺外层 calls 包裹」的 invoke 头个数（只诊断，不转换）
+	residue        int    // 被剪掉的「整行只有 DSML 闭标签」残片行数（issue #346）
+	pending        string // 尾部可能是被增量边界截断的闭标签残片，留到下一片再判
+	rejected       int    // 识别到但未转换的块数（观测/排障用）
+	converted      int    // 已还原的调用数（观测用）
+	hasVisibleText bool   // 修复后的透出正文里出现过非空白可见字符（ResidueOnly 判据）
+	hasToolCalls   bool   // 聚合响应里已有原生结构化 tool_calls（ResidueOnly 判据）
 }
 
 // NewMarkupRepair 按客户端声明的工具名构造修复器。
@@ -176,6 +178,14 @@ func (r *MarkupRepair) Residue() int {
 		return 0
 	}
 	return r.residue
+}
+
+// ResidueOnly 报告本次响应是否「剥离过整行 DSML 闭标签残片，但整条响应既无可见正文
+// 也无任何工具调用」。调用方据此识别上游只吐出孤立闭标签的残缺流：放任它按 200 空
+// 回复收尾会让客户端静默空转。流式由 StreamHint 在流尾改发 upstream_parse error 帧，
+// 非流式由 handler 回 502；不冷却账号（模型偶发长上下文幻觉，非账号故障）。
+func (r *MarkupRepair) ResidueOnly() bool {
+	return r != nil && r.Enabled() && r.residue > 0 && r.converted == 0 && !r.hasToolCalls && !r.hasVisibleText
 }
 
 // dsmlResidueLineRe 匹配「整行只有一个 DSML 闭标签」。竖线写死成 [^<>\n]* 而不是
@@ -307,7 +317,11 @@ func (r *MarkupRepair) Feed(text string) (string, []MarkupCall) {
 		r.rejected++
 		r.emitVerbatim(&emit, markupOpen+inner+markupClose)
 	}
-	return emit.String(), calls
+	out := emit.String()
+	if strings.TrimSpace(out) != "" {
+		r.hasVisibleText = true
+	}
+	return out, calls
 }
 
 // Flush 在响应流结束时调用：把仍未判定的尾部缓冲原文交还。未闭合的块连同起始标记
@@ -328,6 +342,9 @@ func (r *MarkupRepair) Flush() string {
 		r.residue += dropped
 		out = kept + out
 		r.pending = ""
+	}
+	if strings.TrimSpace(out) != "" {
+		r.hasVisibleText = true
 	}
 	return out
 }
@@ -546,21 +563,31 @@ func RepairAggregatedResponse(resp map[string]any, allowed map[string]bool, allo
 			continue
 		}
 		if tcs, ok := msg["tool_calls"].([]any); ok && len(tcs) > 0 {
+			r.hasToolCalls = true
 			continue
 		}
 		if fr, _ := c["finish_reason"].(string); fr != "stop" {
+			if txt, _ := msg["content"].(string); strings.TrimSpace(txt) != "" {
+				r.hasVisibleText = true
+			}
 			continue
 		}
 		text, _ := msg["content"].(string)
 		if text == "" || !strings.Contains(text, markupPipe) {
+			if strings.TrimSpace(text) != "" {
+				r.hasVisibleText = true
+			}
 			continue
 		}
+		beforeResidue := r.residue
 		emit, calls := r.Feed(text)
 		emit += r.Flush()
 		if len(calls) == 0 {
-			// 没还原出调用就不动 content：非流式没有救援层，剪掉残片只会把「两行乱码」
-			// 换成「空答复」，两者对客户端都是坏消息（issue #346 只覆盖流式）。
-			// shortcut: 非流式不剪闭标签残片，等到有人在非流式客户端上撞见再加。
+			// 残片剥离改变了正文（正文夹残片 / 纯残片）才写回剥离后的文本；纯残片时
+			// 上层据 ResidueOnly() 回 502 upstream_parse，不会把空答复当成功返回。
+			if r.residue > beforeResidue {
+				msg["content"] = emit
+			}
 			continue
 		}
 		msg["content"] = emit

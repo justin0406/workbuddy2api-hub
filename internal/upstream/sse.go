@@ -29,6 +29,14 @@ var errEmptyStream = errors.New("upstream stream contained no valid data events"
 // 本哨兵只剩「注释/心跳行已写出、响应头已提交之后才是空流」这一种形态可达。
 func IsEmptyStreamError(err error) bool { return errors.Is(err, errEmptyStream) }
 
+// errOrphanMarkupStream 上游只吐出无配对开始标签的孤立 DSML 闭合标记，剥离后整条流
+// 既无可见正文也无任何 tool_calls：流尾改发 error 帧并返回本哨兵，供 handler 记为
+// stream_error 观测，避免客户端以空回复静默完成回合。
+var errOrphanMarkupStream = errors.New("upstream stream contained only orphan native tool call closing tags")
+
+// IsOrphanMarkupError 报告错误是否为「仅含孤立 DSML 闭合标记的残缺流」。
+func IsOrphanMarkupError(err error) bool { return errors.Is(err, errOrphanMarkupStream) }
+
 // ErrStreamCut 上游在没有任何终态（无 finish_reason、无 data: [DONE]）时断流，
 // 且调用方要求把「断流」交给上层换号（伪流式路径）。普通透传路径不会看到它：
 // continueReader 会把断流收尾成 error 帧（StreamInterruptedPayload）。
@@ -61,6 +69,9 @@ func setSSEHeaders(h http.Header) {
 
 // emptyStreamErrorFrame 空流兜底 error 帧（与 StreamHint 内部的收尾逐字节一致）。
 const emptyStreamErrorFrame = `{"error":{"message":"empty upstream stream","type":"upstream_error","code":"upstream_parse"}}`
+
+// orphanMarkupErrorFrame 残缺孤立闭标签流兜底 error 帧（剥离后既无可见正文也无工具调用）。
+const orphanMarkupErrorFrame = `{"error":{"message":"upstream returned orphan native tool call closing tag(s) without call body","type":"upstream_error","code":"upstream_parse"}}`
 
 // WriteEmptyStreamFallback 写「空流」兜底收尾：一帧 error + [DONE]。
 //
@@ -1043,6 +1054,12 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 	maxToolIdx := -1
 	toolFinishSent := false
 	finishSeen := false
+	// sawToolCall 本流是否出现过结构化工具调用（上游 delta.tool_calls / function_call
+	// 或修复层还原的调用）；与 repair.ResidueOnly() 一起识别残缺孤立闭标签流。
+	sawToolCall := false
+	// deferredTail 已剥离残片且尚无可见正文/工具调用时暂扣的 stop 收尾帧与纯 usage
+	// 尾帧：流尾若仍是残缺流就丢弃并改发 error 帧，否则按原顺序补发。
+	var deferredTail []map[string]any
 	// errorSent 本流已向客户端写出过 error 帧（上游 error 透传 / 流内失败帧）：error 帧本身
 	// 就是终态，流尾不得再补截断终态——客户端按最后一个终态判结果，「截断」会盖掉「失败」。
 	errorSent := false
@@ -1125,7 +1142,12 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 			return []map[string]any{obj}
 		}
 		chs, ok := obj["choices"].([]any)
-		if !ok {
+		if !ok || len(chs) == 0 {
+			// 纯 usage 尾帧：残缺流候选期先暂扣，流尾再决定补发还是丢弃。
+			if !sawToolCall && synthIdx == 0 && repair.ResidueOnly() {
+				deferredTail = append(deferredTail, obj)
+				return nil
+			}
 			return []map[string]any{obj}
 		}
 		var calls []MarkupCall
@@ -1137,6 +1159,12 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 			d, ok := c["delta"].(map[string]any)
 			if !ok {
 				continue
+			}
+			if tcs, _ := d["tool_calls"].([]any); len(tcs) > 0 {
+				sawToolCall = true
+			}
+			if hasFunctionCall(d) {
+				sawToolCall = true
 			}
 			txt, ok := d["content"].(string)
 			if !ok || txt == "" {
@@ -1155,9 +1183,24 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 			// tool_calls，客户端据此知道「回合以工具调用结束」而不是「模型只说了话」。
 			if synthIdx > 0 && rewriteFinishReason(obj, "tool_calls") {
 				toolFinishSent = true
+			} else if !sawToolCall && synthIdx == 0 && repair.ResidueOnly() {
+				// 已剥离整行闭标签残片且尚无可见正文/工具调用：暂扣 stop 收尾帧
+				// 与后续纯 usage 尾帧，避免提前把回合按正常完成收尾（下游协议如
+				// Anthropic 的 message_stop 一旦发出就改不了）；流尾再定夺。
+				if held, hasDelta := holdStopReason(obj); held != nil {
+					if !hasDelta {
+						if obj["usage"] != nil {
+							deferredTail = append(deferredTail, obj)
+						}
+						deferredTail = append(deferredTail, held)
+						return nil
+					}
+					deferredTail = append(deferredTail, held)
+				}
 			}
 			return []map[string]any{obj}
 		}
+		sawToolCall = true
 		// 命中：finish_reason 必须挪到工具调用帧之后，否则客户端在读到调用之前就
 		// 认为回合已经结束。注意「本帧本来没有 finish_reason」时**不得**补一帧收尾
 		// ——上游的收尾帧随后就到，补了会变成两个 finish_reason（后续那个由
@@ -1455,8 +1498,12 @@ readLoop:
 	// 标记修复的尾部收尾：流结束时仍未判定的字节一律原文回吐（绝不吞字节，未闭合
 	// 的块连起始标记一起交还）；若本流还原过调用、但上游从未给出收尾帧，补一帧
 	// finish_reason: tool_calls，保证客户端不会把「工具调用回合」读成「模型只说了话」。
+	orphanOnly := false
 	if repair != nil && repair.Enabled() {
-		if tail := repair.Flush(); tail != "" {
+		tail := repair.Flush()
+		orphanOnly = !sawToolCall && synthIdx == 0 && repair.ResidueOnly()
+		// 残缺流（只剩空白/残片，无可见正文）不再写正文尾帧，流尾统一改发 error 帧。
+		if tail != "" && !orphanOnly {
 			tailObj := map[string]any{
 				"object": "chat.completion.chunk",
 				"choices": []any{map[string]any{
@@ -1468,6 +1515,13 @@ readLoop:
 				return werr
 			}
 			validFrames++
+		}
+		if !orphanOnly {
+			for _, df := range deferredTail {
+				if werr := writeChunk(df, ""); werr != nil {
+					return werr
+				}
+			}
 		}
 		// 只在「本流一个终态都没发过」时兜底：补了就是一条流两个 finish_reason，
 		// 而后一个会把前一个洗掉——最典型是 continue 层刚回放的 length 截断终态被
@@ -1490,11 +1544,11 @@ readLoop:
 	// 正文前就 EOF（只有 role/usage 这类协议帧）：先给调用方一次重开机会，
 	// 不要用「截断终态」把它伪装成一次正常结束——客户端看到 finish_reason=length
 	// 却一个字都没有，只能当成模型空回答。
-	if o.stallRetry && !contentStarted && !finishSeen && !toolFinishSent && !errorSent &&
+	if o.stallRetry && !contentStarted && !finishSeen && !toolFinishSent && !errorSent && !orphanOnly &&
 		(o.clientGone == nil || !o.clientGone()) {
 		return &HeadStallError{Err: errEmptyStream}
 	}
-	if !upstreamDone && !finishSeen && !toolFinishSent && !errorSent && validFrames > 0 {
+	if !orphanOnly && !upstreamDone && !finishSeen && !toolFinishSent && !errorSent && validFrames > 0 {
 		// 客户端自己断开时上游只是被动跟随断连，这条不是上游故障——记 WARN 会把
 		// 真正的中断盖掉（错误汇总按类别聚合，噪音会挤掉信噪比）。归因交给 handler
 		// 的 interrupted 观测（499），这里只在客户端还在等时才告警。
@@ -1512,7 +1566,7 @@ readLoop:
 	// 收尾，并返回非 nil error 供调用方记录。
 	// 网关本地空流兜底帧走 hintFn=nil 的直写路径：该形态未覆盖（不编造 hint），
 	// 且 writeRaw 的 hintFn 闭包在空流路径下可能携带上一帧的上下文造成误配。
-	if validFrames == 0 {
+	if validFrames == 0 && !orphanOnly {
 		if headOpen {
 			return &HeadVetoError{}
 		}
@@ -1525,6 +1579,11 @@ readLoop:
 		}
 		_ = writeRaw(emptyStreamErrorFrame)
 	}
+	if orphanOnly {
+		// 残缺孤立闭标签流：流尾改发 upstream_parse error 帧（客户端据此走失败/重试，
+		// 而不是把空回复当正常完成），再补 [DONE] 保证能收尾。
+		_ = writeRaw(orphanMarkupErrorFrame)
+	}
 	// 保证恰好写一个 [DONE]（上游漏发时兜底补上）。
 	TouchWriteDeadline(w)
 	if _, err := io.WriteString(w, "data: [DONE]\n\n"); err != nil {
@@ -1533,6 +1592,9 @@ readLoop:
 	if fl != nil {
 		TouchWriteDeadline(w)
 		fl.Flush()
+	}
+	if orphanOnly {
+		return errOrphanMarkupStream
 	}
 	if validFrames == 0 {
 		return errEmptyStream
@@ -1613,6 +1675,65 @@ func markupCallFrame(src map[string]any, idx int, call MarkupCall) map[string]an
 }
 
 // finishOnlyFrame 构造一帧只带 finish_reason 的收尾 chunk（空 delta）。
+// hasFunctionCall 报告 delta.function_call 是否存在且非空占位噪声（name/arguments 至少一个非空）。
+func hasFunctionCall(d map[string]any) bool {
+	fc, exists := d["function_call"]
+	if !exists || fc == nil {
+		return false
+	}
+	fcm, ok := fc.(map[string]any)
+	if !ok {
+		return true
+	}
+	n, _ := fcm["name"].(string)
+	a, _ := fcm["arguments"].(string)
+	return n != "" || a != ""
+}
+
+// holdStopReason 当 choices 含 finish_reason == "stop" 时将其摘除并返回构造好的收尾帧；
+// hasDelta 报告摘除后 choices 内是否仍含非空有效 delta 或其他 finish_reason。
+func holdStopReason(obj map[string]any) (held map[string]any, hasDelta bool) {
+	hasStop := false
+	chs, _ := obj["choices"].([]any)
+	for _, ci := range chs {
+		c, _ := ci.(map[string]any)
+		if c == nil {
+			continue
+		}
+		if v, _ := c["finish_reason"].(string); v == "stop" {
+			hasStop = true
+			break
+		}
+	}
+	if !hasStop {
+		return nil, false
+	}
+	fr := takeFinishReason(obj)
+	held = finishOnlyFrame(obj, fr)
+	for _, ci := range chs {
+		c, _ := ci.(map[string]any)
+		if c == nil {
+			continue
+		}
+		if v, _ := c["finish_reason"].(string); v != "" {
+			return held, true
+		}
+		d, _ := c["delta"].(map[string]any)
+		for _, k := range []string{"role", "content", "reasoning_content", "refusal"} {
+			if v, _ := d[k].(string); v != "" {
+				return held, true
+			}
+		}
+		if tcs, _ := d["tool_calls"].([]any); len(tcs) > 0 {
+			return held, true
+		}
+		if hasFunctionCall(d) {
+			return held, true
+		}
+	}
+	return held, false
+}
+
 func finishOnlyFrame(src map[string]any, finish string) map[string]any {
 	frame := map[string]any{
 		"object": "chat.completion.chunk",

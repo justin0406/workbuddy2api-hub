@@ -3374,6 +3374,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				st.status = http.StatusBadGateway
 				st.outcome = reqlog.OutcomeStreamError
 				log.Printf("WARN: [server] stream acct=%s model=%s: empty upstream stream (200+0 frames)", logfmt.Label(acct.UID, acct.Nickname), bareModel)
+			case upstream.IsOrphanMarkupError(sErr):
+				// 上游只吐出整行孤立的 DSML 闭标签（剥离后既无可见正文也无任何 tool_calls）：
+				// StreamHint 已在流尾改发 upstream_parse error 帧（Responses 翻成
+				// response.failed，Anthropic 翻成 error），防止客户端回合静默空转；此处
+				// 记为 stream_error 供面板排障，但不冷却账号（属模型偶发长上下文截断幻觉，
+				// 非账号限流或失效）。
+				st.status = http.StatusBadGateway
+				st.outcome = reqlog.OutcomeStreamError
+				log.Printf("WARN: [server] stream acct=%s model=%s: stripped %d orphan DSML closing tag line(s) with empty response (tool names known=%d)",
+					logfmt.Label(acct.UID, acct.Nickname), bareModel, repair.Residue(), len(declaredTools))
 			case sErr != nil:
 				if r.Context().Err() != nil {
 					st.outcome = reqlog.OutcomeInterrupted
@@ -3840,12 +3850,38 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			upstream.RestoreAggregatedIdentity(resp)
 		}
 		mrepair := upstream.RepairAggregatedResponse(resp, declaredTools, true)
+		if mrepair.ResidueOnly() {
+			// 与流式 IsOrphanMarkupError 同口径：上游只吐出整行孤立 DSML 闭标签，剥离后
+			// 既无可见正文也无任何 tool_calls——非流式回 502 upstream_parse，记账照记、
+			// 不罚账号（模型偶发长上下文幻觉，非账号故障）。
+			ud := usageDeltaFromResponse(resp)
+			credit, _, hasCredit := usageCreditTotal(resp)
+			recordAttempt(acct.UID, ud, credit, hasCredit, attemptStarted, 0)
+			if ud.HasCacheTokens {
+				st.cacheHit, st.cacheMiss, st.hasCache = int(ud.CacheHitTokens), int(ud.CacheMissTokens), true
+			}
+			if hasCredit {
+				st.credit = credit
+				st.hasCredit = true
+			}
+			msg := "upstream returned orphan native tool call closing tag(s) without call body"
+			log.Printf("WARN: [server] non-stream acct=%s model=%s: stripped %d orphan DSML closing tag line(s) with empty response (tool names known=%d)",
+				logfmt.Label(acct.UID, acct.Nickname), bareModel, mrepair.Residue(), len(declaredTools))
+			writeOpenAIError(w, http.StatusBadGateway, "upstream_parse", msg)
+			st.status = http.StatusBadGateway
+			st.outcome = reqlog.OutcomeHTTPError
+			st.toks = completionTokens(resp)
+			return
+		}
 		if n := mrepair.Converted(); n > 0 {
 			log.Printf("INFO: [server] non-stream model=%s: repaired %d native tool call(s) from assistant text (tool names known=%d)",
 				bareModel, n, len(declaredTools))
 		} else if m := mrepair.Seen(); m > 0 {
 			log.Printf("WARN: [server] non-stream model=%s: saw %d native tool call block(s) but repaired none (tool names known=%d)",
 				bareModel, m, len(declaredTools))
+		} else if k := mrepair.Residue(); k > 0 {
+			log.Printf("WARN: [server] non-stream acct=%s model=%s: stripped %d orphan DSML closing tag line(s) from assistant text (tool names known=%d)",
+				logfmt.Label(acct.UID, acct.Nickname), bareModel, k, len(declaredTools))
 		}
 		// issue #44 观测（非流式）：与流式同口径记下声明数与实际调用数。
 		st.toolsDeclared = len(declaredTools)
