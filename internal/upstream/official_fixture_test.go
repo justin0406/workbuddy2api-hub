@@ -31,6 +31,7 @@ type officialCase struct {
 	fixture string // testdata/official_xxx_head.txt
 	path    string // 对照的请求路径（夹具第一行里的）
 	chat    bool   // 走 chatHTTP（SSE 那条）而不是 HTTP
+	gl      bool   // true = 用国际版账号（realm 分叉：品牌 slug / X-Private-Data / 域名）
 	build   func(c *Client, a *auth.Auth, base string) *http.Request
 }
 
@@ -44,6 +45,10 @@ var dynamicHeader = map[string]bool{
 	"baggage": true, "authorization": true, "x-user-id": true,
 	"content-length": true, "host": true,
 	"content-encoding": true, "cookie": true, "x-device-token": true,
+	// x-userinfo = base64({"uin": <uid>, ...})，值随账号 uid 变（与 x-user-id 同类）。
+	"x-userinfo": true,
+	// x-refresh-token 值随账号的 refresh token 变（夹具里是 <REDACTED-REFRESH-TOKEN>）。
+	"x-refresh-token": true,
 	// x-domain 从上游 base 推出来，测试里 base 是 127.0.0.1 抓包监听，
 	// 生产环境才等于真实域；这条差异是脚手架造成的，不算产品缺陷。
 	"x-domain": true,
@@ -64,17 +69,12 @@ var transportHeader = map[string]bool{
 // 硬比，每次跟版都得动门禁，等于自己给自己放水。抹掉号码后，UA 少一段、品牌变了、
 // x-ide-version 消失照样会红。
 //
-// 只放开这两个头：x-stainless-package-version / x-stainless-runtime-version 这类不随
-// 配置走的版本号必须仍逐字钉住，所以不能对所有头一律抹版本号。
 // x-client-version 同属这一族（值就是 clientVersion(a)，可被 upstream.client_version
 // 覆盖）；它的**具体值**由 client_identity 测试逐字钉住，这里只抹号不改覆盖。
-// 不登记它的话，每次跟版都会红一条「官方夹具 5.11.3 / 项目 5.12.3」——而夹具是某一版
-// 真机原文，为了跟版去改夹具等于拿代码改证据。
-var versionedHeader = map[string]bool{
-	"user-agent":       true,
-	"x-ide-version":    true,
-	"x-client-version": true,
-}
+//
+// 只放开这三个头：x-stainless-package-version / x-stainless-runtime-version 这类不随
+// 配置走的版本号必须仍逐字钉住，所以不能对所有头一律抹版本号。
+var versionedHeader = map[string]bool{"user-agent": true, "x-ide-version": true, "x-client-version": true}
 
 // verPat 三段式版本号（5.9.3 / 2.165.0）。
 var verPat = regexp.MustCompile(`\d+\.\d+\.\d+`)
@@ -153,10 +153,10 @@ func TestParityValueScope(t *testing.T) {
 		key, official, ours string
 		same                bool
 	}{
-		{"user-agent", "WorkBuddy/5.9.3 WorkBuddy/5.9.3 CLI/2.165.0", "WorkBuddy/5.11.3 WorkBuddy/5.11.3 CLI/2.176.0", true},
-		{"user-agent", "WorkBuddy/5.9.3 WorkBuddy/5.9.3 CLI/2.165.0", "WorkBuddy/5.11.3 CLI/2.176.0", false},
+		{"user-agent", "WorkBuddy/5.9.3 WorkBuddy/5.9.3 CLI/2.165.0", "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0", true},
+		{"user-agent", "WorkBuddy/5.9.3 WorkBuddy/5.9.3 CLI/2.165.0", "WorkBuddy/5.12.3 CLI/2.181.0", false},
 		{"user-agent", "WorkBuddy/5.9.4 workbuddy-ai/5.9.4 CLI/2.165.0", "WorkBuddy/5.9.4 WorkBuddy/5.9.4 CLI/2.165.0", false},
-		{"x-ide-version", "5.9.3", "5.11.3", true},
+		{"x-ide-version", "5.9.3", "5.12.3", true},
 		{"x-stainless-package-version", "6.25.0", "6.26.0", false},
 		{"x-stainless-runtime-version", "v22.21.1", "v22.22.0", false},
 	}
@@ -183,7 +183,11 @@ func TestOfficialParity(t *testing.T) {
 	strict := mode != "report"
 
 	cn := &auth.Auth{UID: "uid-fixture", AccessToken: "AT", RefreshToken: "RT",
-		Nickname: "fixture", Domain: "www.workbuddy.cn"}
+		Nickname: "fixture", Domain: "www.workbuddy.cn", DeviceToken: "v3:dev-fixture"}
+	// 国际版账号：同一套生产代码，realm 由 domain 决定（X-Client-Product=workbuddy-ai、
+	// X-Private-Data=true、X-Domain=www.workbuddy.ai）。
+	glAuth := &auth.Auth{UID: "uid-fixture", AccessToken: "AT", RefreshToken: "RT",
+		Nickname: "fixture", Domain: "www.workbuddy.ai", DeviceToken: "v3:dev-fixture"}
 	meta := ChatMeta{
 		ConversationID:        "f7c6c392-e016-43bb-beca-ab918b436668",
 		ConversationRequestID: "01a194ad31c27d81804ee9915cf954fb",
@@ -193,6 +197,17 @@ func TestOfficialParity(t *testing.T) {
 	cases := []officialCase{
 		{
 			fixture: "official_chat_head.txt", path: "/v2/chat/completions", chat: true,
+			build: func(c *Client, a *auth.Auth, base string) *http.Request {
+				req, _ := http.NewRequest(http.MethodPost, base+"/v2/chat/completions",
+					strings.NewReader(`{"model":"x","messages":[]}`))
+				c.ChatHeaders(req, a, "", meta)
+				return req
+			},
+		},
+		{
+			// 国际版 5.13.4 真机 chat（2026-12-25 抓包）：头集合与顺序同国内 5.13.2，
+			// 只分叉版本段 / X-Client-Product=workbuddy-ai / X-Private-Data=true / 域名。
+			fixture: "official_gl_chat_head.txt", path: "/v2/chat/completions", chat: true, gl: true,
 			build: func(c *Client, a *auth.Auth, base string) *http.Request {
 				req, _ := http.NewRequest(http.MethodPost, base+"/v2/chat/completions",
 					strings.NewReader(`{"model":"x","messages":[]}`))
@@ -212,6 +227,59 @@ func TestOfficialParity(t *testing.T) {
 			},
 		},
 		{
+			// 国际版 5.13.4 真机 /v2/chat/busy（2026-12-25 抓包）：UA 走 RPC 族
+			// （workbuddy-ai/…），头集合同 CN 5.13.2。
+			fixture: "official_gl_chat_busy_head.txt", path: "/v2/chat/busy", gl: true,
+			build: func(c *Client, a *auth.Auth, base string) *http.Request {
+				c.ChatBaseGlobal = base
+				_, _ = c.ModelBusy(a, []string{"hy3"})
+				return nil
+			},
+		},
+		{
+			fixture: "official_report_cn_head.txt", path: "/v2/report",
+			build: func(c *Client, a *auth.Auth, base string) *http.Request {
+				c.ChatBaseCN = base
+				_ = c.ReportDesktopEvent(a, DesktopEvent{"eventCode": "fixture"})
+				return nil
+			},
+		},
+		{
+			// 国际版 5.13.4 真机 /v2/report（2026-12-25 抓包）：RPC 族 UA（slug 首段），
+			// 带 X-Device-Token 与 X-Client-*。
+			fixture: "official_gl_report_head.txt", path: "/v2/report", gl: true,
+			build: func(c *Client, a *auth.Auth, base string) *http.Request {
+				c.ChatBaseGlobal = base
+				_ = c.ReportDesktopEvent(a, DesktopEvent{"eventCode": "fixture"})
+				return nil
+			},
+		},
+		{
+			fixture: "official_refresh_cn_head.txt", path: "/v2/plugin/auth/token/refresh",
+			build: func(c *Client, a *auth.Auth, base string) *http.Request {
+				req, _ := http.NewRequest(http.MethodPost, base+"/v2/plugin/auth/token/refresh",
+					strings.NewReader(`{}`))
+				c.RefreshHeaders(req, a)
+				if resp, err := c.do(req, a, false); err == nil {
+					resp.Body.Close()
+				}
+				return nil
+			},
+		},
+		{
+			// 国际版 5.13.4 真机 /v2/plugin/auth/token/refresh（2026-12-25 抓包）。
+			fixture: "official_gl_refresh_head.txt", path: "/v2/plugin/auth/token/refresh", gl: true,
+			build: func(c *Client, a *auth.Auth, base string) *http.Request {
+				req, _ := http.NewRequest(http.MethodPost, base+"/v2/plugin/auth/token/refresh",
+					strings.NewReader(`{}`))
+				c.RefreshHeaders(req, a)
+				if resp, err := c.do(req, a, false); err == nil {
+					resp.Body.Close()
+				}
+				return nil
+			},
+		},
+		{
 			fixture: "official_v3config_head.txt", path: "/v3/config",
 			build: func(c *Client, a *auth.Auth, base string) *http.Request {
 				// 走生产函数而不是手拼头：fetchV3ConfigModelMap 会注入 X-Client-* 等
@@ -228,10 +296,15 @@ func TestOfficialParity(t *testing.T) {
 		t.Run(strings.TrimSuffix(strings.TrimPrefix(tc.fixture, "official_"), "_head.txt"), func(t *testing.T) {
 			offOrder, offVals := loadFixture(t, tc.fixture)
 
+			a := cn
+			if tc.gl {
+				a = glAuth
+			}
+
 			var raw string
 			c := probeClient()
 			raw = rawCaptured(t, false, func(base string) {
-				req := tc.build(c, cn, base)
+				req := tc.build(c, a, base)
 				if req == nil {
 					return // build 自己发了请求（如 ModelBusy）
 				}
@@ -240,7 +313,7 @@ func TestOfficialParity(t *testing.T) {
 				if tc.chat {
 					c.ChatBaseCN = base
 				}
-				resp, err := c.do(req, cn, tc.chat)
+				resp, err := c.do(req, a, tc.chat)
 				if err != nil {
 					return
 				}
