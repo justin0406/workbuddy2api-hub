@@ -358,17 +358,20 @@ func (c *Client) checkinUA(a *auth.Auth) string {
 }
 
 // resolveDeviceToken 解析本次请求的 X-Device-Token 取值。
-// 优先级：auth.Auth.DeviceToken（每号）> Client.DeviceToken（config 全局）> 文件兜底。
+// 优先级：配置了 DeviceTokenFile 时文件优先（外部供给器持续刷新，比分号落盘的
+// 静态旧值新鲜；读失败/为空才回落）> auth.Auth.DeviceToken（每号）> Client.DeviceToken（config 全局）。
 // 三者皆空/读失败则返回空串（调用方不注入该头，优雅降级）。
 func (c *Client) resolveDeviceToken(a *auth.Auth) string {
+	if c != nil && c.DeviceTokenFile != "" {
+		if tok := readDeviceTokenFile(c.DeviceTokenFile); tok != "" {
+			return tok
+		}
+	}
 	if a != nil && a.DeviceToken != "" {
 		return a.DeviceToken
 	}
 	if c != nil && c.DeviceToken != "" {
 		return c.DeviceToken
-	}
-	if c != nil && c.DeviceTokenFile != "" {
-		return readDeviceTokenFile(c.DeviceTokenFile)
 	}
 	return ""
 }
