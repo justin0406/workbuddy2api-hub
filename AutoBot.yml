@@ -59,7 +59,6 @@ upstream:
     - wicm84266964/Buddy2api
     - HXX-ita/workbuddy-checkin
     - thintsing/agent-checkin
-    - stevenwang288/WorkBuddy-Daily
     - gray0128/pi-workbuddy-connect
     - autumnsentiment/workbuddy-helper
     - GeekFong/traework-checkin-assistant
