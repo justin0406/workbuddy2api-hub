@@ -63,7 +63,7 @@ type harnessMetadataAgnt struct {
 // cliVersion 为出站 UA 的 CLI/ 段版本（空串时回落 defaultCliVersionCN）；
 // convKey 为会话键（cacheKeySource，决定 contextWindowId 的稳定性）；
 // convReqID 为会话轮级 ID（无会话键时的兜底种子）。
-func injectClientExtras(obj map[string]any, cliVersion, convKey, convReqID string) {
+func injectClientExtras(obj map[string]any, cliVersion, uid, convKey, convReqID string) {
 	if obj == nil {
 		return
 	}
@@ -74,7 +74,7 @@ func injectClientExtras(obj map[string]any, cliVersion, convKey, convReqID strin
 		obj["reasoning_summary"] = "auto"
 	}
 	if _, has := obj["extra_vars"]; !has {
-		obj["extra_vars"] = buildClientExtraVars(obj, cliVersion, convKey, convReqID)
+		obj["extra_vars"] = buildClientExtraVars(obj, cliVersion, uid, convKey, convReqID)
 	}
 }
 
@@ -111,7 +111,7 @@ func reasoningRequested(obj map[string]any) bool {
 //	interactionType: 恒 "prompt"（resolveModelInteractionType 在非 auxiliary/compaction/
 //	                 subagent 身份下落到 prompt）
 //	harnessMetadata: JSON 字符串（不是对象），见 harnessMetadata 结构体
-func buildClientExtraVars(obj map[string]any, cliVersion, convKey, convReqID string) map[string]any {
+func buildClientExtraVars(obj map[string]any, cliVersion, uid, convKey, convReqID string) map[string]any {
 	if cliVersion == "" {
 		cliVersion = defaultCliVersionCN
 	}
@@ -119,7 +119,7 @@ func buildClientExtraVars(obj map[string]any, cliVersion, convKey, convReqID str
 		SchemaVersion:   1,
 		HarnessVersion:  cliVersion,
 		StepIndex:       0,
-		ContextWindowID: contextWindowIDFor(convKey, convReqID),
+		ContextWindowID: contextWindowIDFor(uid, convKey, convReqID),
 		Agent:           harnessMetadataAgnt{Depth: 0},
 	})
 	if err != nil {
@@ -153,17 +153,23 @@ func trailingInitiator(obj map[string]any) string {
 // contextWindowIDFor 派生上下文窗口 ID（UUIDv7 形态，36 字符带横线）。
 //
 // 官方这个 id 是「一个上下文窗口一个 UUIDv7」：同一窗口的多轮请求同值，compaction 换新。
-// 本网关按会话键派生 → 同一会话稳定、不同会话不同；时间字段取进程启动毫秒（合法且
-// 可解码成真实时刻，不是每次新造的随机值），版本位 7 / variant 10 与客户端一致。
+// 本网关按 (账号, 会话键) 派生 → 同一账号同一会话稳定、不同会话不同、换到别的账号
+// 也是该号自己的窗口 ID（与 scope_meta.go 的会话头族隔离同口径，不把旧账号的上下文
+// 窗口引用带给新号）；时间字段取进程启动毫秒（合法且可解码成真实时刻，不是每次新造
+// 的随机值），版本位 7 / variant 10 与客户端一致。
+// uid 为空（直接调 prepareBodyOpt 的测试/工具路径）时退化为只按会话键派生。
 // 无会话键时回落轮级 ID 作种子；两者皆空（匿名/测试直调）取进程级固定值——仍是合法
 // UUIDv7，且保证同一进程内同一入参出同一字节（prepareBody 的确定性是既有测试约束）。
-func contextWindowIDFor(convKey, convReqID string) string {
+func contextWindowIDFor(uid, convKey, convReqID string) string {
 	seed := convKey
 	if seed == "" {
 		seed = convReqID
 	}
 	if seed == "" {
 		seed = "\x00no-conversation"
+	}
+	if uid != "" {
+		seed = uid + "|" + seed
 	}
 	sum := sha256.Sum256([]byte("wb2a:ctxwin:" + seed))
 	var b [16]byte

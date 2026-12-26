@@ -259,7 +259,7 @@ func prepareBodyOptConsole(src []byte, sanitize, brandGlobal bool, efforts map[s
 	// 客户端形态字段（cache_retention / reasoning_summary / extra_vars）：
 	// 放在 effort 归一与 thinking 注入之后（reasoning_summary 的判据要看最终档位），
 	// 与序列化共用同一次 map（见 payload_extras.go）。
-	injectClientExtras(obj, cliVersion, cacheConversation, convReqID)
+	injectClientExtras(obj, cliVersion, cacheUID, cacheConversation, convReqID)
 	// global 兜底 system（见 injectConsoleSystemObj）：同样并进这唯一一次 map 解析。
 	if consoleSystem {
 		injectConsoleSystemObj(obj)

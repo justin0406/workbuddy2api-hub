@@ -146,9 +146,9 @@ func TestClientExtrasPreserveClientExtraVars(t *testing.T) {
 
 // TestContextWindowIDStablePerConversation 同一会话稳定、不同会话不同、形态是 UUIDv7。
 func TestContextWindowIDStablePerConversation(t *testing.T) {
-	a1 := contextWindowIDFor("conv-a", "")
-	a2 := contextWindowIDFor("conv-a", "")
-	b := contextWindowIDFor("conv-b", "")
+	a1 := contextWindowIDFor("", "conv-a", "")
+	a2 := contextWindowIDFor("", "conv-a", "")
+	b := contextWindowIDFor("", "conv-b", "")
 	if a1 != a2 {
 		t.Errorf("同一会话 contextWindowId 不稳定: %q vs %q", a1, a2)
 	}
@@ -161,7 +161,7 @@ func TestContextWindowIDStablePerConversation(t *testing.T) {
 		}
 	}
 	// 无会话键时回落轮级 ID。
-	if contextWindowIDFor("", "req-1") == contextWindowIDFor("", "req-2") {
+	if contextWindowIDFor("", "", "req-1") == contextWindowIDFor("", "", "req-2") {
 		t.Errorf("无会话键时轮级 ID 未参与派生")
 	}
 }

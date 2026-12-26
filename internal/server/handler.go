@@ -2463,6 +2463,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// chatStreamTry 与直接调用等价，只多记一次上游尝试计数（硬闸用）。
 	chatStreamTry := func(acct *auth.Auth, body []byte, ip string, meta upstream.ChatMeta, timing *upstream.ChatTiming) (io.ReadCloser, int, []byte, error) {
 		rot.bumpUpstreamTry()
+		// 会话/链路头族按本次尝试账号隔离：同账号稳定，换号不沿用上一账号的
+		// X-Conversation-ID / X-Conversation-Request-ID / X-Root-Request-ID / X-Trace-ID
+		// 与 baggage/body 里的同一组 ID（见 upstream/scope_meta.go）。
+		if acct != nil {
+			meta = meta.ForAccount(acct.UID)
+		}
 		return h.cfg.Upstream.ChatStreamContext(r.Context(), acct, body, ip, meta, timing)
 	}
 	for i := 0; i < h.cfg.MaxRotate; i++ {
@@ -3191,7 +3197,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 显式限额 / 工具参数截断 / 续写请求失败 → 自动降级为今天的截断终态。
 			// 本轮生效档位对应的输出预算下限：续写/救援段从原始 body 重建，靠它把
 			// max_tokens 补回可用值（与出站抬额度同一口径、按目录封顶，见 upstream.OutputBudgetFloor）。
-			cont := newContinueReaderWithFloor(r.Context(), h.cfg.Upstream, acct, body, clientIP, chatMeta, rc,
+			cont := newContinueReaderWithFloor(r.Context(), h.cfg.Upstream, acct, body, clientIP, chatMeta.ForAccount(acct.UID), rc,
 				h.cfg.Upstream.OutputBudgetFloor(acct.Realm(), curModel, hopTiming.Effort))
 			// 立刻挂到关闭闸上：下面 StreamHint panic 时也不会漏掉这条上游 body。
 			openCont = cont
@@ -3241,7 +3247,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					rc = rc2
 					st.prep, st.do = hopTiming.Prep, hopTiming.Do
 					st.effort, st.effortReq = hopTiming.Effort, hopTiming.RequestedEffort
-					cont = newContinueReaderWithFloor(r.Context(), h.cfg.Upstream, acct, body, clientIP, chatMeta, rc,
+					cont = newContinueReaderWithFloor(r.Context(), h.cfg.Upstream, acct, body, clientIP, chatMeta.ForAccount(acct.UID), rc,
 						h.cfg.Upstream.OutputBudgetFloor(acct.Realm(), curModel, hopTiming.Effort))
 					openCont = cont // 旧的那条上面已显式 Close；关闭闸跟到新的这条
 					live := h.loadLive()
@@ -3560,7 +3566,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		var pseudoResp map[string]any
 		if peek.Stream {
 			st.status = http.StatusOK
-			cont := newContinueReaderWithFloor(r.Context(), h.cfg.Upstream, acct, body, clientIP, chatMeta, rc,
+			cont := newContinueReaderWithFloor(r.Context(), h.cfg.Upstream, acct, body, clientIP, chatMeta.ForAccount(acct.UID), rc,
 				h.cfg.Upstream.OutputBudgetFloor(acct.Realm(), curModel, hopTiming.Effort))
 			live := h.loadLive()
 			cont.narrationOff = live.NarrationOff
