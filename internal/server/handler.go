@@ -3427,10 +3427,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 							logfmt.Label(acct.UID, acct.Nickname), bareModel, kind, logfmt.Truncate(payload, 200))
 					}
 				}
-			case stats.FinishReason() == "abort" || stats.FinishReason() == "aborted":
-				// 上游显式剪流：末帧 finish_reason=abort/aborted。既不是正常收尾，
-				// 也不是 SSE 错误帧——HTTP 200 与已转发的字节都改不了，只能把观测口径
-				// 拉正，否则这条流在面板里永远是 success（吸收上游 #387）。
+			case abnormalFinishReason(stats.FinishReason()):
+				// 上游显式剪流：末帧 finish_reason=abort/aborted/error/network_error。
+				// 既不是正常收尾，也不是 SSE 错误帧——HTTP 200 与已转发的字节都改不了，
+				// 只能把观测口径拉正，否则这条流在面板里永远是 success（吸收上游 #387，
+				// 异常名单对齐上游 3cd9f52 补 error/network_error）。
 				// 不罚号：剪流可能来自客户端主动取消，归属判不准。
 				st.finishReason = stats.FinishReason()
 				if r.Context().Err() != nil {
@@ -3918,6 +3919,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		st.status = http.StatusOK
 		st.outcome = reqlog.OutcomeSuccess
+		// 非流式（含伪流式聚合）同样要认异常终态：上游在聚合体里用 abort/error 收尾，
+		// 此前这里无条件记 success（面板查不到失败请求，issue #432 / 上游 534f126）。
+		st.finishReason = responseFinishReason(resp)
+		if abnormalFinishReason(st.finishReason) {
+			if r.Context().Err() != nil {
+				st.outcome = reqlog.OutcomeInterrupted
+			} else {
+				st.outcome = reqlog.OutcomeStreamError
+			}
+		}
 		st.toks = completionTokens(resp)
 		if ud.HasCacheTokens {
 			st.cacheHit, st.cacheMiss, st.hasCache = int(ud.CacheHitTokens), int(ud.CacheMissTokens), true
@@ -5067,4 +5078,27 @@ func (h *Handler) hintOf(kind upstream.ErrKind, body, bareModel string, hasImage
 		msg = uerr.Msg
 	}
 	return upstream.GatewayHint(kind, msg, h.hintContext(bareModel, hasImage))
+}
+
+// abnormalFinishReason 报告上游终态 finish_reason 是否属于「异常剪流」：
+// abort/aborted/error/network_error 都不是正常收尾，请求记录不得记 success
+// （流式与非流式/伪流式聚合出口共用同一口径）。
+func abnormalFinishReason(s string) bool {
+	switch strings.TrimSpace(strings.ToLower(s)) {
+	case "error", "abort", "aborted", "network_error":
+		return true
+	}
+	return false
+}
+
+// responseFinishReason 取非流式聚合响应第一个 choice 的 finish_reason（空 = 没给）。
+func responseFinishReason(resp map[string]any) string {
+	choices, _ := resp["choices"].([]any)
+	for _, ci := range choices {
+		c, _ := ci.(map[string]any)
+		if fr, _ := c["finish_reason"].(string); strings.TrimSpace(fr) != "" {
+			return strings.TrimSpace(fr)
+		}
+	}
+	return ""
 }
