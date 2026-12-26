@@ -31,7 +31,7 @@ const consoleBody = `{
 
 func prepareForConsoleTest(t *testing.T, src []byte, console bool) []byte {
 	t.Helper()
-	out, _, _ := prepareBodyOptConsole(src, true, false, nil, nil, nil, "global", nil, "u-1", "conv-1", true, 0, "turn-1", "trace-1", console)
+	out, _, _ := prepareBodyOptConsole(src, true, false, nil, nil, nil, "global", nil, "u-1", "conv-1", true, 0, "turn-1", "trace-1", "", console)
 	return out
 }
 
@@ -39,7 +39,7 @@ func prepareForConsoleTest(t *testing.T, src []byte, console bool) []byte {
 func TestPrepareBodyConsoleMatchesLegacyTwoPass(t *testing.T) {
 	src := []byte(consoleBody)
 
-	legacyPrepared, _, _ := prepareBodyOpt(src, true, false, nil, nil, nil, "global", nil, "u-1", "conv-1", true, 0, "turn-1", "trace-1")
+	legacyPrepared, _, _ := prepareBodyOpt(src, true, false, nil, nil, nil, "global", nil, "u-1", "conv-1", true, 0, "turn-1", "trace-1", "")
 	legacy := ensureConsoleSystem(legacyPrepared)
 
 	got := prepareForConsoleTest(t, src, true)
@@ -90,7 +90,7 @@ func TestPrepareBodyConsoleSkipsWhenFirstIsSystem(t *testing.T) {
 	src := []byte(`{"model":"m","messages":[{"role":"system","content":"You are Buddy."},{"role":"user","content":"hi"}]}`)
 	got := prepareForConsoleTest(t, src, true)
 
-	legacyPrepared, _, _ := prepareBodyOpt(src, true, false, nil, nil, nil, "global", nil, "u-1", "conv-1", true, 0, "turn-1", "trace-1")
+	legacyPrepared, _, _ := prepareBodyOpt(src, true, false, nil, nil, nil, "global", nil, "u-1", "conv-1", true, 0, "turn-1", "trace-1", "")
 	legacy := ensureConsoleSystem(legacyPrepared)
 
 	if !bytes.Equal(legacy, got) {
@@ -114,7 +114,7 @@ func TestPrepareBodyConsoleSkipsWhenFirstIsSystem(t *testing.T) {
 // 与原 prepareBodyOpt 一个字节都不差。
 func TestPrepareBodyConsoleOffIsByteIdenticalToPrepareBodyOpt(t *testing.T) {
 	src := []byte(consoleBody)
-	want, _, _ := prepareBodyOpt(src, true, false, nil, nil, nil, "global", nil, "u-1", "conv-1", true, 0, "turn-1", "trace-1")
+	want, _, _ := prepareBodyOpt(src, true, false, nil, nil, nil, "global", nil, "u-1", "conv-1", true, 0, "turn-1", "trace-1", "")
 	got := prepareForConsoleTest(t, src, false)
 	if !bytes.Equal(want, got) {
 		t.Fatalf("console=false 必须与 prepareBodyOpt 完全一致\nwant=%s\n got=%s", want, got)

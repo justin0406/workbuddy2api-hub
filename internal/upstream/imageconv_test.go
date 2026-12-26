@@ -131,12 +131,12 @@ func TestPrepareBodyConvertsBMPImage(t *testing.T) {
 		dataURL("image/bmp", makeBMP(t, 2, 2)) + `"}}]}]}`)
 
 	ImageFormatConvert.Store(false)
-	if out, _, _ := prepareBodyOpt(body, false, false, nil, nil, nil, "cn", nil, "", "", false, 0, "", ""); bytes.Contains(out, []byte("data:image/bmp")) == false {
+	if out, _, _ := prepareBodyOpt(body, false, false, nil, nil, nil, "cn", nil, "", "", false, 0, "", "", ""); bytes.Contains(out, []byte("data:image/bmp")) == false {
 		t.Fatal("关闭开关时应原样透传 BMP")
 	}
 	ImageFormatConvert.Store(true)
 	defer ImageFormatConvert.Store(false)
-	out, _, _ := prepareBodyOpt(body, false, false, nil, nil, nil, "cn", nil, "", "", false, 0, "", "")
+	out, _, _ := prepareBodyOpt(body, false, false, nil, nil, nil, "cn", nil, "", "", false, 0, "", "", "")
 	if bytes.Contains(out, []byte("data:image/bmp")) {
 		t.Fatal("打开开关后 BMP 应已被转成 PNG")
 	}
