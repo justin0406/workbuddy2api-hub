@@ -266,7 +266,8 @@ function mdAvailabilityOf(m, locks, recent) {
   if (ev) {
     const status = Number(ev.status || 0);
     const when = ev.time ? new Date(ev.time).toLocaleString('zh-CN', { hour12: false }) : '';
-    if (ev.outcome === 'success' || (status >= 200 && status < 300)) {
+    // 与事件表 eventOK 同口径：outcome 优先，旧归档回退 status（该函数在此切片外，不能直调）
+    if (ev.outcome ? ev.outcome === 'success' : (status >= 200 && status < 300)) {
       return { key: 'ok', label: '可用', cls: 'ok',
         tip: '最近一次真实请求成功' + (when ? ' · ' + when : '') };
     }
