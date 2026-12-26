@@ -64,13 +64,18 @@ function renderEventTable() {
   const modelFilter = ($('eventFilterModel') && $('eventFilterModel').value) || '';
   const acctFilter = ($('eventFilterAccount') && $('eventFilterAccount').value) || '';
   const statusFilter = ($('eventFilterStatus') && $('eventFilterStatus').value) || '';
+  // 成败以 outcome 为准（issue #440）：SSE 提前提交 200（keepalive）后逻辑失败的事件，
+  // 归档里是 status=200 + ok=false + outcome=http_error/stream_error；只看 status
+  // 会把它当成功展示并混进「成功」筛选。无 outcome 的老行沿用 status/ok 判定。
+  const eventOk = e => (e && e.outcome) ? e.outcome === 'success'
+    : !!(e && (e.ok || (e.status >= 200 && e.status < 300)));
 
   let filtered = rawEventsData.filter(e => {
     if (modelFilter && e.model !== modelFilter) return false;
     if (acctFilter && e.account !== acctFilter) return false;
-    if (statusFilter === 'success' && !(e.ok || (e.status >= 200 && e.status < 300))) return false;
+    if (statusFilter === 'success' && !eventOk(e)) return false;
     if (statusFilter === '429' && e.status !== 429) return false;
-    if (statusFilter === 'error' && (e.ok || (e.status >= 200 && e.status < 300))) return false;
+    if (statusFilter === 'error' && eventOk(e)) return false;
     if (typeof reqMatch === 'function' && typeof reqFilter !== 'undefined' && reqFilter && reqFilter.q && !reqMatch(e, { q: reqFilter.q, outcome: '' })) return false;
     return true;
   });
@@ -107,6 +112,11 @@ function renderEventTable() {
       resTag = '<span class="tag-badge tag-warn">429 限流</span>';
     } else if (e.status && (e.status < 200 || e.status >= 300)) {
       resTag = '<span class="tag-badge tag-error">' + e.status + ' 错误</span>';
+    } else if (e.outcome && e.outcome !== 'success') {
+      // 状态码 2xx 但逻辑失败（SSE 已提交后出错/中断/被剪流）：按 outcome 标失败。
+      const olabel = ({ http_error: 'HTTP 错误', stream_error: '流错误', interrupted: '中断' })[e.outcome] || '失败';
+      const ocls = e.outcome === 'interrupted' ? 'tag-warn' : 'tag-error';
+      resTag = '<span class="tag-badge ' + ocls + '">' + esc(olabel) + '</span>';
     }
 
     const reqProto = (e.mode === 'stream' || (e.path && e.path.includes('responses'))) ? 'SSE' : 'POST';
