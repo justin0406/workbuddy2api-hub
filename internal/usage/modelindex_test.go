@@ -2,6 +2,7 @@ package usage
 
 import (
 	"fmt"
+	"github.com/justin0406/workbuddy2api-hub/internal/cst"
 	"testing"
 	"time"
 )
@@ -30,7 +31,7 @@ func oldUsedFn(r *Recorder) func(uid, model, realm string, from, to time.Time) i
 func seedIndexFixture(t *testing.T) *Recorder {
 	t.Helper()
 	r := New("")
-	base := time.Date(2026, 12, 8, 0, 0, 0, 0, time.Local)
+	base := time.Date(2026, 12, 8, 0, 0, 0, 0, cst.Loc)
 	models := []string{"m1", "m2", "cn:m3", ""}
 	uids := []string{"u1", "u2"}
 	realms := []string{"cn", "global", ""}
@@ -98,7 +99,7 @@ func TestModelIndexMatchesOldUsedFn(t *testing.T) {
 		t.Fatalf("索引为空，fixture 没造出桶")
 	}
 
-	base := time.Date(2026, 12, 8, 0, 0, 0, 0, time.Local)
+	base := time.Date(2026, 12, 8, 0, 0, 0, 0, cst.Loc)
 	uids := []string{"u1", "u2", "u3"}
 	models := []string{"m1", "m2", "m3", "cn:m3", "(unknown)", "nope"}
 	realms := []string{"", "cn", "global", "CN"}
@@ -149,7 +150,7 @@ func TestModelIndexMatchesOldUsedFnOnEveryPair(t *testing.T) {
 	oldFn := oldUsedFn(r)
 	ix := r.BuildModelIndex()
 
-	base := time.Date(2026, 12, 8, 0, 0, 0, 0, time.Local)
+	base := time.Date(2026, 12, 8, 0, 0, 0, 0, cst.Loc)
 	pairs := [][3]string{}
 	for _, uid := range []string{"u1", "u2"} {
 		for _, model := range []string{"m1", "m2", "m3", "(unknown)"} {
@@ -205,7 +206,7 @@ func TestModelIndexCacheReusesAndRefreshes(t *testing.T) {
 // TestModelIndexMatchesOldAfterRollup 折叠/淘汰之后，新旧口径仍逐位一致。
 func TestModelIndexMatchesOldAfterRollup(t *testing.T) {
 	r := New("")
-	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.Local)
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, cst.Loc)
 	for d := 0; d < 200; d++ {
 		for h := 0; h < 3; h++ {
 			ts := now.Add(-time.Duration(d)*24*time.Hour - time.Duration(h)*time.Hour)

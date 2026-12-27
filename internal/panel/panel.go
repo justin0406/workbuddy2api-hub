@@ -1706,7 +1706,7 @@ func (p *Panel) accountDisable(w http.ResponseWriter, r *http.Request) {
 		Reason string `json:"reason"`
 	}
 	if r.Body != nil {
-		_ = json.NewDecoder(r.Body).Decode(&req) // 空 body/非法 JSON 不算错：保持默认
+		_ = decodeJSONBody(w, r, panelJSONBodyMax, &req) // 空 body/非法 JSON 不算错：保持默认
 	}
 	if v := strings.TrimSpace(req.Reason); v != "" {
 		reason = v
@@ -1761,7 +1761,7 @@ func (p *Panel) accountGroup(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Group string `json:"group"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(w, r, panelJSONBodyMax, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
@@ -1783,7 +1783,7 @@ func (p *Panel) accountRemark(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Remark string `json:"remark"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(w, r, panelJSONBodyMax, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
@@ -2282,7 +2282,14 @@ func (p *Panel) packages(w http.ResponseWriter, r *http.Request) {
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
-	raw, _ := json.Marshal(v)
+	raw, err := json.Marshal(v)
+	if err != nil {
+		// 序列化失败绝不能仍回 200 空 body（前端 .json().catch(()=>({})) 会当零值渲染）：
+		// 明确 500 + 错误 JSON，并留下日志便于定位不可序列化的值（chan/func/NaN 等）。
+		log.Printf("panel: writeJSON marshal failed: %v", err)
+		status = http.StatusInternalServerError
+		raw = []byte(`{"ok":false,"error":"internal json encode error"}`)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_, _ = w.Write(raw)
@@ -2349,7 +2356,7 @@ func (p *Panel) modelToggle(w http.ResponseWriter, r *http.Request) {
 		Off   bool   `json:"off"`
 		Note  string `json:"note"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(w, r, panelJSONBodyMax, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad json: "+err.Error())
 		return
 	}

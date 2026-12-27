@@ -32,7 +32,7 @@ func (p *Panel) setModelEffort(w http.ResponseWriter, r *http.Request) {
 		ID     string `json:"id"`
 		Effort string `json:"effort"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
+	if err := decodeJSONBody(w, r, panelJSONBodyMax, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "parse body: "+err.Error())
 		return
 	}

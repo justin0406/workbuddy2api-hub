@@ -1,9 +1,7 @@
 package panel
 
 import (
-	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 
 	"github.com/justin0406/workbuddy2api-hub/internal/proxypool"
@@ -45,15 +43,12 @@ func (p *Panel) proxyReady(w http.ResponseWriter) bool {
 }
 
 func proxyBody(w http.ResponseWriter, r *http.Request, dst any) bool {
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-	dec := json.NewDecoder(r.Body)
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid proxy request body")
-		return false
-	}
-	if err := dec.Decode(new(any)); err != io.EOF {
-		writeErr(w, http.StatusBadRequest, "proxy request body must contain one JSON value")
+	if err := decodeJSONBodyStrict(w, r, 1<<20, dst); err != nil {
+		if errors.Is(err, errTrailingJSON) {
+			writeErr(w, http.StatusBadRequest, "proxy request body must contain one JSON value")
+		} else {
+			writeErr(w, http.StatusBadRequest, "invalid proxy request body")
+		}
 		return false
 	}
 	return true

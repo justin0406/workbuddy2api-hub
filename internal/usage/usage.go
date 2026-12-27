@@ -35,6 +35,8 @@ import (
 	"time"
 
 	"github.com/justin0406/workbuddy2api-hub/internal/safefile"
+
+	"github.com/justin0406/workbuddy2api-hub/internal/cst"
 )
 
 // hourlyKeep 小时桶的保留时长；超出后折叠为日桶。
@@ -97,7 +99,7 @@ func init() {
 	}
 }
 
-// hourLayout / dayLayout 分片键的时间格式（本地时区，与用户直觉一致）。
+// hourLayout / dayLayout 分片键的时间格式（CST 固定时区，与调度/用量「今天」口径一致）。
 const (
 	hourLayout = "2006-01-02T15"
 	dayLayout  = "2006-01-02"
@@ -302,13 +304,13 @@ func (r *Recorder) Add(now time.Time, realm, uid, model string, d Delta, ok bool
 	if model == "" {
 		model = "(unknown)"
 	}
-	// 入桶前归一到本地时区：读侧（Rollup / 查询 / 日志回读）一律用
-	// time.ParseInLocation(..., time.Local) 还原，写侧若带着别的时区的时间戳，
+	// 入桶前归一到 CST（internal/cst，固定 UTC+8，与调度/任务历史/日志按天切日同口径）：
+	// 读侧（Rollup / 查询 / 日志回读）一律用 time.ParseInLocation(..., cst.Loc) 还原，写侧若带着别的时区的时间戳，
 	// 同一个物理时刻会落进不同的小时键——跨日边界上表现为「昨天的桶里出现今天的量」
 	// 或两份本该合并的记录被拆开。
 	// 当前 4 个调用点都传 time.Now()，所以这是防御性加固而非在修活跃缺陷；
 	// 但入参是公开 API 的一部分，交给调用方决定时区迟早会被误用。
-	now = now.Local()
+	now = now.In(cst.Loc)
 	scope := "h:" + now.Format(hourLayout)
 	key := scope + "|" + realm + "|" + uid + "|" + model + "|" + d.ModelRate
 
@@ -423,7 +425,7 @@ func (r *Recorder) Rollup(now time.Time) {
 		if !strings.HasPrefix(b.Scope, "h:") {
 			continue
 		}
-		ts, err := time.ParseInLocation(hourLayout, strings.TrimPrefix(b.Scope, "h:"), time.Local)
+		ts, err := time.ParseInLocation(hourLayout, strings.TrimPrefix(b.Scope, "h:"), cst.Loc)
 		if err != nil {
 			continue
 		}
@@ -475,7 +477,7 @@ func (r *Recorder) Rollup(now time.Time) {
 		if !strings.HasPrefix(b.Scope, "d:") {
 			continue
 		}
-		ts, err := time.ParseInLocation(dayLayout, strings.TrimPrefix(b.Scope, "d:"), time.Local)
+		ts, err := time.ParseInLocation(dayLayout, strings.TrimPrefix(b.Scope, "d:"), cst.Loc)
 		if err != nil {
 			continue
 		}
@@ -540,20 +542,20 @@ func parseShardName(name string) (string, bool) {
 	if len(day) != len(dayLayout) {
 		return "", false
 	}
-	ts, err := time.ParseInLocation(dayLayout, day, time.Local)
+	ts, err := time.ParseInLocation(dayLayout, day, cst.Loc)
 	if err != nil || ts.Format(dayLayout) != day {
 		return "", false
 	}
 	return day, true
 }
 
-// shardCutoffDay 是按 shardKeepDays 算出的分片窗口下界（本地日历日，含当天）。
+// shardCutoffDay 是按 shardKeepDays 算出的分片窗口下界（CST 日历日，含当天）。
 func shardCutoffDay(now time.Time) string {
 	n := shardKeepDays
 	if n < 1 {
 		n = 1
 	}
-	return now.Local().AddDate(0, 0, -(n - 1)).Format(dayLayout)
+	return now.In(cst.Loc).AddDate(0, 0, -(n - 1)).Format(dayLayout)
 }
 
 // byDayAddLocked 把桶 key 挂到某自然日的二级索引。调用方必须持 mu。
@@ -1208,13 +1210,13 @@ func (w Window) bounds() (time.Time, time.Time) {
 	return time.Now().Truncate(time.Hour).Add(-time.Duration(h-1) * time.Hour), time.Time{}
 }
 
-// bucketTime 把桶 scope 解析成本地时间；脏 scope 返回 false（不进任何口径）。
+// bucketTime 把桶 scope 解析成 CST 时间；脏 scope 返回 false（不进任何口径）。
 func bucketTime(scope string) (time.Time, bool) {
 	if strings.HasPrefix(scope, "h:") {
-		ts, err := time.ParseInLocation(hourLayout, strings.TrimPrefix(scope, "h:"), time.Local)
+		ts, err := time.ParseInLocation(hourLayout, strings.TrimPrefix(scope, "h:"), cst.Loc)
 		return ts, err == nil
 	}
-	ts, err := time.ParseInLocation(dayLayout, strings.TrimPrefix(scope, "d:"), time.Local)
+	ts, err := time.ParseInLocation(dayLayout, strings.TrimPrefix(scope, "d:"), cst.Loc)
 	return ts, err == nil
 }
 

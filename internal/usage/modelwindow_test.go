@@ -1,6 +1,7 @@
 package usage
 
 import (
+	"github.com/justin0406/workbuddy2api-hub/internal/cst"
 	"testing"
 	"time"
 )
@@ -79,7 +80,7 @@ func TestModelWindowSortedStable(t *testing.T) {
 // 断言会随时钟漂移）。
 func TestModelWindowRespectsWindowBounds(t *testing.T) {
 	r := New("")
-	base := time.Date(2026, 3, 1, 10, 0, 0, 0, time.Local)
+	base := time.Date(2026, 3, 1, 10, 0, 0, 0, cst.Loc)
 	in := Delta{TotalTokens: 10, HasTotal: true}
 	r.Add(base, "cn", "u1", "m1", in, true)                  // 10:00 桶
 	r.Add(base.Add(2*time.Hour), "cn", "u1", "m1", in, true) // 12:00 桶
@@ -95,7 +96,7 @@ func TestModelWindowRespectsWindowBounds(t *testing.T) {
 // 窗口边界（含端点）：From 之前与 To 之后的桶都排除，端点上的桶保留。
 func TestModelWindowKeepsBoundaryBucket(t *testing.T) {
 	r := New("")
-	base := time.Date(2026, 3, 1, 10, 0, 0, 0, time.Local)
+	base := time.Date(2026, 3, 1, 10, 0, 0, 0, cst.Loc)
 	in := Delta{TotalTokens: 10, HasTotal: true}
 	r.Add(base, "cn", "u1", "m1", in, true)                  // 桶起点 10:00
 	r.Add(base.Add(3*time.Hour), "cn", "u1", "m1", in, true) // 桶起点 13:00
@@ -121,7 +122,7 @@ func TestModelWindowNilRecorder(t *testing.T) {
 // 零值窗口 = 全历史（与 Snapshot 同一口径），不能返回空表。
 func TestModelWindowZeroWindowReturnsAll(t *testing.T) {
 	r := New("")
-	base := time.Date(2026, 1, 2, 3, 0, 0, 0, time.Local)
+	base := time.Date(2026, 1, 2, 3, 0, 0, 0, cst.Loc)
 	r.Add(base, "cn", "u1", "m1", Delta{TotalTokens: 42, HasTotal: true}, true)
 
 	rows := r.ModelWindow(Window{})
@@ -165,7 +166,7 @@ func TestModelWindowFirstAtUsesEarliestBucket(t *testing.T) {
 		t.Fatalf("应有 1 行，得到 %d: %+v", len(rows), rows)
 	}
 	// 用与桶 scope 同一套格式换算，避免时区/整点截断方式不同带来的偏差。
-	want, err := time.ParseInLocation(hourLayout, now.Add(-90*time.Minute).Format(hourLayout), time.Local)
+	want, err := time.ParseInLocation(hourLayout, now.Add(-90*time.Minute).In(cst.Loc).Format(hourLayout), cst.Loc)
 	if err != nil {
 		t.Fatalf("换算整点失败: %v", err)
 	}

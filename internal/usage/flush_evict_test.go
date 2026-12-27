@@ -2,6 +2,7 @@ package usage
 
 import (
 	"fmt"
+	"github.com/justin0406/workbuddy2api-hub/internal/cst"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -142,7 +143,7 @@ func TestDayBucketEviction(t *testing.T) {
 
 	path := filepath.Join(t.TempDir(), "usage.json")
 	r := New(path)
-	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.Local)
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, cst.Loc)
 
 	put := func(scope string, tokens int64) {
 		key := scope + "|cn|u1|m1|"
@@ -187,15 +188,15 @@ func TestDayBucketEviction(t *testing.T) {
 
 	// 淘汰不能破坏统计语义：查超期区间返回空/零，不报错不 panic。
 	snap := r.SnapshotWindow(Window{
-		From: time.Date(2026, 10, 1, 0, 0, 0, 0, time.Local),
-		To:   time.Date(2026, 11, 30, 0, 0, 0, 0, time.Local),
+		From: time.Date(2026, 10, 1, 0, 0, 0, 0, cst.Loc),
+		To:   time.Date(2026, 11, 30, 0, 0, 0, 0, cst.Loc),
 	}, nil, nil)
 	if snap.Totals.Requests != 0 || snap.Totals.TotalTokens != 0 {
 		t.Fatalf("超期区间查询应为空，得到 %+v", snap.Totals)
 	}
 	rows := r.ModelWindow(Window{
-		From: time.Date(2026, 10, 1, 0, 0, 0, 0, time.Local),
-		To:   time.Date(2026, 11, 30, 0, 0, 0, 0, time.Local),
+		From: time.Date(2026, 10, 1, 0, 0, 0, 0, cst.Loc),
+		To:   time.Date(2026, 11, 30, 0, 0, 0, 0, cst.Loc),
 	})
 	if len(rows) != 0 {
 		t.Fatalf("超期区间 ModelWindow 应为空，得到 %+v", rows)

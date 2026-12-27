@@ -6,7 +6,6 @@
 package panel
 
 import (
-	"io"
 	"log"
 	"net/http"
 	"os"
@@ -43,7 +42,7 @@ func (p *Panel) saveConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotImplemented, "config api not available")
 		return
 	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	raw, err := readBodyLimit(r, 1<<20)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "read body: "+err.Error())
 		return

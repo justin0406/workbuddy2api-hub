@@ -1401,7 +1401,7 @@ func (p *Panel) transferRollback(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		BackupID string `json:"backup_id"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(w, r, panelJSONBodyMax, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}

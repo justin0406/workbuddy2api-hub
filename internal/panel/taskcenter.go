@@ -9,7 +9,6 @@
 package panel
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -216,7 +215,7 @@ func (p *Panel) tasksRunQueue(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Concurrency int `json:"concurrency"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	_ = decodeJSONBody(w, r, panelJSONBodyMax, &body)
 	if body.Concurrency < 1 {
 		body.Concurrency = 1
 	}
