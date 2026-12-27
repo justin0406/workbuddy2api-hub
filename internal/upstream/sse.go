@@ -1015,18 +1015,17 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 		if fl == nil || br == nil {
 			return
 		}
-		switch n := br.Buffered(); {
-		case n == 0:
-			TouchWriteDeadline(w)
-			fl.Flush()
-		case n < 8192:
-			// 帧很小（~200B），缓冲还有 8KB 以上时必然含完整帧，不必扫。
+		if n := br.Buffered(); n > 0 {
+			// 统一 Peek + 找换行，不再按「缓冲 ≥8KB 必含完整行」估算：上游把一条长行
+			// 分多次写（>8KB 的大 tool_call 参数增量帧）时缓冲里可能只有半行、没有
+			// 换行，此时不 flush 会让已写出的上一帧停在本进程/内核缓冲里等上游停顿。
 			p, _ := br.Peek(n)
-			if bytes.IndexByte(bytes.TrimLeft(p, "\r\n"), '\n') < 0 {
-				TouchWriteDeadline(w)
-				fl.Flush()
+			if bytes.IndexByte(bytes.TrimLeft(p, "\r\n"), '\n') >= 0 {
+				return // 本地缓冲里已有完整下一帧，紧接着就会继续写
 			}
 		}
+		TouchWriteDeadline(w)
+		fl.Flush()
 	}
 
 	// toolCallState 跨帧记录 delta.tool_calls 的身份字段（按 choice + tool index），
