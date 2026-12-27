@@ -232,7 +232,14 @@ func (h *Handler) modelAlias(realm, bare string) (string, bool) {
 	if bare == "" {
 		return "", false
 	}
-	aliases := h.loadLive().ModelAliases
+	live := h.loadLive()
+	// WB-20：生产路径（livecfg.Holder）带预计算匹配器：精确查表 + 已小写化排序的通配表，
+	// 热路径零 ToLower 分配。
+	if live.ModelAliasMatcher != nil {
+		return live.ModelAliasMatcher.Lookup(realm, bare)
+	}
+	// 静态配置/测试裸用路径（未经 Holder.Store）：保持原查找语义。
+	aliases := live.ModelAliases
 	key := strings.ToLower(realm) + ":" + strings.ToLower(bare)
 	if target, ok := aliases[key]; ok {
 		return target, true
@@ -5163,15 +5170,54 @@ func (h *Handler) hintContext(bareModel string, hasImage bool) upstream.HintCont
 	if bareModel == "" {
 		return ctx
 	}
-	for _, mi := range cachedModelsSnapshot() {
-		if mi.ID == bareModel {
-			ctx.ModelInCatalog = true
-			ctx.ModelSupportsImages = mi.SupportsImages
-			ctx.ModelSupportsImagesKnown = mi.SupportsImagesSet
-			return ctx
-		}
+	// WB-20：模型目录按 ID 预计算索引（随 dynamicModelsCache 快照变化重建），O(1) 命中。
+	if mi, ok := cachedModelInfo(bareModel); ok {
+		ctx.ModelInCatalog = true
+		ctx.ModelSupportsImages = mi.SupportsImages
+		ctx.ModelSupportsImagesKnown = mi.SupportsImagesSet
 	}
 	return ctx
+}
+
+// modelCatalogIndex 是 cachedModelsSnapshot 按 ID 的预计算索引（WB-20）：错误风暴
+// 下 hintContext 不再逐次线性扫模型目录。缓存以 (ids 底层切片首地址, 长度, fetched)
+// 标识源快照，源变化自动重建，不依赖 dynamicModelsCache 写入点（测试/热更新同口径）。
+var modelCatalogIndex struct {
+	mu      sync.RWMutex
+	ids     []upstream.ModelInfo
+	fetched time.Time
+	byID    map[string]upstream.ModelInfo
+}
+
+// cachedModelInfo 只读查模型目录缓存（TTL 内）里的单个模型信息；冷/过期/未收录 false。
+func cachedModelInfo(id string) (upstream.ModelInfo, bool) {
+	dynamicModelsCache.RLock()
+	ids, fetched := dynamicModelsCache.ids, dynamicModelsCache.fetched
+	dynamicModelsCache.RUnlock()
+	if len(ids) == 0 || time.Since(fetched) >= dynamicModelsTTL {
+		return upstream.ModelInfo{}, false
+	}
+	modelCatalogIndex.mu.RLock()
+	if len(modelCatalogIndex.ids) == len(ids) && &modelCatalogIndex.ids[0] == &ids[0] &&
+		modelCatalogIndex.fetched.Equal(fetched) {
+		mi, ok := modelCatalogIndex.byID[id]
+		modelCatalogIndex.mu.RUnlock()
+		return mi, ok
+	}
+	modelCatalogIndex.mu.RUnlock()
+	byID := make(map[string]upstream.ModelInfo, len(ids))
+	for _, mi := range ids {
+		if _, exists := byID[mi.ID]; !exists {
+			byID[mi.ID] = mi // 与旧线性扫描一致：同 ID 取首条
+		}
+	}
+	modelCatalogIndex.mu.Lock()
+	modelCatalogIndex.ids = ids
+	modelCatalogIndex.fetched = fetched
+	modelCatalogIndex.byID = byID
+	modelCatalogIndex.mu.Unlock()
+	mi, ok := byID[id]
+	return mi, ok
 }
 
 // hintOf 末端错误透传的统一 hint 入口：kind + 上游原文 + 请求上下文 →
