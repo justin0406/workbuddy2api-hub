@@ -20,19 +20,23 @@ import (
 // 泄漏或槽位不释放的表现会被放大，所以专门压这一条。
 func TestProbeFlappingStability(t *testing.T) {
 	const (
-		rounds    = 6
-		nodeCount = 4
-		probeCost = 3 * time.Second // 比探测预算（1s）慢得多：1s vs 1s 在 CI 上是掷硬币，
-		// 曾把 LastError 断言打成随机红
-		threshold  = 2
-		successNee = 2
+		rounds        = 6
+		nodeCount     = 4
+		threshold     = 2
+		successNeeded = 2
 	)
+	timeout := fastProbeTimeoutForTest(t)
+	probeCost := 6 * timeout // 比探测预算慢得多（原 3s vs 1s 的比例），超时判定不靠竞速
 
 	var slow atomic.Bool
 	slow.Store(false)
-	handler := func(w http.ResponseWriter, _ *http.Request) {
+	handler := func(w http.ResponseWriter, r *http.Request) {
 		if slow.Load() {
-			time.Sleep(probeCost)
+			select {
+			case <-time.After(probeCost):
+			case <-r.Context().Done():
+				return
+			}
 		}
 		w.WriteHeader(200)
 	}
@@ -53,9 +57,9 @@ func TestProbeFlappingStability(t *testing.T) {
 	st := DefaultSettings()
 	st.URL = urls[0]
 	st.IntervalSeconds = 1
-	st.TimeoutSeconds = 1 // 比 probeCost 短：慢节点必然超时
+	st.TimeoutSeconds = 1 // 比 probeCost 短：慢节点必然超时（经 seam 缩到 50ms）
 	st.FailureThreshold = threshold
-	st.SuccessThreshold = successNee
+	st.SuccessThreshold = successNeeded
 	if err := m.Configure(st); err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +89,7 @@ func TestProbeFlappingStability(t *testing.T) {
 			if all {
 				return nil
 			}
-			time.Sleep(100 * time.Millisecond)
+			time.Sleep(5 * time.Millisecond)
 		}
 		return fmt.Errorf("%v 内未全部变为 %s", deadline, want)
 	}
@@ -93,7 +97,7 @@ func TestProbeFlappingStability(t *testing.T) {
 	for r := 0; r < rounds; r++ {
 		// 慢：节点比 1s 探测预算慢 → 应全部变 unhealthy
 		slow.Store(true)
-		if err := waitFor("unhealthy", 15*time.Second); err != nil {
+		if err := waitFor("unhealthy", 10*time.Second); err != nil {
 			t.Fatalf("第 %d 轮慢速阶段: %v（详情 %+v）", r, err, m.Snapshot().Proxies)
 		}
 		for _, p := range m.Snapshot().Proxies {
@@ -104,7 +108,7 @@ func TestProbeFlappingStability(t *testing.T) {
 
 		// 快：节点秒回 → 应全部恢复 healthy（不需要重启，这是与 hub#63 的关键差异）
 		slow.Store(false)
-		if err := waitFor("healthy", 15*time.Second); err != nil {
+		if err := waitFor("healthy", 10*time.Second); err != nil {
 			t.Fatalf("第 %d 轮快速阶段: %v（详情 %+v）", r, err, m.Snapshot().Proxies)
 		}
 		for _, p := range m.Snapshot().Proxies {
@@ -115,7 +119,7 @@ func TestProbeFlappingStability(t *testing.T) {
 	}
 
 	runtime.GC()
-	time.Sleep(500 * time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
 	// 只数 proxypool 自己的 goroutine：httptest 的 accept/handler 会随空闲连接常驻，
 	// 全量计数会把它们的正常增长误报成泄漏。
 	if now, stacks := countProxyPoolGoroutines(); now > 0 {
