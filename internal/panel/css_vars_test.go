@@ -22,7 +22,7 @@ import (
 //
 // 变异判据：删掉 :root 里的任意一行 --bh-N，本用例红。
 func TestCSSVarsAllDefined(t *testing.T) {
-	html := readPanelFile(t, "index.html")
+	html := readPanelFile(t, "index.html") + "\n" + readPanelFile(t, "panel.css")
 	js := readPanelFile(t, "app.js")
 
 	defined := map[string]bool{}
@@ -55,11 +55,11 @@ func TestCSSVarsAllDefined(t *testing.T) {
 	// 只在其中一套里定义等于另一套静默失效，所以逐套检查，而不是「全文件出现过一次」。
 	dark, ok := cssRule(html, ":root")
 	if !ok {
-		t.Fatal("index.html 里找不到 :root 规则块")
+		t.Fatal("panel.css 里找不到 :root 规则块")
 	}
 	light, ok := cssRule(html, `[data-theme="light"]`)
 	if !ok {
-		t.Fatal(`index.html 里找不到 [data-theme="light"] 规则块`)
+		t.Fatal(`panel.css 里找不到 [data-theme="light"] 规则块`)
 	}
 	for i := 1; i <= 7; i++ {
 		name := "--bh-" + strconv.Itoa(i)

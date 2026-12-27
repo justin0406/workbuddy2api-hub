@@ -362,6 +362,7 @@ func (p *Panel) SetPasswordHash(h string) {
 
 func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/{$}", p.index)
+	p.mux.HandleFunc("GET /panel/panel.css", p.panelStyle)
 	p.mux.HandleFunc("GET /panel/theme.js", p.themeScript)
 	p.mux.HandleFunc("GET /panel/app.js", p.appScript)
 	// 拆分后的 ES modules：按 panelScripts 白名单逐条注册（未知路径直接 404）。
@@ -483,9 +484,10 @@ func (p *Panel) routes() {
 
 // publicPanelPaths 免鉴权的精确路径：静态页面与脚本本身不含秘密，其余一律要密钥。
 var publicPanelPaths = map[string]struct{}{
-	"/panel/":         {},
-	"/panel/theme.js": {},
-	"/panel/app.js":   {},
+	"/panel/":          {},
+	"/panel/panel.css": {},
+	"/panel/theme.js":  {},
+	"/panel/app.js":    {},
 }
 
 // init 把拆分后的 js 模块路径登记为免鉴权静态资源（只登记嵌入白名单里的名字）。
