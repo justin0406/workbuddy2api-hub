@@ -79,9 +79,17 @@ const storeQueueMax = 10000
 // 还持着 logger 的锁，落盘路径上任何一次 log.Printf 或慢盘都会让整个进程的日志随之卡死。
 // 所以 Write 只入环、排队并发信号，由后台 goroutine 在锁外写；写得慢时多次变更合成一次。
 // 进程退出前调 Flush 把尾巴写完。
+// chanRing 单频道的固定容量环形缓冲：追加/淘汰都是 O(1)，不搬移整表。
+// 每条日志只归属一个频道，频道之间互不挤占（与旧版「按同频道计数淘汰」等价）。
+type chanRing struct {
+	buf   []LogEntry
+	head  int // 最旧一条所在下标（仅 count==cap 时前进）
+	count int
+}
+
 type Ring struct {
 	mu           sync.Mutex
-	entries      []LogEntry
+	chans        map[string]*chanRing
 	seq          uint64
 	cap          int
 	taskArchive  string
@@ -108,7 +116,8 @@ func (r *Ring) SetLogStore(store *LogStore) error {
 	if store == nil {
 		return nil
 	}
-	back := store.Backfill(0)
+	// 回填上限取 3*cap（三个频道各 cap 条），且 Backfill 自身只尾读最近文件。
+	back := store.Backfill(r.cap * 3)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.store = store
@@ -117,7 +126,6 @@ func (r *Ring) SetLogStore(store *LogStore) error {
 		entry.Text = boundedLogText(entry.Text)
 		r.appendLocked(entry)
 	}
-	sort.SliceStable(r.entries, func(i, j int) bool { return r.entries[i].TS.Before(r.entries[j].TS) })
 	return nil
 }
 
@@ -159,6 +167,8 @@ func (r *Ring) SetTaskArchive(path string) error {
 		r.archiveError = err.Error()
 		return fmt.Errorf("read task log archive: %w", err)
 	}
+	// 先按时间升序再入环：Seq 随入环递增，Snapshot 按 Seq 排序即时间序。
+	sort.SliceStable(entries, func(i, j int) bool { return entries[i].TS.Before(entries[j].TS) })
 	for _, entry := range entries {
 		if entry.Ch != ChTask || entry.Text == "" {
 			continue
@@ -166,7 +176,6 @@ func (r *Ring) SetTaskArchive(path string) error {
 		entry.Text = boundedLogText(entry.Text)
 		r.appendLocked(entry)
 	}
-	sort.SliceStable(r.entries, func(i, j int) bool { return r.entries[i].TS.Before(r.entries[j].TS) })
 	r.archiveError = ""
 	return nil
 }
@@ -198,25 +207,44 @@ func boundedLogText(text string) string {
 	return text
 }
 
-// appendLocked 入环并按**同频道**计数淘汰最旧行（频道互不挤占）。
+// appendLocked 入环并按**同频道**容量淘汰最旧行（频道互不挤占）。O(1)。
 func (r *Ring) appendLocked(entry LogEntry) {
 	// 序号在锁内递增：即使 TS 相同（同一时钟刻度内的多次写入），每行也唯一。
 	r.seq++
 	entry.Seq = r.seq
-	r.entries = append(r.entries, entry)
-	count, first := 0, -1
-	for i, e := range r.entries {
-		if e.Ch != entry.Ch {
-			continue
-		}
-		count++
-		if first == -1 {
-			first = i
+	if r.chans == nil {
+		r.chans = make(map[string]*chanRing, 3)
+	}
+	cr := r.chans[entry.Ch]
+	if cr == nil {
+		cr = &chanRing{buf: make([]LogEntry, r.cap)}
+		r.chans[entry.Ch] = cr
+	}
+	if cr.count < r.cap {
+		cr.buf[(cr.head+cr.count)%r.cap] = entry
+		cr.count++
+		return
+	}
+	cr.buf[cr.head] = entry
+	cr.head = (cr.head + 1) % r.cap
+}
+
+// snapshotLocked 返回全部频道的条目，按 Seq（即写入顺序）升序。调用方必须持 r.mu。
+func (r *Ring) snapshotLocked() []LogEntry {
+	total := 0
+	for _, cr := range r.chans {
+		total += cr.count
+	}
+	out := make([]LogEntry, 0, total)
+	for _, cr := range r.chans {
+		for i := 0; i < cr.count; i++ {
+			out = append(out, cr.buf[(cr.head+i)%r.cap])
 		}
 	}
-	if count > r.cap {
-		r.entries = append(r.entries[:first], r.entries[first+1:]...)
+	if len(r.chans) > 1 {
+		sort.Slice(out, func(i, j int) bool { return out[i].Seq < out[j].Seq })
 	}
+	return out
 }
 
 func (r *Ring) persistLoop() {
@@ -238,7 +266,7 @@ func (r *Ring) Flush() {
 	var tasks []LogEntry
 	if writeTasks {
 		tasks = make([]LogEntry, 0, r.cap)
-		for _, entry := range r.entries {
+		for _, entry := range r.snapshotLocked() {
 			if entry.Ch == ChTask {
 				tasks = append(tasks, entry)
 			}
@@ -321,9 +349,7 @@ func (r *Ring) Write(p []byte) (int, error) {
 func (r *Ring) Snapshot() []LogEntry {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	out := make([]LogEntry, len(r.entries))
-	copy(out, r.entries)
-	return out
+	return r.snapshotLocked()
 }
 
 // ScanRange 扫描 [from, to] 内的日志行：落盘存储可用时走存储（跨天/重启后仍完整），
