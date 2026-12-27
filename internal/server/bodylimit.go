@@ -40,6 +40,11 @@ const (
 	bodyBudgetCap    = 64 << 20
 )
 
+// readBodyDeadline 单次请求读体的独立截止时间（WB-24）：全局 server.read_timeout
+// 缺省 300s，慢上传可在 5 分钟内占住 256 在途槽位与 body 预算；读体阶段单独限 60s，
+// 读完立刻清零，不影响后续 keep-alive 请求（net/http 下一请求会按 ReadTimeout 重设）。
+const readBodyDeadline = 60 * time.Second
+
 // slowBodyWarn 读体超过该时长就打一条 WARN（吸收 hub #818：慢上传在日志里没有痕迹）。
 //
 // 为什么记这个：正常 body 是瞬间到的，读体慢只有一种成因——卡在客户端或中间层的
@@ -208,6 +213,13 @@ func (h *Handler) readBody(w http.ResponseWriter, r *http.Request) ([]byte, *bod
 	}
 	if tr == nil {
 		defer releaseAll()
+	}
+	// WB-24：读体独立 60s 截止时间（不依赖全局 ReadTimeout 的 300s）。ResponseController
+	// 会经 Unwrap 穿透 responseObserver/sseCommitWriter/responsesWriter/messagesWriter
+	// 到达底层连接；测试/不支持 SetReadDeadline 的 ResponseWriter 返回 ErrNotSupported，
+	// 忽略并保持既有行为。读完（含错误/超限路径）立即清零期限。
+	if err := http.NewResponseController(w).SetReadDeadline(time.Now().Add(readBodyDeadline)); err == nil {
+		defer func() { _ = http.NewResponseController(w).SetReadDeadline(time.Time{}) }()
 	}
 	start := time.Now()
 	buf := &bytes.Buffer{}
