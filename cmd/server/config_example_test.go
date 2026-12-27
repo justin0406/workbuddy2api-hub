@@ -35,6 +35,11 @@ func TestConfigExampleIsValid(t *testing.T) {
 	if !c.Features.SanitizeBlacklistFingerprints {
 		t.Error("features.sanitize_blacklist_fingerprints 示例值应为 true")
 	}
+	// 日志容量示例值必须与代码默认值同口径（30 / 20），避免「示例一套、默认一套」。
+	if c.Logging.RequestArchiveMaxMB != 30 || c.Logging.PanelLogMaxMB != 20 {
+		t.Errorf("logging 示例值应为 request_archive_max_mb=30 / panel_log_max_mb=20，得到 %d / %d",
+			c.Logging.RequestArchiveMaxMB, c.Logging.PanelLogMaxMB)
+	}
 	if c.Pool.ModelFallback == nil {
 		t.Error("pool.model_fallback 示例应存在（空对象即可），否则用户不知道有这张表")
 	}

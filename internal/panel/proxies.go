@@ -16,6 +16,14 @@ func (p *Panel) proxySnapshot() any {
 	return p.cfg.ProxyPool.Snapshot()
 }
 
+// accountProxyView overview 用的紧凑账号代理映射（不含全量代理池快照）。
+func (p *Panel) accountProxyView() any {
+	if p.cfg.ProxyPool == nil {
+		return nil
+	}
+	return p.cfg.ProxyPool.AccountProxyView()
+}
+
 func (p *Panel) proxyRoutes() {
 	p.mux.HandleFunc("GET /panel/api/proxies", p.proxies)
 	p.mux.HandleFunc("POST /panel/api/proxies", p.proxyImport)

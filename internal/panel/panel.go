@@ -172,6 +172,7 @@ type Panel struct {
 	reloadDeleteConfirm int
 	reloadMissing       map[string]int
 	reloadFingerprint   string
+	reloadDirSig        string // 上次成功重载/确认后的目录集合指纹（先于内容指纹比对，免读文件）
 	reloadLastAt        time.Time
 	reloadLast          ReloadResult
 
@@ -508,7 +509,7 @@ func init() {
 //     因此反代后面板不再因为「来源是 127.0.0.1」而放行（fail-closed）；
 //     逃生开关 WB2A_ALLOW_INSECURE=1 退回旧行为。
 //
-// 高危端点（导出凭证 / 移除账号 / 改配置 / 装更新）在口令模式下还要过一次
+// 高危端点（导出凭证 / 移除账号 / 改配置 / 装更新 / 导入 / 回滚）在口令模式下还要过一次
 // requirePanelPassword（不走已验证缓存，用当前信封重算 PBKDF2）。
 func (p *Panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	setSecurityHeaders(w)
@@ -573,7 +574,7 @@ func loopbackDirect(r *http.Request) bool {
 	return perr == nil && ip.IsLoopback()
 }
 
-// requirePanelPassword 高危端点的口令二次校验（导出凭证 / 移除账号 / 改配置 / 装更新）。
+// requirePanelPassword 高危端点的口令二次校验（导出凭证 / 移除账号 / 改配置 / 装更新 / 导入 / 回滚）。
 //
 // 不走已验证 token 缓存，用**当前**信封重新过一遍 PBKDF2：口令轮换后旧 Bearer 在这些
 // 端点上立刻失效。未配置口令时无口令可验，直接放行——那一模式的闸门是「只允许回环
@@ -753,7 +754,9 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 		// 模型降级路由表：前端据它标注「⤳ 已路由至 X」（限流的模型若配了等价模型）。
 		"model_fallback": p.modelFallbackSnapshot(),
 		"accounts":       p.cfg.Pool.List(),
-		"proxy_pool":     p.proxySnapshot(),
+		// 账号代理绑定摘要（uid → 节点名/地区/直连），替代内嵌全量 proxy_pool：
+		// 每 5s 轮询不再随代理节点数膨胀；全量快照只在代理页/添加账号时按需拉。
+		"account_proxy": p.accountProxyView(),
 		// model_locks 模型级限流全清单（哪些模型不能用、锁了几个号、还要锁多久，移植上游
 		// PR #120）：与 accounts 的账号池视图互补，前端「模型锁池」表直接渲染。无锁时为 null。
 		"model_locks": p.cfg.Pool.ModelLockView(),
@@ -992,11 +995,11 @@ func (p *Panel) errSummaryCached(label string, win time.Duration) *errSummaryCac
 	from, to := now.Add(-win), now
 	prevFrom, prevTo := from.Add(-win), from
 	var lines []LogLine
-	source, covered, scanned := p.logs.ScanRange(prevFrom, to, func(e LogEntry) {
+	source, covered, scanned, truncated := p.logs.ScanRange(prevFrom, to, func(e LogEntry) {
 		lines = append(lines, LogLine{Text: e.Text, TS: e.TS})
 	})
-	prevOK := !covered.IsZero() && !covered.After(prevFrom)
-	clamped := !covered.IsZero() && covered.After(from)
+	prevOK := !covered.IsZero() && !covered.After(prevFrom) && !truncated
+	clamped := (!covered.IsZero() && covered.After(from)) || truncated
 	rng := ErrRange{From: from, To: to}
 	if prevOK {
 		rng.PrevFrom, rng.PrevTo = prevFrom, prevTo
@@ -1278,7 +1281,7 @@ func (p *Panel) models(w http.ResponseWriter, r *http.Request) {
 	//                   无样本时省略——它是判断「这价是哪一档」的唯一依据。
 	measured := map[string]string{}
 	if p.cfg.Usage != nil {
-		for _, c := range p.cfg.Usage.Snapshot(0, nil).CreditByModel {
+		for _, c := range p.cfg.Usage.CreditByModelAll() {
 			if c.CreditSamples > 0 && c.Credits > 0 {
 				measured[c.Key] = strconv.FormatFloat(c.Credits/float64(c.CreditSamples), 'f', 2, 64)
 			}
@@ -2053,7 +2056,7 @@ func (p *Panel) balanceAll(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotImplemented, "scheduler not available")
 		return
 	}
-	p.cfg.Scheduler.RunBalanceRefreshNow()
+	p.cfg.Scheduler.RunBalanceRefreshNowManual()
 	p.syncNicknames()
 	log.Printf("panel: 手动全量余额刷新完成 src=%s ua=%q", r.RemoteAddr, r.UserAgent())
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accounts": p.cfg.Pool.List()})

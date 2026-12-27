@@ -1133,6 +1133,33 @@ func (r *Recorder) SnapshotWithRates(hours int, nicks map[string]string, current
 	return r.SnapshotWindow(Window{Hours: hours}, nicks, currentRate)
 }
 
+// CreditByModelAll 轻量聚合全部历史（含已折叠日桶）的按模型积分行，口径与
+// Snapshot(0,nil).CreditByModel 一致。只遍历增量汇总的 credit 明细，不构建
+// Total/ByRealm/ByAccount/Series，也不做 diskBytes 目录扫描——供面板 models()
+// 取「实测单价」时避免跑整份全历史 Snapshot。
+func (r *Recorder) CreditByModelAll() []CreditAgg {
+	if r == nil {
+		return nil
+	}
+	modelAgg := map[string]*creditAcc{}
+	r.mu.Lock()
+	for _, ss := range r.summary {
+		for ck, cr := range ss.credit {
+			model := canonicalUsageModel(ck.model)
+			label := ck.realm + ":" + model
+			modelKey := label + "\x00" + ck.rate
+			cm := modelAgg[modelKey]
+			if cm == nil {
+				cm = &creditAcc{CreditAgg: CreditAgg{Key: label, Realm: ck.realm, Rate: ck.rate}}
+				modelAgg[modelKey] = cm
+			}
+			cm.merge(cr)
+		}
+	}
+	r.mu.Unlock()
+	return creditKeyed(modelAgg)
+}
+
 // SnapshotWindow 聚合**所选窗口内**的桶，产出面板一次拉取的全部用量视图数据。
 //
 // 窗口语义见 Window：滚动窗口（Hours）/ 显式区间（From-To）/ 全部历史。卡片汇总、

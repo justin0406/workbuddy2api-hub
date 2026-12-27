@@ -989,9 +989,22 @@ func (s *Scheduler) releaseBalanceSlot() { <-s.balanceFetchSem }
 // 供两类入口复用：后台周期任务（StartBalanceRefresh）与面板手动全量刷新。
 func (s *Scheduler) RunBalanceRefreshNow() { s.RunBalanceRefresh(context.Background()) }
 
+// RunBalanceRefreshNowManual 面板手动「刷新余额」入口：不做账号级错峰
+// （手动操作要的是立刻起跑，不能被 frac×interval 的 stagger 拖到几十秒），
+// 仍复用同一把单飞闸与全局并发上限。
+func (s *Scheduler) RunBalanceRefreshNowManual() {
+	s.runBalanceRefresh(context.Background(), false)
+}
+
 // RunBalanceRefresh 带 ctx 的余额刷新：单飞（占用即返回并记日志）+ 全局并发上限
 // + 错峰等待/名额排队都可取消。ctx 取消即收手，不等睡满。
 func (s *Scheduler) RunBalanceRefresh(ctx context.Context) {
+	s.runBalanceRefresh(ctx, true)
+}
+
+// runBalanceRefresh 余额刷新实现。staggered=false 时跳过账号级起跑错峰
+// （仅后台周期任务启用错峰；手动入口不等待）。
+func (s *Scheduler) runBalanceRefresh(ctx context.Context, staggered bool) {
 	if !s.balanceRunning.CompareAndSwap(false, true) {
 		log.Printf("scheduler: 余额刷新已在进行中，跳过本轮（单飞）")
 		return
@@ -1005,7 +1018,10 @@ func (s *Scheduler) RunBalanceRefresh(ctx context.Context) {
 	// 关闭时为 0 = 旧行为全并发）；偏移逐号、逐轮独立——固定映射会把「每轮第
 	// i 个号」钉在同一相对位置。手动全量刷新也走这里，延迟上界 frac×interval
 	//（默认配置下 ≤ 分钟级）；未启用抖动时行为与旧版逐字一致。
-	stagger := spreadIntervalStagger(time.Duration(s.balanceInterval.Load()), s.periodicJitterFor(false))
+	var stagger time.Duration
+	if staggered {
+		stagger = spreadIntervalStagger(time.Duration(s.balanceInterval.Load()), s.periodicJitterFor(false))
+	}
 	for _, st := range s.cfg.Pool.List() {
 		if st.Disabled && !includeDisabled {
 			continue

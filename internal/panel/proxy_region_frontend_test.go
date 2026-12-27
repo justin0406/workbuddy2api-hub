@@ -52,7 +52,7 @@ func TestProxyRegionGroupingScript(t *testing.T) {
 	script := `const fs = require('fs'), vm = require('vm'), assert = require('assert');
 const src = fs.readFileSync(process.argv[2], 'utf8');
 const s = src.indexOf('const PROXY_STATES');
-const e = src.indexOf('function populateProxySelect(');
+const e = src.indexOf('async function populateProxySelect(');
 assert.ok(s >= 0 && e > s, 'proxy helpers block not found');
 const ctx = {
   Array, Map, Number, String, Boolean,

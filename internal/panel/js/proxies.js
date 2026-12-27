@@ -67,9 +67,27 @@ function fillAddProxyOptions() {
   sel.value = [...sel.options].some(o => o.value === cur) ? cur : 'auto';
 }
 function accountProxyHTML(uid) {
-  if (!proxyData) return '';
+  // overview 的紧凑 account_proxy 是绑定状态的最新来源（全量 proxyData 可能已过期）。
+  const meta = (typeof accountProxyMeta !== 'undefined' && accountProxyMeta && accountProxyMeta[uid]) || null;
+  if (!proxyData) {
+    // 全量代理池尚未拉取时也能渲染账号行的当前绑定；
+    // 聚焦下拉时 populateProxySelect 会懒加载 /panel/api/proxies 补齐全部选项。
+    if (!meta) return '';
+    const mode = meta.mode || 'random';
+    let opts = '<option value="random"' + (mode === 'random' ? ' selected' : '') + '>默认随机</option>' +
+      '<option value="direct"' + (mode === 'direct' ? ' selected' : '') + '>直连</option>';
+    if (mode === 'region') {
+      const key = meta.region || '';
+      opts += '<option selected value="region:' + esc(key) + '">' + esc('固定地区 · ' + (meta.region_label || key || '未知地区')) + '</option>';
+    } else if (mode === 'fixed') {
+      opts += '<option selected value="' + esc(meta.proxy_id || '') + '">' + esc(meta.label || meta.proxy_id || '指定节点') + (meta.auto ? ' · 自动分配' : '') + '</option>';
+    }
+    return '<div class="account-proxy"><select aria-label="账号代理" data-proxy-uid="' + esc(uid) + '">' + opts + '</select></div>';
+  }
   const list = Array.isArray(proxyData.proxies) ? proxyData.proxies : [];
-  const binding = proxyData.bindings?.[uid] || { mode: 'random' };
+  const binding = meta
+    ? { mode: meta.mode, proxy_id: meta.proxy_id, region: meta.region, auto: meta.auto }
+    : (proxyData.bindings?.[uid] || { mode: 'random' });
   if (!list.length && (!binding.mode || binding.mode === 'random')) return '';
   const selected = binding.mode === 'fixed' ? list.find(p => p.id === binding.proxy_id) : null;
   const current = binding.proxy_id ? list.find(p => p.id === binding.proxy_id) : null;
@@ -87,8 +105,11 @@ function accountProxyHTML(uid) {
     '</div>';
 }
 
-function populateProxySelect(select) {
-  if (!proxyData) return;
+async function populateProxySelect(select) {
+  if (!proxyData) {
+    try { proxyData = await api('proxies'); } catch (e) { return; }
+    if (!proxyData) return;
+  }
   const current = select.value;
   select.innerHTML = '<option value="random">默认随机</option><option value="direct">直连</option>' +
     proxyChoiceOptionsHtml(proxyData.proxies || []);
