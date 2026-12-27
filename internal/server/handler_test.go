@@ -1314,8 +1314,9 @@ func TestChatAllUnavailableReturns503(t *testing.T) {
 }
 
 func TestChatSessionDeadDisables(t *testing.T) {
+	// 明确吊销铁证（revoked/invalid_grant）：保留一次即禁。
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
-		return 401, `{"code":12153,"msg":"Offline user session not found"}`, false
+		return 401, `{"code":12153,"msg":"invalid_grant: refresh token revoked"}`, false
 	})
 	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
 	h := NewHandler(Config{Pool: p, Upstream: up})

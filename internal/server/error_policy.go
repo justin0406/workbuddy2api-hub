@@ -310,7 +310,8 @@ var requestErrorCodes = map[upstream.ErrKind]string{
 //     起 · softStreak 指数、封顶 soft_rate_max 的既有 CooldownSoftRate 有界退避。
 //     基数经 jitterDur 抖动（防多账号同相位冷却到期再聚团）。
 //   - ErrNotFound → Cooldown(CoolSoft, notFoundCooldown 固定 60s)：短冷却防雪崩。
-//   - ErrSessionDead → Disable：session 死亡，永久禁用（需人工重登）。
+//   - ErrSessionDead → 分层处置：明确 revoked/invalid_grant 铁证 → Disable；
+//     网关 HTML 401 与非明确文案的 12153 → 先 refresh 求证 + 软退避，不再一击禁用。
 //   - ErrContentBlocked → 不罚账号；passthrough 首遇触发降级重试，最终仍拦则回 400。
 //   - ErrPromptTooLong → 11115：请求的问题不是账号的问题。零动作（不冷却/不熔断/
 //     不 NoteError、不喂连败），chatCompletions 已直接透传原文返回不轮转。
@@ -500,7 +501,58 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 			}
 			return
 		}
-		h.cfg.Pool.Disable(uid, "上游 12153 session dead（业务码明说登录态失效，需重新登录）")
+		// 业务码 12153（非网关 HTML 401）不再无条件一击禁用。
+		// 借鉴 Magpie 0.2.89/0.2.90（free-llm-router PR #7）复盘：上游对临时会话冲突/
+		// 并发 refresh 落败也会回 12153 信封；只有文案明确带 revoked / invalid_grant /
+		// refresh_token_expired 才是当场铁证，其余必须先 refresh 求证 + 软退避。
+		lowerBody := strings.ToLower(body)
+		if strings.Contains(lowerBody, "revoked") || strings.Contains(lowerBody, "invalid_grant") ||
+			strings.Contains(lowerBody, "refresh_token_expired") || strings.Contains(lowerBody, "refresh token expired") {
+			h.cfg.Pool.Disable(uid, "上游 12153 明确吊销（refresh token revoked/invalid_grant）")
+			return
+		}
+		// 并发在途同一波 12153 只让一条进入 refresh 求证（复用 gateway401Gate 窗口合并语义）。
+		if !h.sd12153.claim(uid, time.Now()) {
+			return
+		}
+		acct := h.cfg.Pool.AuthByUID(uid)
+		if acct == nil || h.cfg.Upstream == nil || acct.RefreshTokenValue() == "" {
+			// 无 RT 可求证时退回连续阈值计数，不做一次即禁。
+			h.cfg.Pool.NoteSessionDeadWith(uid, "上游 12153（无 RT 可求证，阈值计次）")
+			return
+		}
+		switch verdict, kind := h.cfg.Upstream.VerifySessionStrict(acct); verdict {
+		case upstream.VerifyAlive:
+			if serr := acct.SaveAtomicRetry(); serr != nil {
+				log.Printf("ERR: [server] chat 12153 后 refresh 成功但落盘失败: %v", serr)
+			}
+			h.cfg.Pool.ClearSessionDead(uid)
+			h.cfg.Pool.CooldownSoftRate(uid, jitterDur(wafCooldownBase), time.Time{}, "chat 12153 (refresh ok, transient)")
+			log.Printf("INFO: [server] 账号 %s chat 12153 但 refresh 成功 → 瞬时拦截，软冷却退避不禁用", logfmt.Label(uid, ""))
+		case upstream.VerifyDead:
+			// refresh 给出 revoked/invalid_grant/expired 铁证；若 AT 仍未过期，按 issue #83
+			// 口径只标 renew_dead（下次仍可用现有 AT 尝试），不直接禁用。
+			if upstream.SessionDeadButUsable(acct) {
+				h.cfg.Pool.MarkRenewDead(uid, kind)
+				h.cfg.Pool.CooldownSoftRate(uid, jitterDur(wafCooldownBase), time.Time{}, "chat 12153, refresh "+kind+" (AT valid)")
+				log.Printf("INFO: [server] 账号 %s chat 12153 且 refresh 判 %s，但 AT 未过期 → 标 renew_dead + 软冷却，不禁用", logfmt.Label(uid, ""), kind)
+				return
+			}
+			h.cfg.Pool.Disable(uid, "上游 12153 且 refresh 明确 "+kind+"（AT 已过期，token 确认失效）")
+		default: // VerifyInconclusive
+			if kind != "" {
+				// refresh 明确拒绝但非吊销铁证（如裸 12153）：走软冷却指数退避（60s 起按
+				// softStreak 翻倍，与 Magpie 1/2/4/8/16 退避同构），不累计禁用阈值。
+				if upstream.SessionDeadButUsable(acct) {
+					h.cfg.Pool.MarkRenewDead(uid, kind)
+				}
+				h.cfg.Pool.CooldownSoftRate(uid, jitterDur(wafCooldownBase), time.Time{}, "chat 12153 (refresh unsure "+kind+")")
+				log.Printf("INFO: [server] 账号 %s chat 12153，refresh 未给出吊销铁证（%s）→ 软冷却退避，不禁用", logfmt.Label(uid, ""), kind)
+			} else {
+				h.cfg.Pool.CooldownSoftRate(uid, jitterDur(wafCooldownBase), time.Time{}, "chat 12153 (refresh inconclusive)")
+				log.Printf("INFO: [server] 账号 %s chat 12153，refresh 未给出明确判词 → 软冷却退避，不禁用", logfmt.Label(uid, ""))
+			}
+		}
 	case upstream.ErrNotFound:
 		// 404 短冷却（软冷却），防雪崩。固定 notFoundCooldown，不随 soft_rate 退避：
 		// 偶发路径缺失不是限流信号，不该按限流惩罚升级。

@@ -395,7 +395,12 @@ func (r *chatRun) attempt(acct *auth.Auth) runFlow {
 					return flowBreak
 				}
 				if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
-					h.cfg.Pool.Disable(acct.UID, "refresh session dead")
+					if upstream.IsExplicitRevokeKind(upstream.RefreshDeadKind(ue)) {
+						h.cfg.Pool.Disable(acct.UID, "refresh session dead ("+upstream.RefreshDeadKind(ue)+")")
+					} else {
+						// 非明确吊销的裸 12153 不做一击禁用，累计阈值并交由后续退避收敛。
+						h.cfg.Pool.NoteSessionDeadWith(acct.UID, "refresh 12153 非明确吊销（阈值计次）")
+					}
 				} else {
 					h.cfg.Pool.NoteError(acct.UID)
 				}

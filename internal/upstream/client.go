@@ -148,7 +148,27 @@ var softRateMarkers = []string{
 	"请求过于频繁", "限流",
 }
 
-var sessionDeadMarkers = []string{"Offline user session not found", "12153"}
+const sessionDeadOfflineMsg = "Offline user session not found"
+
+// isSessionDeadBody 判定 body 是否携带 session 死亡证据。
+//
+// 收紧点（借鉴 Magpie 0.2.89/0.2.90 经 free-llm-router PR #7 整理的口径）：旧实现对
+// 任意 HTTP 状态裸 strings.Contains(body, "12153")，非 401 的错误文案、requestId 或
+// 参数值里出现这 5 个数字都会误判为 ErrSessionDead。现在只认：
+//   - 结构化 code=12153（含嵌套 error.code，HTTP 200/400/500 业务信封都覆盖）；
+//   - 完整短语 "Offline user session not found"；
+//   - HTTP 401 响应体内的 12153；
+//   - "12153:" 或 "code=12153"（消息内嵌码 / 格式化错误串）形态。
+func isSessionDeadBody(status int, body string) bool {
+	if !strings.Contains(body, "12153") {
+		return strings.Contains(body, sessionDeadOfflineMsg)
+	}
+	return status == http.StatusUnauthorized ||
+		hasBusinessCode(body, "12153") ||
+		strings.Contains(body, sessionDeadOfflineMsg) ||
+		strings.Contains(body, "12153:") ||
+		strings.Contains(body, "code=12153")
+}
 
 // accountFaultMarkers 账号级授权/配额故障关键词（大小写不敏感子串匹配）。
 //
@@ -679,10 +699,10 @@ func ParseRateReset(body string) (time.Time, bool) {
 //     最先判（只认 400/404，429+11102 属限流语义走第 4 层）；11158「该账号类型无权限」
 //     紧随其后（IsModelBlocked），两者处置不同：前者请求级不轮转，后者换号。
 //  1. 402 —— 真正的计费余额耗尽状态码，最严、最不可自愈，最先判。
-//  2. sessionDeadMarkers —— 需要人工重登的终态。若 401 body 同时含 "12153" 与
-//     "rate limit"（如网关错误页混排），归 session_dead：短冷却救不活失效 session，
-//     误判为限流会让该死号留在池中反复被选中；且此层 marker 是精确词（12153 等），
-//     比限流层的大范围子串更具体，具体优先于宽泛。
+//  2. isSessionDeadBody —— session 死亡证据。若 401 body 同时含 "12153" 与
+//     "rate limit"（如网关错误页混排），归 session_dead：短冷却救不活失效 session。
+//     只认结构化 code=12153、完整 offline session 文案、401 内的 12153 或 "12153:" /
+//     "code=12153" 形态，不裸匹配任意位置 5 位数字（防 requestId/参数值误伤）。
 //  3. accountFaultMarkers —— 账号级授权/配额故障（11140 request illegal auth 风控、
 //     14017 trial not activated register 未完成）。必须先于 status==429 判定：
 //     14017 常带 429 状态码，若落到 status==429 会误归 soft_rate（"限流"语义不符：
@@ -735,10 +755,8 @@ func Classify(status int, body string) ErrKind {
 	// sessionDead / accountFault 先于 status==429：账号级终态等不来自愈，限流状态码
 	// 不得掩盖它们（429+14017 必须 accountFault，401+12153 混排 "rate limit" 必须
 	// sessionDead——此层 marker 是精确词，比限流层的大范围子串更具体，具体优先于宽泛）。
-	for _, m := range sessionDeadMarkers {
-		if strings.Contains(body, m) {
-			return ErrSessionDead
-		}
+	if isSessionDeadBody(status, body) {
+		return ErrSessionDead
 	}
 	// 11140 的第二种形态（账号风控限制文书）：必须先于 accountFaultMarkers——它不带
 	// "request illegal" 字样，落下去会一路滑到通用 4xx 兜底（ErrClient，只换号不罚号），

@@ -55,6 +55,52 @@ func SessionDeadButUsable(a *auth.Auth) bool {
 	return a != nil && !a.NeedsRefresh(0)
 }
 
+// IsExplicitRevokeKind 报告 RefreshDeadKind 的标签是否属于确定性吊销铁证
+// （revoked / invalid_grant / expired）。裸 "12153" / gateway401 / unknown 不算。
+func IsExplicitRevokeKind(kind string) bool {
+	switch kind {
+	case "revoked", "invalid_grant", "expired":
+		return true
+	}
+	return false
+}
+
+// VerifySessionStrict 用 refresh 求证「非明确吊销文案的 12153」会话是否已死。
+//
+// 与 VerifySessionByRefresh 的差别：后者把 refresh 返回的裸 "12153" 也判 VerifyDead；
+// 本函数只把 invalid_grant / revoked / refresh token expired（RefreshDeadKind 的
+// revoked / invalid_grant / expired）判 VerifyDead，其余 12153 / 4xx 拒绝与网关页
+// 一律归 VerifyInconclusive，由调用方走退避而不是禁号。依据 Magpie 0.2.89/0.2.90
+// 复盘（经 free-llm-router PR #7 整理）：上游对临时会话冲突也会回 12153 信封。
+// 第二返回值：VerifyDead 时为明确死法标签（revoked/invalid_grant/expired），VerifyInconclusive
+// 且 refresh 回了裸 12153 应用拒绝时为 "12153"，其余情况（成功、网络/5xx/网关拦截、非 12153 拒绝）为空。
+func (c *Client) VerifySessionStrict(a *auth.Auth) (VerifyVerdict, string) {
+	if c == nil || a == nil || a.RefreshTokenValue() == "" {
+		return VerifyInconclusive, ""
+	}
+	err := c.RefreshToken(a)
+	if err == nil {
+		return VerifyAlive, ""
+	}
+	var re *Error
+	if !errors.As(err, &re) {
+		return VerifyInconclusive, ""
+	}
+	kind := RefreshDeadKind(re)
+	if re.Status >= 500 || re.Status == http.StatusTooManyRequests ||
+		IsGatewayUnauthorized(re.Status, re.Msg) || IsWafBlocked(re.Status, re.Msg) || kind == "gateway401" {
+		return VerifyInconclusive, ""
+	}
+	if IsExplicitRevokeKind(kind) {
+		return VerifyDead, kind
+	}
+	// 非吊销铁证的应用层拒绝只在标签确为 "12153" 时透出，其余（HTML 4xx/空体等）按无判词处理。
+	if kind == "12153" {
+		return VerifyInconclusive, kind
+	}
+	return VerifyInconclusive, ""
+}
+
 // RefreshDeadKind 把 refresh 失败的原文归成短标签，供日志区分死法。
 //
 // 上游对两种完全不同的情况用同一个 12153 信封：真被吊销（`invalid_grant:

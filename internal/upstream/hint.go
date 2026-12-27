@@ -226,6 +226,10 @@ func FrameKind(payload string) ErrKind {
 				return c.kind
 			}
 		}
+		// 会话失效帧的 code 在 error.code 上，message 未必含 "12153" 数字或完整短语。
+		if code == "12153" {
+			return ErrSessionDead
+		}
 	}
 	if f.Error.Message == "" {
 		return ErrNone

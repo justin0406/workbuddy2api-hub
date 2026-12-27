@@ -309,6 +309,9 @@ type Handler struct {
 	// gw401 并发网关 401 合并（gateway401.go）：同账号并发在途请求同时吃 401 时
 	// 只做一次 refresh 求证、只计一次 session dead（issue #438）。进程内状态。
 	gw401 gateway401Gate
+	// sd12153 业务码 12153（非网关 HTML 401）的并发求证合并：同一在途波次只 refresh
+	// 求证一次，避免多并发各刷一次 RT 放大轮换风控。
+	sd12153 gateway401Gate
 	// restrict 11140 风控连坐保护（restrict.go）：同一域、同一窗口内多个账号被限制就暂停该域派发。
 	restrict    restrictionGate
 	taskMu      sync.Mutex
