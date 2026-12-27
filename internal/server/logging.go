@@ -3,6 +3,7 @@ package server
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -646,67 +647,197 @@ const contextMaxBytes = 16 << 10
 // 只取这三段：tools / 采样参数 / 传输字段与「上下文」无关，体积还可能吃掉整个预算。
 // 超限时丢最旧的消息，仍超就把最后一条的 content 截断——保持输出始终是合法 JSON，
 // 面板按结构渲染而不是按截断的文本渲染。
+//
+// 实现是单次尾部预算：messages 按 json.RawMessage 保留原始片段，先各自压缩取长度、
+// 再从尾部累加选出能放进 contextMaxBytes 的最短后缀，最后只拼一次输出；不再每丢
+// 一条就整树 Marshal 一次（旧实现 300KB/40 条实测 34ms / 38MB，O(n²)）。
 func archiveContext(body []byte) json.RawMessage {
 	var in struct {
-		System   any   `json:"system"`
-		Messages []any `json:"messages"`
-		Prompt   any   `json:"prompt"`
+		System   json.RawMessage   `json:"system"`
+		Messages []json.RawMessage `json:"messages"`
+		Prompt   json.RawMessage   `json:"prompt"`
 	}
 	if json.Unmarshal(body, &in) != nil {
 		return nil
 	}
-	out := map[string]any{}
-	if in.System != nil {
-		out["system"] = in.System
+	// null 与缺失同义（旧实现 unmarshal 进 any 后 nil 判定）；其它值（含数字/对象）原样保留。
+	present := func(raw json.RawMessage) bool {
+		return len(raw) > 0 && !bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
 	}
-	if in.Prompt != nil {
-		out["prompt"] = in.Prompt
-	}
-	for len(in.Messages) > 0 {
-		out["messages"] = in.Messages
-		b, err := json.Marshal(out)
+	// 每个片段压缩成 encoding/json 规范形式（去空白 + 转义，语义与旧 map Marshal 输出一致）。
+	compact := func(raw json.RawMessage) ([]byte, bool) {
+		b, err := json.Marshal(raw)
 		if err != nil {
+			return nil, false
+		}
+		return b, true
+	}
+	var sys, prm []byte
+	if present(in.System) {
+		var ok bool
+		if sys, ok = compact(in.System); !ok {
 			return nil
 		}
-		if len(b) <= contextMaxBytes {
-			return b
+	}
+	if present(in.Prompt) {
+		var ok bool
+		if prm, ok = compact(in.Prompt); !ok {
+			return nil
 		}
-		if len(in.Messages) > 1 {
-			in.Messages = in.Messages[1:] // 丢最旧一轮，保留最近对话
-			continue
+	}
+	msgs := make([][]byte, len(in.Messages))
+	suffix := make([]int, len(in.Messages)+1)
+	for i, raw := range in.Messages {
+		b, ok := compact(raw)
+		if !ok {
+			return nil
+		}
+		msgs[i] = b
+	}
+	for i := len(msgs) - 1; i >= 0; i-- {
+		suffix[i] = suffix[i+1] + len(msgs[i])
+	}
+
+	const (
+		sysKey  = `"system":`
+		prmKey  = `"prompt":`
+		msgsKey = `"messages":`
+	)
+	// assemble 拼出最终 JSON（只分配一次），字段顺序与 encoding/json 的 map 排序一致
+	// （messages / prompt / system）。
+	assemble := func(kept [][]byte, sys, prm []byte) json.RawMessage {
+		size := 2 // {}
+		fields := 0
+		if len(kept) > 0 {
+			fields++
+			size += len(msgsKey) + 2
+			for i, m := range kept {
+				if i > 0 {
+					size++
+				}
+				size += len(m)
+			}
+		}
+		if len(prm) > 0 {
+			fields++
+			size += len(prmKey) + len(prm)
+		}
+		if len(sys) > 0 {
+			fields++
+			size += len(sysKey) + len(sys)
+		}
+		if fields > 1 {
+			size += fields - 1
+		}
+		b := make([]byte, 0, size)
+		b = append(b, '{')
+		first := true
+		addKey := func(key string) {
+			if !first {
+				b = append(b, ',')
+			}
+			first = false
+			b = append(b, key...)
+		}
+		if len(kept) > 0 {
+			addKey(msgsKey)
+			b = append(b, '[')
+			for i, m := range kept {
+				if i > 0 {
+					b = append(b, ',')
+				}
+				b = append(b, m...)
+			}
+			b = append(b, ']')
+		}
+		if len(prm) > 0 {
+			addKey(prmKey)
+			b = append(b, prm...)
+		}
+		if len(sys) > 0 {
+			addKey(sysKey)
+			b = append(b, sys...)
+		}
+		b = append(b, '}')
+		return b
+	}
+	// truncateText 只截断字符串形态的字段（非字符串原样保留）。
+	truncateText := func(raw json.RawMessage) ([]byte, bool) {
+		var s string
+		if json.Unmarshal(raw, &s) != nil {
+			return nil, false
+		}
+		b, err := json.Marshal(logfmt.Truncate(s, contextMaxBytes/2) + "…（超长已截断）")
+		if err != nil {
+			return nil, false
+		}
+		return b, true
+	}
+	// totalWith 计算固定字段 + 保留 n 条消息（字节和 msgSum）时的总长度。
+	base, otherFields := 2, 0
+	if len(sys) > 0 {
+		otherFields++
+		base += len(sysKey) + len(sys)
+	}
+	if len(prm) > 0 {
+		otherFields++
+		base += len(prmKey) + len(prm)
+	}
+	totalWith := func(msgSum, n int) int {
+		total, fields := base, otherFields
+		if n > 0 {
+			fields++
+			total += len(msgsKey) + 2 + msgSum + (n - 1)
+		}
+		if fields > 1 {
+			total += fields - 1
+		}
+		return total
+	}
+	noMsgs := len(msgs) == 0
+	if noMsgs && otherFields == 0 {
+		return nil
+	}
+	if noMsgs && totalWith(0, 0) <= contextMaxBytes {
+		return assemble(nil, sys, prm)
+	}
+	if !noMsgs {
+		// 从全部消息开始（丢最旧），选能放进预算的最长后缀。
+		for start := 0; start < len(msgs); start++ {
+			if totalWith(suffix[start], len(msgs)-start) <= contextMaxBytes {
+				return assemble(msgs[start:], sys, prm)
+			}
 		}
 		// 单条就超预算（贴了一大段代码）：把 content 截成串。非字符串（多模态块数组）
-		// 不再拆——整条返回，超出的由上游 context 上限决定，不在这里改结构。
-		if msg, ok := in.Messages[0].(map[string]any); ok {
+		// 不再拆——整条保留，超出的由上游 context 上限决定，不在这里改结构。
+		last := len(msgs) - 1
+		var msg map[string]any
+		if json.Unmarshal(in.Messages[last], &msg) == nil {
 			if s, ok := msg["content"].(string); ok {
 				msg["content"] = logfmt.Truncate(s, contextMaxBytes/2) + "…（超长已截断）"
-				if b, err := json.Marshal(out); err == nil {
-					return b
+				if nb, err := json.Marshal(msg); err == nil {
+					return assemble([][]byte{nb}, sys, prm)
 				}
 			}
 		}
-		break
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	b, err := json.Marshal(out)
-	if err != nil {
-		return nil
-	}
-	// 没有 messages、只有超长 system / prompt（大段 system 提示词）时上面那条收敛路径
-	// 不触发，这里兜一次，否则单个事件能撑到几 MB 进归档。
-	if len(b) > contextMaxBytes {
-		for _, k := range []string{"system", "prompt"} {
-			if s, ok := out[k].(string); ok {
-				out[k] = logfmt.Truncate(s, contextMaxBytes/2) + "…（超长已截断）"
-			}
+		// 形态不可截断：保留最后一条，并像旧实现一样兜底压缩超长 system / prompt。
+		if b, ok := truncateText(in.System); ok {
+			sys = b
 		}
-		if b, err = json.Marshal(out); err != nil {
-			return nil
+		if b, ok := truncateText(in.Prompt); ok {
+			prm = b
 		}
+		return assemble(msgs[last:], sys, prm)
 	}
-	return b
+	// 没有 messages、只有超长 system / prompt（大段 system 提示词）：兜底压缩，
+	// 否则单个事件能撑到几 MB 进归档。
+	if b, ok := truncateText(in.System); ok {
+		sys = b
+	}
+	if b, ok := truncateText(in.Prompt); ok {
+		prm = b
+	}
+	return assemble(nil, sys, prm)
 }
 
 // requestClientIP 提取入站请求的客户端 IP，供日志展示与入站黑名单判定共用。
