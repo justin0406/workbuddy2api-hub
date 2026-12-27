@@ -145,6 +145,9 @@ func TestActsInnerGridTracks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read index.html: %v", err)
 	}
+	if cssRaw, err := os.ReadFile("panel.css"); err == nil {
+		raw = append(raw, cssRaw...)
+	}
 	base := regexp.MustCompile(`\.acts-inner \{ display: grid; grid-template-columns: ([^;]+);`).
 		FindStringSubmatch(string(raw))
 	if base == nil {

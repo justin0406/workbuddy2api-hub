@@ -18,7 +18,11 @@ func TestModelRulesAccTableCoversEveryColumn(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read index.html: %v", err)
 	}
-	src := string(raw)
+	cssRaw, err := os.ReadFile("panel.css")
+	if err != nil {
+		t.Fatalf("read panel.css: %v", err)
+	}
+	src := string(raw) + "\n" + string(cssRaw)
 
 	head := strings.Index(src, `id="view-modelrules"`)
 	if head < 0 {

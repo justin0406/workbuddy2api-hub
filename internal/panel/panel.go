@@ -12,6 +12,7 @@
 package panel
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -145,12 +146,16 @@ type Config struct {
 type Panel struct {
 	proxyAccountMu sync.Mutex
 	cfg            Config
-	mux            *http.ServeMux
-	started        time.Time
-	logs           *Ring
-	errAcks        *ErrorAckStore
-	errCacheMu     sync.Mutex
-	errCache       map[string]*errSummaryCache
+	// baseCtxMu/baseCtx 服务生命周期上下文（main 启动时注入）：面板手动触发的
+	// 异步全量任务/补签 goroutine 都用它，停机时可取消，不等睡满。
+	baseCtxMu  sync.RWMutex
+	baseCtx    context.Context
+	mux        *http.ServeMux
+	started    time.Time
+	logs       *Ring
+	errAcks    *ErrorAckStore
+	errCacheMu sync.Mutex
+	errCache   map[string]*errSummaryCache
 	// login 面板登录失败限速（只在 passwordHash 模式生效，见 loginlimit.go）。
 	login *loginLimiter
 	// passwordHash 面板口令 PBKDF2 信封（启动时从 Config 拷贝；面板保存配置后由
@@ -360,8 +365,30 @@ func (p *Panel) SetPasswordHash(h string) {
 	p.verifiedMu.Unlock()
 }
 
+// SetBaseContext 注入服务生命周期 ctx（main 在信号 ctx 建立后调用）。
+func (p *Panel) SetBaseContext(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	p.baseCtxMu.Lock()
+	p.baseCtx = ctx
+	p.baseCtxMu.Unlock()
+}
+
+// baseContext 返回服务生命周期 ctx；未注入时退回 Background（测试/嵌入用法）。
+func (p *Panel) baseContext() context.Context {
+	p.baseCtxMu.RLock()
+	ctx := p.baseCtx
+	p.baseCtxMu.RUnlock()
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
 func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/{$}", p.index)
+	p.mux.HandleFunc("GET /panel/panel.css", p.panelStyle)
 	p.mux.HandleFunc("GET /panel/theme.js", p.themeScript)
 	p.mux.HandleFunc("GET /panel/app.js", p.appScript)
 	// 拆分后的 ES modules：按 panelScripts 白名单逐条注册（未知路径直接 404）。
@@ -483,9 +510,10 @@ func (p *Panel) routes() {
 
 // publicPanelPaths 免鉴权的精确路径：静态页面与脚本本身不含秘密，其余一律要密钥。
 var publicPanelPaths = map[string]struct{}{
-	"/panel/":         {},
-	"/panel/theme.js": {},
-	"/panel/app.js":   {},
+	"/panel/":          {},
+	"/panel/panel.css": {},
+	"/panel/theme.js":  {},
+	"/panel/app.js":    {},
 }
 
 // init 把拆分后的 js 模块路径登记为免鉴权静态资源（只登记嵌入白名单里的名字）。
@@ -1955,7 +1983,7 @@ func (p *Panel) checkinAll(w http.ResponseWriter, r *http.Request) {
 	}
 	go func() {
 		defer p.finishBatch()
-		p.cfg.Scheduler.RunCheckinNow()
+		p.cfg.Scheduler.RunCheckinNowContext(p.baseContext())
 	}()
 	log.Printf("panel: 手动全量签到已触发（含猫猫旅行）")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": true})
@@ -1973,7 +2001,7 @@ func (p *Panel) travelAll(w http.ResponseWriter, r *http.Request) {
 	}
 	go func() {
 		defer p.finishBatch()
-		p.cfg.Scheduler.RunTravelNow()
+		p.cfg.Scheduler.RunTravelNowContext(p.baseContext())
 	}()
 	log.Printf("panel: 手动全量旅行巡检已触发")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": true})
@@ -2016,7 +2044,7 @@ func (p *Panel) activityAll(w http.ResponseWriter, r *http.Request) {
 	}
 	go func() {
 		defer p.finishBatch()
-		p.cfg.Scheduler.RunActivityNow()
+		p.cfg.Scheduler.RunActivityNowContext(p.baseContext())
 	}()
 	log.Printf("panel: 手动全量活跃上报已触发")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": true})
@@ -2034,7 +2062,7 @@ func (p *Panel) keepaliveAll(w http.ResponseWriter, r *http.Request) {
 	}
 	go func() {
 		defer p.finishBatch()
-		p.cfg.Scheduler.RunKeepaliveNow()
+		p.cfg.Scheduler.RunKeepaliveNowContext(p.baseContext())
 	}()
 	log.Printf("panel: 手动全量保活已触发")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": true})
@@ -2056,7 +2084,7 @@ func (p *Panel) balanceAll(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotImplemented, "scheduler not available")
 		return
 	}
-	p.cfg.Scheduler.RunBalanceRefreshNowManual()
+	p.cfg.Scheduler.RunBalanceRefreshNowManualContext(r.Context())
 	p.syncNicknames()
 	log.Printf("panel: 手动全量余额刷新完成 src=%s ua=%q", r.RemoteAddr, r.UserAgent())
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accounts": p.cfg.Pool.List()})

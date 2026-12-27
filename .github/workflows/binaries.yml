@@ -41,7 +41,7 @@ jobs:
     needs: test
     runs-on: ubuntu-latest
     permissions:
-      contents: write # 仅 gh release create 需要
+      contents: read # 只读：PR 上也会跑构建，不得持有 contents: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
@@ -58,84 +58,117 @@ jobs:
           fi
 
       - name: build
+        env:
+          PACK: ${{ github.event_name != 'pull_request' }}
         run: |
           set -euo pipefail
           # ponytail: 包结构跟上游一样；主程序 windows/linux/darwin × amd64/arm64
           # （darwin 是 issue #23 的诉求：M 系列跑 arm64 原生，不套 Docker）。
+          # PR 只做 6 平台编译检查：不打包 zip、不生成 ipk、不上传 artifact。
           mkdir -p dist
           pack() {
             dir="dist/$1-$2"
-            mkdir -p "$dir"
-            cp "$3" "$dir/"
-            cp config.example.json README.md "$dir/"
-            python3 -c 'import os,sys,zipfile; n,d=sys.argv[1:]; z=zipfile.ZipFile(n,"w",zipfile.ZIP_DEFLATED); [z.write(os.path.join(d,f), f) for f in os.listdir(d)]; z.close()' \
+            python3 -c 'import os,sys,zipfile; n,d=sys.argv[1:]; z=zipfile.ZipFile(n,"w",zipfile.ZIP_DEFLATED); [z.write(os.path.join(d,f), f) for f in sorted(os.listdir(d))]; z.close()' \
               "dist/wb2api-hub-${VERSION}-$1-$2.zip" "$dir"
           }
           for os in windows linux darwin; do
             bin=wb2api
             [ "$os" = windows ] && bin=wb2api.exe
             for arch in amd64 arm64; do
+              dir="dist/$os-$arch"
+              mkdir -p "$dir"
               CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \
-                go build -trimpath -ldflags="-s -w -X main.appVersion=${VERSION}" -o "$bin" ./cmd/server
-              pack "$os" "$arch" "$bin"
+                go build -trimpath -ldflags="-s -w -X main.appVersion=${VERSION}" -o "$dir/$bin" ./cmd/server
+              if [ "$PACK" = "true" ]; then
+                cp config.example.json README.md "$dir/"
+                pack "$os" "$arch" "$dir/$bin"
+              fi
             done
           done
 
       # OpenWrt ipk（linux 两架构；unified ipk，opkg 直接安装，procd 托管）。
+      # 直接复用上面已构建的 linux 二进制，不再重复 go build 两遍。
       - name: pack ipk
+        if: github.event_name != 'pull_request'
         run: |
           set -euo pipefail
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w -X main.appVersion=${VERSION}" -o /tmp/wb2api-linux-amd64 ./cmd/server
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w -X main.appVersion=${VERSION}" -o /tmp/wb2api-linux-arm64 ./cmd/server
-          python3 scripts/pack_ipk.py --binary /tmp/wb2api-linux-amd64 --arch x86_64 --version "${VERSION}"
-          python3 scripts/pack_ipk.py --binary /tmp/wb2api-linux-arm64 --arch aarch64 --version "${VERSION}"
+          python3 scripts/pack_ipk.py --binary dist/linux-amd64/wb2api --arch x86_64 --version "${VERSION}"
+          python3 scripts/pack_ipk.py --binary dist/linux-arm64/wb2api --arch aarch64 --version "${VERSION}"
 
       # 发布校验和（niyouqianma 血脉的 release-checksums 纪律）：哈希随包一起发，
       # 下载方可以就地核对，不必跳回 GitHub 网页。
       - name: checksums
+        if: github.event_name != 'pull_request'
         run: |
           set -euo pipefail
           cd dist && shasum -a 256 *.zip > sha256sums.txt && cd ..
           cp wb2api-hub_*.ipk dist/ 2>/dev/null || true
           (cd dist && shasum -a 256 *.ipk >> sha256sums.txt) 2>/dev/null || true
 
-      # ponytail: 四个 upload，每个系统架构一个 artifact。matrix 等构建时间不够再用。
+      # PR 不打包不上传 artifact；push/tag/dispatch 才上传（每个系统架构一个 zip artifact）。
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: github.event_name != 'pull_request'
         with:
           name: wb2api-hub-${{ env.VERSION }}-windows-amd64
-          path: dist/windows-amd64
+          path: dist/wb2api-hub-${{ env.VERSION }}-windows-amd64.zip
           if-no-files-found: error
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: github.event_name != 'pull_request'
         with:
           name: wb2api-hub-${{ env.VERSION }}-windows-arm64
-          path: dist/windows-arm64
+          path: dist/wb2api-hub-${{ env.VERSION }}-windows-arm64.zip
           if-no-files-found: error
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: github.event_name != 'pull_request'
         with:
           name: wb2api-hub-${{ env.VERSION }}-linux-amd64
-          path: dist/linux-amd64
+          path: dist/wb2api-hub-${{ env.VERSION }}-linux-amd64.zip
           if-no-files-found: error
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: github.event_name != 'pull_request'
         with:
           name: wb2api-hub-${{ env.VERSION }}-linux-arm64
-          path: dist/linux-arm64
+          path: dist/wb2api-hub-${{ env.VERSION }}-linux-arm64.zip
           if-no-files-found: error
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: github.event_name != 'pull_request'
         with:
           name: wb2api-hub-${{ env.VERSION }}-darwin-amd64
-          path: dist/darwin-amd64
+          path: dist/wb2api-hub-${{ env.VERSION }}-darwin-amd64.zip
           if-no-files-found: error
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: github.event_name != 'pull_request'
         with:
           name: wb2api-hub-${{ env.VERSION }}-darwin-arm64
-          path: dist/darwin-arm64
+          path: dist/wb2api-hub-${{ env.VERSION }}-darwin-arm64.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: github.event_name != 'pull_request'
+        with:
+          name: wb2api-hub-${{ env.VERSION }}-ipk
+          path: |
+            dist/*.ipk
+            dist/sha256sums.txt
           if-no-files-found: error
 
+  release:
+    needs: build
+    # 只有打 v* 标签才发版；单独成 job 拿 contents: write，PR/push 的 build job
+    # 永远只有 contents: read（不再把写权限暴露给 PR 上执行的构建代码）。
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist
+          merge-multiple: true
+
       - name: release
-        # 只有打 v* 标签才发版。此前 workflow_dispatch 也能走到这里，会基于 main
-        # HEAD 隐式建 v* 标签并连带触发镜像发布，绕过「打标签才发版」的约定；
-        # dispatch 现在只构建 + 上传 artifact（手动验证用）。
-        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "v${VERSION}" dist/*.zip dist/*.ipk dist/sha256sums.txt --title "v${VERSION}" --generate-notes
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          gh release create "v${VERSION}" dist/*.zip dist/*.ipk dist/sha256sums.txt --title "v${VERSION}" --generate-notes

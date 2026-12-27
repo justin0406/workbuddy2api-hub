@@ -44,6 +44,9 @@ func TestAgentConfigFrontendNavAndView(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if css, err := os.ReadFile("panel.css"); err == nil {
+		b = append(b, css...)
+	}
 	html := string(b)
 	for _, want := range []string{
 		`data-view="agents"`,

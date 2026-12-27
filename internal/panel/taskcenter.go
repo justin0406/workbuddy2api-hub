@@ -27,6 +27,11 @@ import (
 // 扫描（只读）
 // ---------------------------------------------------------------------------
 
+// taskScanConcurrency 全账号扫描（tasks/scan_all 与 startGrowthQueue 的扫描阶段）
+// 同时进行的账号数上限：每号要打 2 个 growth 上游接口，池子大时无上限并发会
+// 直接撞上 growth 域限流（429 soft_rate），与 taskLive 同档取 4。
+const taskScanConcurrency = 4
+
 // scanAccountItem 单账号扫描结果。
 type scanAccountItem struct {
 	UID        string          `json:"uid"`
@@ -116,6 +121,7 @@ func growthPending(t upstream.Task) bool {
 func (p *Panel) tasksScanAll(w http.ResponseWriter, r *http.Request) {
 	states := p.cfg.Pool.List()
 	items := make([]scanAccountItem, len(states))
+	sem := make(chan struct{}, taskScanConcurrency)
 	var wg sync.WaitGroup
 	for i, st := range states {
 		items[i] = scanAccountItem{UID: st.UID, Nickname: st.Nickname, Realm: st.Realm}
@@ -125,8 +131,10 @@ func (p *Panel) tasksScanAll(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		wg.Add(1)
+		sem <- struct{}{}
 		go func(i int, uid string) {
 			defer wg.Done()
+			defer func() { <-sem }()
 			a := p.cfg.Pool.AuthByUID(uid)
 			if a == nil {
 				items[i].GrowthErr = "account credentials not found"
@@ -291,6 +299,7 @@ func (p *Panel) startGrowthQueue(concurrency int, notify bool) (started bool, to
 	states := p.cfg.Pool.List()
 	scanAccounts = make([]scanAccountItem, len(states))
 	scanned := make([]queueAccount, len(states))
+	sem := make(chan struct{}, taskScanConcurrency)
 	var wg sync.WaitGroup
 	for i, st := range states {
 		scanAccounts[i] = scanAccountItem{UID: st.UID, Nickname: st.Nickname, Realm: st.Realm}
@@ -305,8 +314,10 @@ func (p *Panel) startGrowthQueue(concurrency int, notify bool) (started bool, to
 			continue
 		}
 		wg.Add(1)
+		sem <- struct{}{}
 		go func(i int, a *auth.Auth) {
 			defer wg.Done()
+			defer func() { <-sem }()
 			it := p.scanAccountGrowth(a)
 			scanAccounts[i] = it
 			if len(it.Growth) > 0 {

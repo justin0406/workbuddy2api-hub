@@ -40,8 +40,8 @@ func TestRunBatchSkipsUndispatchedKinds(t *testing.T) {
 	if !s.spreadEnabled() {
 		t.Skip("摊开未启用（配置形态与预期不符）")
 	}
-	spreadRunning[taskCheckin].Store(true)
-	defer spreadRunning[taskCheckin].Store(false)
+	s.familyRunning[taskCheckin].Store(true)
+	defer s.familyRunning[taskCheckin].Store(false)
 
 	dispatched := s.runBatch(context.Background(), []taskKind{taskCheckin})
 	if len(dispatched) != 0 {

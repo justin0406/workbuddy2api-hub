@@ -52,7 +52,12 @@ function refreshVisible() {
   if (view === 'accounts') {
     loadOverview(true);
   }
-  else if (view === 'logs') { loadOverview(true); loadLogs(); }
+  else if (view === 'logs') {
+    loadOverview(true);
+    // 事件页数据量最大而变更不快：自动刷新降频到 15s（切页签/手动刷新照旧立即加载）。
+    if (logTab === 'events' && Date.now() - eventsPollAt < 15000) return;
+    loadLogs();
+  }
   else if (view === 'proxies') loadProxies(true);
   else if (view === 'taskscenter') { loadOverview(true); reattachQueueView(); }
   // 模型限流映射页的数字是实时额度，同样只在它可见时刷；quiet=true 保住上一屏。

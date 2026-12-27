@@ -310,3 +310,53 @@ func TestRingBackfillsFromLogStore(t *testing.T) {
 		t.Fatal("新写入未落盘（回填不能把写路径挂掉）")
 	}
 }
+
+// TestLogStoreBackfillTailReadsOnly 回填只尾读最近文件：2 万行日志要 100 条时，
+// 读取字节数必须远小于整份文件（与 WB-C-05 的「启动内存/耗时与文件大小解耦」对应）。
+func TestLogStoreBackfillTailReadsOnly(t *testing.T) {
+	dir := t.TempDir()
+	day := dayAgo(0)
+	path := filepath.Join(dir, "panel-"+day+".jsonl")
+	var b strings.Builder
+	base := dayTS(day, 0)
+	for i := 0; i < 20000; i++ {
+		raw, err := json.Marshal(LogEntry{TS: base.Add(time.Duration(i) * time.Second), Seq: uint64(i + 1), Ch: ChSys, Text: fmt.Sprintf("line-%05d", i)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Write(raw)
+		b.WriteByte('\n')
+	}
+	if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, bytesRead := tailReadLogFile(path, 100)
+	if len(got) != 100 || got[0].Text != "line-19900" || got[99].Text != "line-19999" {
+		t.Fatalf("tail read len=%d first=%q last=%q", len(got), got[0].Text, got[len(got)-1].Text)
+	}
+	if bytesRead >= 1<<20 {
+		t.Fatalf("尾读字节数 = %d，应远小于 1MB（整文件约 %d）", bytesRead, len(b.String()))
+	}
+	for i := 1; i < len(got); i++ {
+		if got[i].TS.Before(got[i-1].TS) {
+			t.Fatalf("尾读结果未按时间升序")
+		}
+	}
+	// 超过单窗口（64KB）时仍需跨块拼够：要 5000 条必须翻倍窗口并跳过首行半行。
+	got, bytesRead = tailReadLogFile(path, 5000)
+	if len(got) != 5000 || got[0].Text != "line-15000" || got[4999].Text != "line-19999" {
+		t.Fatalf("multi-window tail read len=%d first=%q last=%q", len(got), got[0].Text, got[len(got)-1].Text)
+	}
+	if bytesRead >= int64(len(b.String()))*2 {
+		t.Fatalf("bytesRead=%d 超过文件大小 2 倍", bytesRead)
+	}
+	// 环回填只从尾部取 3*cap 条：单频道（sys）环容量 5 → 只留最近 5 条。
+	s := NewLogStore(dir, 7, 0)
+	r := NewRing(5)
+	if err := r.SetLogStore(s); err != nil {
+		t.Fatal(err)
+	}
+	if snap := r.Snapshot(); len(snap) != 5 || snap[4].Text != "line-19999" {
+		t.Fatalf("ring backfill len=%d last=%q want 5/line-19999", len(snap), snap[len(snap)-1].Text)
+	}
+}

@@ -272,7 +272,8 @@ async function loadTaskJobs() {
   if (taskJobsLoading) return;
   taskJobsLoading = true;
   try {
-    const d = await api('tasks/jobs');
+    // summary=1：每个作业只带最近 3 条结果，避免 5s 轮询反复下发全部历史 results。
+    const d = await api('tasks/jobs?summary=1');
     const jobs = d.jobs || [];
     $('taskJobsNote').hidden = !!jobs.length && d.auto_enabled !== false;
     $('taskJobsNote').textContent = d.auto_enabled === false ? '自动成长任务已关闭，可在账号任务中手动启动后台执行。' : '新增国区账号后自动执行，每日按成长任务排程继续推进；可在账号任务中手动启动。';

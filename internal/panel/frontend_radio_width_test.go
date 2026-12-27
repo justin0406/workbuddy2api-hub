@@ -24,7 +24,11 @@ func TestRadioInputsNotStretchedByGlobalWidth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	css := string(raw)
+	cssRaw, err := os.ReadFile("panel.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	css := string(raw) + "\n" + string(cssRaw)
 
 	// 先确认「全局 100% 宽」这条前提还在——它一旦被改掉，下面几条断言的动机就变了，
 	// 那时应该重新审视这组规则而不是让测试默默继续通过。

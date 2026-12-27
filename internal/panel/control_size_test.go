@@ -24,7 +24,11 @@ func TestCompactControlsSameHeight(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read index.html: %v", err)
 	}
-	css := string(raw)
+	cssRaw, err := os.ReadFile("panel.css")
+	if err != nil {
+		t.Fatalf("read panel.css: %v", err)
+	}
+	css := string(raw) + "\n" + string(cssRaw)
 	rules := []string{
 		"button.xs, select.xs",          // 卡片头 / 筛选栏的紧凑按钮与下拉
 		".sel-note select",              // 「排序」「并发」这类带标签的小下拉

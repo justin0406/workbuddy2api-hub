@@ -21,7 +21,7 @@ func readModellimitsAsset(t *testing.T, name string) string {
 // TestModelLimitsFrontendMarkup 页面骨架：导航项、视图 section、三对标记块，
 // 以及工具条 / 表格 / 弹窗上 js 会用到的每个 id 都在 HTML 里存在。
 func TestModelLimitsFrontendMarkup(t *testing.T) {
-	html := readModellimitsAsset(t, "index.html")
+	html := readModellimitsAsset(t, "index.html") + "\n" + readModellimitsAsset(t, "panel.css")
 	for _, want := range []string{
 		`href="#modellimits" data-view="modellimits"`,
 		`<section class="view" id="view-modellimits" hidden>`,
@@ -337,7 +337,7 @@ process.stdout.write(JSON.stringify({
 // 复位走已有的 policy 端点（不许开第 5 个端点），点之前必须能取消，
 // 脚注还要写清 quota_reset_at 的口径（窗口边界 ≠ 额度到点恢复）。
 func TestModelLimitsResetWiring(t *testing.T) {
-	html := readModellimitsAsset(t, "index.html")
+	html := readModellimitsAsset(t, "index.html") + "\n" + readModellimitsAsset(t, "panel.css")
 	js := readModellimitsAsset(t, "app.js")
 
 	viewStart := strings.Index(html, "<!-- >>> modellimits-view")
