@@ -1403,8 +1403,19 @@ func (c *Client) prepareBodyConsole(body []byte, realm, uid, conversationID, con
 // （meta.PromptTransform）并入 prepareBody 的同一次 map 解析（WB-03）。
 func (c *Client) prepareBodyConsolePrompt(body []byte, realm, uid, conversationID, convReqID, traceID string, consoleSystem bool, promptTransform func(map[string]any)) ([]byte, string, string) {
 	body = prepareKimiTools(body, realm)
-	efforts, defs := c.effortsSnapshot(realm), c.defaultEffortsSnapshot(realm)
-	maxOut := c.modelMaxOutSnapshot(realm)
+	efforts, defs, maxOut := c.prepareSlices(realm)
+	// prompt_cache_key 注入（P0 费用优化，费用降 ~17×）：按账号隔离的稳定缓存键，
+	// 让同一客户端对同一账号的连续请求命中上游前缀缓存。与 body 归一化共用
+	// prepareBodyOpt 的同一次 map 解析，不再二次 Unmarshal/Marshal。
+	// cliVersion 供 extra_vars.harnessMetadata.harnessVersion 用（与出站 UA 的 CLI/ 段同源）。
+	return prepareBodyOptConsole(body, c.SanitizeFingerprints.Load(), c.brandScopeGlobal(), efforts, defs, maxOut, realm, c.EffortPolicy(), uid, conversationID, true, int(c.KeepRecentRounds.Load()), convReqID, traceID, c.cliVersionForRealm(realm), consoleSystem, promptTransform)
+}
+
+// prepareSlices 取本次出站 prepareBody 需要的域能力快照（efforts/默认档/输出上限）。
+// 字节路径与对象路径（WB-23）共用，保证两边口径一致。
+func (c *Client) prepareSlices(realm string) (efforts map[string][]string, defs map[string]string, maxOut map[string]int64) {
+	efforts, defs = c.effortsSnapshot(realm), c.defaultEffortsSnapshot(realm)
+	maxOut = c.modelMaxOutSnapshot(realm)
 	if realmKey(realm) == "global" {
 		// global 域降级源 = 远端探测桶（权威）∪ 产品静态兜底表（全局 21 名内档位如
 		// deepseek-v4.1-flash ['high']）。当前探测桶为空时也按静态表降级，不全程透传
@@ -1415,11 +1426,32 @@ func (c *Client) prepareBodyConsolePrompt(body []byte, realm, uid, conversationI
 		// 就按什么档位降级/补档」（此前 CN 只有远端桶，静态表只在列表侧生效）。
 		efforts, defs = cnEffortMap(efforts, defs)
 	}
-	// prompt_cache_key 注入（P0 费用优化，费用降 ~17×）：按账号隔离的稳定缓存键，
-	// 让同一客户端对同一账号的连续请求命中上游前缀缓存。与 body 归一化共用
-	// prepareBodyOpt 的同一次 map 解析，不再二次 Unmarshal/Marshal。
-	// cliVersion 供 extra_vars.harnessMetadata.harnessVersion 用（与出站 UA 的 CLI/ 段同源）。
-	return prepareBodyOptConsole(body, c.SanitizeFingerprints.Load(), c.brandScopeGlobal(), efforts, defs, maxOut, realm, c.EffortPolicy(), uid, conversationID, true, int(c.KeepRecentRounds.Load()), convReqID, traceID, c.cliVersionForRealm(realm), consoleSystem, promptTransform)
+	return efforts, defs, maxOut
+}
+
+// prepareBodyFromObj 是 prepareBodyConsolePrompt 的「入站对象已解析」版本（WB-23）：
+// handler 的 bodyView 把请求级 map 所有权移交过来（本函数就地改写并 Marshal），
+// 省掉 prepareBody 内的整树 Unmarshal。prepareKimiTools 只对 cn+kimi+tools 做改写，
+// 该罕见路径由调用方先行判定并回落字节入口（见 kimiToolsCandidate）。
+func (c *Client) prepareBodyFromObj(obj map[string]any, fallbackSrc []byte, realm, uid, conversationID, convReqID, traceID string, consoleSystem bool, promptTransform func(map[string]any)) ([]byte, string, string) {
+	prepareBodyParses.Add(1)
+	efforts, defs, maxOut := c.prepareSlices(realm)
+	return prepareBodyObjConsole(obj, fallbackSrc, c.SanitizeFingerprints.Load(), c.brandScopeGlobal(), efforts, defs, maxOut, realm, c.EffortPolicy(), uid, conversationID, true, int(c.KeepRecentRounds.Load()), convReqID, traceID, c.cliVersionForRealm(realm), consoleSystem, promptTransform)
+}
+
+// kimiToolsCandidate 判断预解析对象是否会命中 prepareKimiTools 的改写路径
+// （realm=cn 且模型名以 kimi 开头且带非空 tools 数组）。命中时对象路径必须回落
+// 字节路径，先执行 prepareKimiTools 再 prepareBody。
+func kimiToolsCandidate(obj map[string]any, realm string) bool {
+	if realmKey(realm) != "cn" || obj == nil {
+		return false
+	}
+	model, _ := obj["model"].(string)
+	if !strings.HasPrefix(strings.TrimPrefix(model, "cn:"), "kimi") {
+		return false
+	}
+	tools, ok := obj["tools"].([]any)
+	return ok && len(tools) > 0
 }
 
 // effortsSnapshot 返回 effort 能力缓存副本；nil 表示未知（透传不降级）。
@@ -1958,7 +1990,18 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 		prepared, preparedGzip, preparedHasGzip = memo.prepared, memo.gzipped, memo.hasGzip
 		requested, effort = memo.requested, memo.effort
 	} else {
-		prepared, requested, effort = c.prepareBodyConsolePrompt(body, realm, a.UID, convID, convReqID, traceID, consoleSystem, promptTransform)
+		preparedByObj := false
+		// WB-23：入站 bodyView 已解析的整树对象在这里移交所有权，跳过 prepareBody 的
+		// 整树 Unmarshal（仅 memo miss 时取用，命中 memo 时不触碰）。
+		if meta.BodyObj != nil && meta.BodyObj.Take != nil {
+			if obj := meta.BodyObj.Take(); obj != nil && !kimiToolsCandidate(obj, realm) {
+				prepared, requested, effort = c.prepareBodyFromObj(obj, body, realm, a.UID, convID, convReqID, traceID, consoleSystem, promptTransform)
+				preparedByObj = true
+			}
+		}
+		if !preparedByObj {
+			prepared, requested, effort = c.prepareBodyConsolePrompt(body, realm, a.UID, convID, convReqID, traceID, consoleSystem, promptTransform)
+		}
 		if len(prepared) >= gzipMinChatBody {
 			if z, zerr := gzipBody(prepared); zerr == nil {
 				preparedGzip, preparedHasGzip = z, true

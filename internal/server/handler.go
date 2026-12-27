@@ -1568,6 +1568,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		body = shaped
 	}
+	// WB-23：请求级 bodyView 统一持有本次入站 body 的形态扫描/派生/整树解析缓存。
+	bv := newBodyView(body)
+	setBody := func(nb []byte) []byte {
+		if len(nb) == len(bv.raw) && (len(nb) == 0 || &nb[0] == &bv.raw[0]) {
+			return nb
+		}
+		bv.Reset(nb)
+		return nb
+	}
 	var peek struct {
 		Stream bool   `json:"stream"`
 		Model  string `json:"model"`
@@ -1581,10 +1590,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// ChatPeek 内部已做一次整包 json.Valid；它 ok=false 时既可能是「形态歧义但合法」
 	// 也可能是「坏 JSON」——只有后者才 400，前者回落整树解析。不再在外层先扫一遍
 	// json.Valid（否则 300KB body 仅校验就被扫 2–4 遍）。
-	if stream, model, ok := jsonscan.ChatPeek(body); ok {
-		peek.Stream, peek.Model = stream, model
+	if sc := bv.Scan(); sc.PeekOK {
+		peek.Stream, peek.Model = sc.Stream, sc.Model
 	} else {
-		if trimmed := bytes.TrimSpace(bytes.TrimPrefix(body, []byte("\xef\xbb\xbf"))); !json.Valid(trimmed) {
+		if !sc.Valid {
+			trimmed := bytes.TrimSpace(bytes.TrimPrefix(body, []byte("\xef\xbb\xbf")))
 			writeOpenAIError(w, http.StatusBadRequest, "invalid_request",
 				fmt.Sprintf("request body is not valid JSON; it starts with %q", logfmt.Truncate(string(trimmed), 48)))
 			return
@@ -1595,20 +1605,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 别名 / 每次降级原本各做一遍整树 Unmarshal + Marshal（body 常 100~500KB）。
 	// 缓存按 body 切片身份失效：任何其它改写（提示词注入、11115 降额、aftertools…）
 	// 换了 body，缓存自动作废并重新解析——绝不会拿旧 obj 序列化出去盖掉别人的修改。
-	var modelObj map[string]any
-	var modelObjSrc []byte
+	// WB-23：整树对象缓存统一由 bodyView 持有；model 改写与 prepareBody 共用同一次
+	// 解析（flushBodyModel 的 Marshal 结果落回 bv.raw，对象缓存仍与 raw 同源）。
 	modelObjOf := func() (map[string]any, bool) {
-		if modelObj != nil && len(body) > 0 && len(modelObjSrc) == len(body) && &modelObjSrc[0] == &body[0] {
-			return modelObj, true
-		}
-		var obj map[string]any
-		if json.Unmarshal(body, &obj) != nil {
-			return nil, false
-		}
-		modelObj, modelObjSrc = obj, body
-		return modelObj, true
+		return bv.Obj()
 	}
-	modelDirty := false
 	// setBodyModel 只记「顶层 model 要改成 to」；真正序列化推迟到 flushBodyModel。
 	setBodyModel := func(to string) bool {
 		obj, ok := modelObjOf()
@@ -1616,27 +1617,25 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			return false
 		}
 		obj["model"] = to
-		modelDirty = true
+		bv.MarkDirty()
 		return true
 	}
 	// flushBodyModel 把待定的 model 改写落到 body（无待定时零开销）。返回是否写成功。
 	flushBodyModel := func() bool {
-		if !modelDirty || modelObj == nil {
+		if !bv.Dirty() {
 			return true
 		}
-		modelDirty = false
-		nb, err := json.Marshal(modelObj)
-		if err != nil {
+		nb, ok := bv.Flush()
+		if !ok {
 			return false
 		}
 		body = nb
-		modelObjSrc = nb
 		return true
 	}
 	// 缓存告警的「按对话归因」需要一个跨轮可比的维度：消息条数。只多一次轻量解析
 	// （不 unmarshal 成结构体，只数 messages 数组的元素个数），失败返回 0 时仅让
 	// 「条数变少」那条归因分支失效，其余归因照常（见 logging.go 的 noteCache）。
-	msgCount := conversationMsgCount(body)
+	msgCount := bv.MsgCount()
 	if strings.TrimSpace(peek.Model) == "" {
 		// OpenAI-compatible clients sometimes omit model when only one model is
 		// configured. Fall back to the upstream "auto" router instead of sending
@@ -2003,7 +2002,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 会话头优先：客户端（Hermes 等）压缩上下文后 system / 首条 user 会被改写，内容
 	// 派生键随之漂移、压缩前后落到不同账号，上游前缀缓存整段 miss。显式声明的会话 ID
 	// 不随压缩变化，是唯一的稳定来源；头存在时优先于 body 里的任何键。
-	sessKey := session.ExtractKeyWithHeader(body, r.Header.Get(session.SessionHeader))
+	sessKey := bv.SessionKey(r.Header.Get(session.SessionHeader))
 	// 台账的会话归集：同一场对话的多轮请求落到同一个哈希键（面板按它收时间线）。
 	// 存哈希不存原值——body 里的 conversation_id 可能是客户端自选的任意串。
 	if st != nil {
@@ -2015,7 +2014,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// （issue #5：glm-5.3 大上下文周期性命中率掉到 0.2%）。
 	cacheKeyID := sessKey
 	if cacheKeyID == "" {
-		cacheKeyID = session.DeriveCacheKey(body)
+		cacheKeyID = bv.DeriveCacheKey()
 	}
 	// 账号粘性也认这个派生键：上游前缀缓存按账号隔离（cache_key 里掺 uid），
 	// 账号一换就是全量 miss。只发 user_id 的客户端（ExtractKey 的 anti-monopoly
@@ -2033,7 +2032,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 失败（session.TooLongForStick 的注释里有取舍说明）。默认关闭（0 = 不限）。
 	// 注意只跳过「粘性」，sessKey/bindKey 本身照常算出——请求头族的聚合键与
 	// prompt_cache_key 仍需要会话身份。
-	stickAllowed := !session.TooLongForStick(body, h.cfg.StickyMaxMessages)
+	stickAllowed := !bv.TooLongForStick(h.cfg.StickyMaxMessages)
 	// stickyModel 粘性分配用的模型名：裸名域偏好选出 global 时必须带上前缀——
 	// 粘性闭包（realmAwareAvailableForModel）按模型名前缀分池，裸名会被解析成 cn
 	// 而从 CN 集合里分配，和实际出站域不符，每个请求都会「解绑 → 重绑」空转。
@@ -2089,7 +2088,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 清空重生成），故不再限 sessKey=="" 才计算；sessKey 由下方派生处以复合键方式
 	// 入键（防不同会话同轮文本互撞）。
 	// 必须在下方 prompt.Rewrite 之前取——改写会动 messages 内容，之后取会让键漂移。
-	turnKey := session.TurnKey(body)
+	turnKey := bv.TurnKey()
 
 	// gateway_hint 判定所需的请求形态（image_url part）：在改写前取（与 turnKey
 	// 同理）。11133「模型不支持图片」指向的前提。
@@ -2283,13 +2282,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	promptDeferred := h.rescue.empty()
 	var materializePrompt func()
 	if !promptDeferred {
-		body = applyPromptBody(body)
+		body = setBody(applyPromptBody(body))
 	}
 	// 命中记忆条目：按记录的步骤序列**原序**重放（先拆后搬 ≠ 直接搬原文，顺序不能换）。
 	if !h.rescue.empty() {
 		for _, step := range h.rescue.lookup(rescueKeyOf(), time.Now()) {
 			if transformed, ok := applyRescueStep(body, step); ok {
-				body = transformed
+				body = setBody(transformed)
 				rescueSteps = append(rescueSteps, step)
 				rescueStage = step
 			}
@@ -2325,7 +2324,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		for rescueStage < 3 {
 			rescueStage++
 			if transformed, ok := applyRescueStep(body, rescueStage); ok {
-				body = transformed
+				body = setBody(transformed)
 				rescueSteps = append(rescueSteps, rescueStage)
 				rescueAttempts++
 				log.Printf("content rescue: retry stage=%d attempt=%d", rescueStage, rescueAttempts)
@@ -2353,7 +2352,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// CacheKeyID：网关派生的粘性会话键，仅用于 prompt_cache_key 的会话段（无
 	// conversation_id 的客户端也能各占一个前缀缓存槽，不再全账号共用一个）。
 	chatMeta := upstream.ChatMeta{
-		ConversationID: session.ResolveConversationID(body),
+		ConversationID: bv.ConversationID(),
 		CacheKeyID:     cacheKeyID,
 	}
 	if v := r.Header.Get("X-Conversation-Request-ID"); v != "" {
@@ -2380,6 +2379,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	// WB-17：请求级出站体 memo（同账号同 body 的重试/重开复用 prepareBody+gzip）。
 	chatMeta.Memo = &upstream.PreparedBodyMemo{}
+	// WB-23：把 bodyView 懒解析的整树对象交给 prepareBody（memo miss 时取用），
+	// 省掉出站前对同一份 body 的第二次整树 Unmarshal。
+	chatMeta.BodyObj = &upstream.BodyObjProvider{Take: bv.TakeObj}
 	// WB-03：未走 body 级提示词改写时，把改写钩子挂到 ChatMeta，由出站 prepareBody
 	// 在同一次 map 解析里应用（续写段与普通尝试同口径，均基于未改写的 body 派生）。
 	if promptDeferred {
@@ -2391,7 +2393,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if !promptDeferred {
 				return
 			}
-			body = applyPromptBody(body)
+			body = setBody(applyPromptBody(body))
 			promptDeferred = false
 			chatMeta.PromptTransform = nil
 		}
@@ -2814,7 +2816,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		var hopTiming upstream.ChatTiming
 		// 11153 记忆：该模型拒过「工具结果后直接跟 user」的历史 → 出站前先补空
 		// assistant（aftertools.go），不必每条都先吃一次 400 再重试。
-		body = upstream.ReplyAfterToolsIfKnown(bareModel, body)
+		body = setBody(upstream.ReplyAfterToolsIfKnown(bareModel, body))
 		rc, status, respBody, terr := chatStreamTry(acct, body, clientIP, chatMeta, &hopTiming)
 		// 11-128 / 11128「请求被拦截，请重新发送」：上游渠道校验的**建议重发**暂停，
 		// 不是对报文本身的判决。同一账号、同一 body 重发最多 advisoryResendMax 次
@@ -2858,7 +2860,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
 				log.Printf("WARN: [server] chat acct=%s model=%s: 11115 prompt too long, retry once with max_tokens=%d",
 					logfmt.Label(acct.UID, acct.Nickname), bareModel, promptTooLongRetryMaxTokens)
-				body = nb
+				body = setBody(nb)
 				attemptStarted = time.Now()
 				rc, status, respBody, terr = chatStreamTry(acct, body, clientIP, chatMeta, &hopTiming)
 				st.prep, st.do = hopTiming.Prep, hopTiming.Do
@@ -2945,7 +2947,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 不占轮转预算；后续同模型请求由上面的记忆直修，不再先吃一次 400。
 			if !afterToolsApplied && upstream.IsAfterToolsRefused(string(respBody)) {
 				if fixed, ok := upstream.ReplyAfterTools(body); ok {
-					body = fixed
+					body = setBody(fixed)
 					afterToolsApplied = true
 					upstream.RememberAfterTools(bareModel)
 					rot.untry(acct.UID, curModel)

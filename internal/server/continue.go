@@ -273,6 +273,9 @@ func (r *continueReader) setUpstreamCallHook(fn func()) *continueReader {
 func newContinueReaderWithFloor(ctx context.Context, up *upstream.Client, acct *auth.Auth, body []byte, clientIP string, meta upstream.ChatMeta, rc io.ReadCloser, budgetFloor int64) *continueReader {
 	// 续写层跨 goroutine 发段请求：清空请求级出站 memo（非并发安全，且每段 body 不同）。
 	meta.Memo = nil
+	// WB-23：预解析对象提供者同样只服务请求主协程；续写段跨 goroutine 前清空，
+	// 避免与主协程的 bodyView 产生数据竞争。
+	meta.BodyObj = nil
 	r := &continueReader{ctx: ctx, up: up, acct: acct, body: body, clientIP: clientIP, meta: meta, cur: rc,
 		lastClientAt: time.Now(), budgetFloor: budgetFloor}
 	if up != nil && up.IdentityRestore.Load() {

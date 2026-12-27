@@ -982,8 +982,14 @@ func deriveKeyScan(body []byte) (string, bool) {
 	if firstUserText == "" {
 		return "", true
 	}
+	return deriveKeyFromParts(systemText, firstUserText, callerID), true
+}
+
+// deriveKeyFromParts 由已扫描出的三段输入计算派生键（WB-23：与 ScanAll 共享结果）。
+// 与 deriveKey（整树）/deriveKeyScan（单项扫描）逐字节一致。
+func deriveKeyFromParts(systemText, firstUserText, callerID string) string {
 	sum := sha256.Sum256([]byte(callerID + "\x00" + systemText + "\x00" + firstUserText))
-	return derivedKeyPrefix + hex.EncodeToString(sum[:16]), true
+	return derivedKeyPrefix + hex.EncodeToString(sum[:16])
 }
 
 // explicitSessionKey 单遍扫描读 5 个显式会话键（顺序与 ExtractKey 一致：

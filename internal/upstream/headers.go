@@ -594,6 +594,17 @@ type ChatMeta struct {
 	// Memo 请求级出站体 memo（WB-17）：同账号同 body 的重试/重开复用 prepareBody
 	// 与 gzip 结果。nil = 不缓存；见 PreparedBodyMemo 的并发说明。
 	Memo *PreparedBodyMemo
+	// BodyObj 请求级入站预解析对象提供者（WB-23）：memo miss 准备出站体时调用
+	// Take 取走 map 所有权（prepareBody 就地改写并 Marshal），省掉整树 Unmarshal。
+	// 用指针保持 ChatMeta 可比较；续写层跨 goroutine 前必须置 nil（见 continue.go）。
+	BodyObj *BodyObjProvider
+}
+
+// BodyObjProvider 提供 handler bodyView 懒解析的请求体对象（见 ChatMeta.BodyObj）。
+// Take 返回的 map 所有权移交给 prepareBody（调用方之后不得复用该 map）；返回 nil
+// 表示无可用对象，按字节路径准备。
+type BodyObjProvider struct {
+	Take func() map[string]any
 }
 
 // PromptTransform 出站系统提示词改写的 obj 级钩子（见 ChatMeta.PromptTransform）。
