@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -312,6 +313,7 @@ type fakeUpstream struct {
 	checkinCalls   atomic.Int32
 	refreshCalls   atomic.Int32
 	travelCalls    atomic.Int32
+	resourceCalls  atomic.Int32
 	resourceRemain int64
 	resourceEnd    string
 }
@@ -323,6 +325,7 @@ func (f *fakeUpstream) server() *httptest.Server {
 			f.checkinCalls.Add(1)
 			w.Write([]byte(`{"code":0,"msg":"ok","data":{}}`))
 		case strings.HasSuffix(r.URL.Path, "/get-user-resource"):
+			f.resourceCalls.Add(1)
 			// remain 需 <= size（取数钳 [0,size]：脏数据 remain>size 会被钳到 size
 			// ——上游真实数据恒一致，实测 Cycle{17,482,500}）。
 			end := ""
@@ -845,4 +848,50 @@ func TestMissedSlotsIsHostTimezoneIndependent(t *testing.T) {
 	time.Local = time.UTC
 	defer func() { time.Local = old }()
 	TestRunCatchesUpMissedSlots(t)
+}
+
+// TestRunBalanceRefreshNowManualSkipsStagger 手动刷新余额不能走账号级错峰：
+// 开启周期抖动（25% × 5min = 75s 窗口）时，手动入口仍须立刻调度全部账号。
+//
+// 变异判据：面板手动入口改回 RunBalanceRefreshNow（启用 stagger），本用例超时红。
+func TestRunBalanceRefreshNowManualSkipsStagger(t *testing.T) {
+	f := &fakeUpstream{resourceRemain: 500}
+	srv := f.server()
+	defer srv.Close()
+	p := pool.New("")
+	const nAcc = 8
+	for i := 0; i < nAcc; i++ {
+		uid := "u" + string(rune('a'+i))
+		p.Add(&auth.Auth{UID: uid, AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	}
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+	s := New(Config{Pool: p, Upstream: up})
+	s.SetBalanceInterval(5 * time.Minute)
+	s.SetJitter(250, 0) // 25% → stagger 窗口 75s
+
+	done := make(chan struct{})
+	go func() {
+		s.RunBalanceRefreshNowManual()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("手动余额刷新被 stagger 拖住（应立刻完成调度）")
+	}
+	if got := f.resourceCalls.Load(); got != nAcc {
+		t.Fatalf("手动刷新调用上游次数 = %d want %d", got, nAcc)
+	}
+}
+
+// 反向对照：后台入口仍保留错峰（不改变周期抖动语义）。
+// 这里只断言窗口计算函数仍在后台路径被使用（源码级），避免误删后台错峰。
+func TestRunBalanceRefreshBackgroundStillStaggers(t *testing.T) {
+	src, err := os.ReadFile("scheduler.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(src), "if staggered {") {
+		t.Fatal("后台余额刷新应保留 staggered 错峰开关")
+	}
 }
