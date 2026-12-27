@@ -15,7 +15,11 @@ func TestProxyRegionGroupingWiring(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	page := string(html)
+	cssHTML, err := os.ReadFile("panel.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := string(html) + "\n" + string(cssHTML)
 	for _, want := range []string{
 		`id="proxyRegionFilter"`,
 		`id="proxyMaxBindings"`,
