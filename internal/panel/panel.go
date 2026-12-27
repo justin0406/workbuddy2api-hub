@@ -1281,7 +1281,7 @@ func (p *Panel) models(w http.ResponseWriter, r *http.Request) {
 	//                   无样本时省略——它是判断「这价是哪一档」的唯一依据。
 	measured := map[string]string{}
 	if p.cfg.Usage != nil {
-		for _, c := range p.cfg.Usage.Snapshot(0, nil).CreditByModel {
+		for _, c := range p.cfg.Usage.CreditByModelAll() {
 			if c.CreditSamples > 0 && c.Credits > 0 {
 				measured[c.Key] = strconv.FormatFloat(c.Credits/float64(c.CreditSamples), 'f', 2, 64)
 			}
