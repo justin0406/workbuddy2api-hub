@@ -30,6 +30,7 @@ func TestLoginSendsAndStoresDeviceToken(t *testing.T) {
 	}{
 		{"env", "v3:env-token", "", "v3:env-token"},
 		{"upstream_file", "", "v3:file-token", "v3:file-token"},
+		{"upstream_file_real_v3_length", "", "v3:" + strings.Repeat("a", 1246), "v3:" + strings.Repeat("a", 1246)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("CODEBUDDY_LOGIN_DEVICE_TOKEN", tc.envTok)
@@ -83,12 +84,12 @@ func TestLoginSendsAndStoresDeviceToken(t *testing.T) {
 			p := New(Config{Pool: pool.New(""), ProxyPool: m, Upstream: up, AuthDir: authDir})
 
 			rec := httptest.NewRecorder()
-			p.loginStart(rec, newLoopbackRequest("POST", "/panel/api/login/start", strings.NewReader(`{"site":"cn"}`)))
+			p.loginStart(rec, httptest.NewRequest("POST", "/panel/api/login/start", strings.NewReader(`{"site":"cn"}`)))
 			if rec.Code != http.StatusOK {
 				t.Fatalf("login/start code=%d body=%s", rec.Code, rec.Body)
 			}
 			rec = httptest.NewRecorder()
-			p.loginPoll(rec, newLoopbackRequest("GET", "/panel/api/login/poll?state=st-dev", nil))
+			p.loginPoll(rec, httptest.NewRequest("GET", "/panel/api/login/poll?state=st-dev", nil))
 			if rec.Code != http.StatusOK {
 				t.Fatalf("login/poll code=%d body=%s", rec.Code, rec.Body)
 			}

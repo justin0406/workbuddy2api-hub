@@ -419,8 +419,8 @@ func main() {
 	up.ClientVersion = cfg.Upstream.ClientVersion
 	up.CliVersion = cfg.Upstream.CliVersion
 	up.ClientName = cfg.Upstream.ClientName
-	up.DeviceToken = cfg.Upstream.DeviceToken
-	up.DeviceTokenFile = cfg.Upstream.DeviceTokenFile
+	up.SetDeviceTokenConfig(cfg.Upstream.DeviceToken, cfg.Upstream.DeviceTokenFile, cfg.Upstream.DeviceTokenIntl)
+	up.ConfigureDeviceTokenFeeder(cfg.Upstream.DeviceTokenSDKDir, cfg.Upstream.DeviceTokenNode)
 	up.DumpDir = cfg.Upstream.DumpDir
 	up.DumpRequestMax = cfg.Upstream.DumpMaxBytes
 	up.DumpDirMaxBytes = cfg.Upstream.DumpDirMaxBytes
@@ -922,6 +922,8 @@ func main() {
 	// 模型限流映射 tracker 的后台刷新（重算额度快照、落盘策略）挂在服务生命周期上：
 	// ctx 一取消就停，不留孤儿 goroutine。
 	modelLimits.Start(ctx)
+	// 内置设备令牌供给器（配置了 upstream.device_token_sdk_dir 才会实际拉起子进程）。
+	go up.RunDeviceTokenFeeder(ctx)
 	// 剩余配额预测的除数快照：后台预计算（每 15s 重建一次，事件簿变脏则下一拍重建），
 	// 选号热路径（pool.pick 持写锁）只做一次原子读——全量用量聚合绝不进锁。
 	go predictor.Start(ctx)
@@ -1373,6 +1375,10 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	}
 	// 思考档位策略热生效：改默认档 / 切换客户端优先或作用域后，下一次 chat 即按新策略。
 	up.SetEffortPolicy(effortPolicyOf(newCfg))
+	// 设备令牌配置热生效（v3 字符串 / 文件或目录路径 / intl 开关），并清空文件热读缓存。
+	up.SetDeviceTokenConfig(newCfg.Upstream.DeviceToken, newCfg.Upstream.DeviceTokenFile, newCfg.Upstream.DeviceTokenIntl)
+	up.ConfigureDeviceTokenFeeder(newCfg.Upstream.DeviceTokenSDKDir, newCfg.Upstream.DeviceTokenNode)
+	up.InvalidateDeviceTokenCaches()
 	newConnPoolOn := newCfg.Upstream.ConnPoolPerCredential == nil || *newCfg.Upstream.ConnPoolPerCredential
 	up.ConfigureConnPool(newConnPoolOn, newCfg.Upstream.ConnPoolMaxIdentities, newCfg.Upstream.ConnPoolIdleSeconds)
 	// 每 origin 连接上限热生效：拨号闭包每次现读 limit，下一次拨号即按新值排队，
@@ -1515,8 +1521,6 @@ func restartRequiredFields(current, next *Config) []string {
 	changed("upstream.client_version", current.Upstream.ClientVersion, next.Upstream.ClientVersion)
 	changed("upstream.cli_version", current.Upstream.CliVersion, next.Upstream.CliVersion)
 	changed("upstream.client_name", current.Upstream.ClientName, next.Upstream.ClientName)
-	changed("upstream.device_token", current.Upstream.DeviceToken, next.Upstream.DeviceToken)
-	changed("upstream.device_token_file", current.Upstream.DeviceTokenFile, next.Upstream.DeviceTokenFile)
 	changed("upstream.passthrough_ip", current.Upstream.PassthroughIP, next.Upstream.PassthroughIP)
 	// 同形：装配期算成 time.Duration 写进 server.Config.RestrictionHold，Handler 持的是
 	// 值拷贝（internal/server/handler.go:280 `cfg Config`），请求路径每次 note 时读

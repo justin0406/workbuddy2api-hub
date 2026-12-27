@@ -330,6 +330,10 @@ func (p *Panel) accountRemove(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "account not found")
 		return
 	}
+	// 账号删除时清掉它对应的内存推送设备令牌（社区口径：随账号清理，防残留串号）。
+	if p.cfg.Upstream != nil {
+		p.cfg.Upstream.ClearPushedDeviceToken(uid)
+	}
 	fileMsg := ""
 	if a.FilePath != "" {
 		if err := os.Remove(a.FilePath); err != nil && !os.IsNotExist(err) {

@@ -122,6 +122,13 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/api/usage", p.usage)
 	p.mux.HandleFunc("POST /panel/api/usage/save", p.usageSave)
 	p.mux.HandleFunc("GET /panel/api/model_probes", p.modelProbes)
+	// 外部设备令牌（X-Device-Token）内存推送 API（见 device_token.go）。
+	p.mux.HandleFunc("GET /panel/api/device_token", p.deviceTokenGet)
+	p.mux.HandleFunc("PUT /panel/api/device_token", p.deviceTokenPut)
+	p.mux.HandleFunc("DELETE /panel/api/device_token", p.deviceTokenDelete)
+	p.mux.HandleFunc("POST /panel/api/device_token/refresh", p.deviceTokenRefresh)
+	p.mux.HandleFunc("PUT /panel/api/accounts/{uid}/device_token", p.accountDeviceTokenPut)
+	p.mux.HandleFunc("DELETE /panel/api/accounts/{uid}/device_token", p.accountDeviceTokenDelete)
 	p.mux.HandleFunc("GET /panel/api/config", p.getConfig)
 	// 客户端接入：只生成「路径 + 片段」，不写盘（面板可能在容器里，碰不到客户端机器）。
 	p.mux.HandleFunc("GET /panel/api/agent_config", p.agentConfig)
