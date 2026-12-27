@@ -210,6 +210,11 @@ func (h *Handler) readBody(w http.ResponseWriter, r *http.Request) ([]byte, *bod
 		releaseAll()
 		return nil, &bodyReadError{Err: err}
 	}
+	// Windows PowerShell 的 Out-File/Set-Content -Encoding UTF8 默认写 UTF-8 BOM。不剥掉
+	// 的话它只在外层 json.Valid（特判过 BOM）里通过，下游所有 json.Unmarshal/jsonscan
+	// 都解析失败 → 别名/前缀剥离/prepareBody 全静默跳过，带 BOM 的原文照转上游吃 11101。
+	// 预算仍按读入字节计（多出的 3B 随请求结束归还），这里只切消费视图。
+	body = bytes.TrimPrefix(body, []byte("\xef\xbb\xbf"))
 	return body, nil
 }
 
