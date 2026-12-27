@@ -8,8 +8,11 @@
 /* wb-state */ globalThis.rawEventsData = [];
 // eventRows 当前筛选后的行序（与表格 data-ev 下标一致）：展开上下文时按它取事件。
 /* wb-state */ globalThis.eventRows = [];
+// 世代号：5s 轮询与手动筛选并发时，只允许最新一次请求的结果落到表格。
+/* wb-state */ globalThis.eventsLoadSeq = 0;
 
 async function loadEvents() {
+  const gen = ++eventsLoadSeq;
   const tb = $('eventTableBody');
   const limit = ($('eventFilterLimit') && $('eventFilterLimit').value) || 100;
   let query = 'limit=' + limit;
@@ -20,10 +23,12 @@ async function loadEvents() {
   }
   try {
     const res = await api('request_logs?' + query);
+    if (gen !== eventsLoadSeq) return;
     rawEventsData = res.entries || [];
     populateEventFilterOptions(rawEventsData);
     renderEventTable();
   } catch (err) {
+    if (gen !== eventsLoadSeq) return;
     // 不能把失败渲染成「共 0 条事件」——归档没开和查询出错是两回事，用户得知道是哪种。
     rawEventsData = [];
     eventRows = [];

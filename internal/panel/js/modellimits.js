@@ -23,6 +23,7 @@
 /* wb-state */ globalThis.mrlEditing = null;        // 弹窗正在编辑的行（null = 新增）
 /* wb-state */ globalThis.mrlFallback = {};         // GET model_limits 返回的 fallback 路由表
 /* wb-state */ globalThis.mrlEvents = [];           // 最近的真实限流事件快照
+/* wb-state */ globalThis.mrlLoadSeq = 0;           // 轮询世代号：只认最新一次响应
 
 // 与 Go 侧 ratelimit.LimitSource* 常量保持同一组 JSON 值；前端只在渲染时映射标签。
 const MRL_EVENT_SOURCE = Object.freeze({
@@ -443,12 +444,12 @@ function renderMrlSummary() {
   const box = $('mrlSummary');
   if (!box) return;
   const v = mrlView;
-  if (!v) { box.innerHTML = ''; return; }
+  if (!v) { setHTML(box, ''); return; }
   const summary = v.summary || {};
   const realms = (v.realms && v.realms.length) ? v.realms.slice() : Object.keys(summary);
   const cards = realms.map(r => mrlSummaryCard(r, summary[r] || {}));
   cards.push(mrlTotalsCard(v.totals || {}));
-  box.innerHTML = cards.join('');
+  setHTML(box, cards.join(''));
 }
 globalThis.renderMrlSummary = renderMrlSummary; /* wb-export */
 
@@ -531,7 +532,7 @@ function renderMrlRows() {
   if (!tb) return;
   const total = ((mrlView && mrlView.rows) || []).length;
   if (!mrlView) {
-    tb.innerHTML = '<tr><td colspan="10"><div class="empty"><div class="big">还没有数据</div>后端还没返回限流视图</div></td></tr>';
+    setHTML(tb, '<tr><td colspan="10"><div class="empty"><div class="big">还没有数据</div>后端还没返回限流视图</div></td></tr>');
     return;
   }
   mrlRows = mrlFilteredRows();
@@ -539,13 +540,13 @@ function renderMrlRows() {
   $('mrlTblNote').textContent = (mrlRows.length === total ? String(total) + ' 个模型' : String(mrlRows.length) + ' / ' + String(total) + ' 个模型') +
     (gen ? ' · 生成于 ' + gen : '');
   if (!mrlRows.length) {
-    tb.innerHTML = '<tr><td colspan="10"><div class="empty"><div class="big">没有匹配的模型</div>换个筛选条件，或点「刷新」重新取一次</div></td></tr>';
+    setHTML(tb, '<tr><td colspan="10"><div class="empty"><div class="big">没有匹配的模型</div>换个筛选条件，或点「刷新」重新取一次</div></td></tr>');
     return;
   }
-  tb.innerHTML = mrlRows.map(row => {
+  setHTML(tb, mrlRows.map(row => {
     const key = mrlKey(row);
     return limitRowHtml(row) + (mrlExpanded.has(key) ? limitDetailHtml(row, mrlShowAll.has(key)) : '');
-  }).join('');
+  }).join(''));
 }
 globalThis.renderMrlRows = renderMrlRows; /* wb-export */
 
@@ -665,14 +666,17 @@ globalThis.applyMrlView = applyMrlView; /* wb-export */
 /* 轮询时传 quiet=true：失败保留上一屏数字（闪成空态比过期数字更糟）。 */
 async function loadModelLimits(quiet) {
   const tb = $('mrlBody');
+  const gen = ++mrlLoadSeq;
   if (!quiet && !mrlView && tb) tb.innerHTML = '<tr><td colspan="10"><div class="empty"><div class="big">读取中…</div></div></td></tr>';
   let d;
   try {
     d = await api('model_limits' + (quiet ? '' : '?refresh=1'));
   } catch (e) {
+    if (gen !== mrlLoadSeq) return;
     if (!quiet && tb) tb.innerHTML = '<tr><td colspan="10"><div class="empty"><div class="big">读取失败</div>' + esc(e.message) + '</div></td></tr>';
     return;
   }
+  if (gen !== mrlLoadSeq) return;
   mrlFallback = d.fallback || {};
   mrlEvents = Array.isArray(d.events) ? d.events : [];
   applyMrlView(d.view || null);

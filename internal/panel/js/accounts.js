@@ -535,10 +535,14 @@ if ($('navUpdate')) $('navUpdate').onclick = () => {
 // overviewSig 上一次渲染用的账号+锁池快照（JSON 文本）。轮询每 5 秒一次，内容没变时
 // 跳过表格重渲染：重建 innerHTML 会丢掉行内焦点与悬停，29 个号就是每 5 秒抖一次。
 /* wb-state */ globalThis.overviewSig = '';
+// overviewSeq 世代号：慢响应/后台标签恢复时只认最新一次请求的结果，旧响应丢弃。
+/* wb-state */ globalThis.overviewSeq = 0;
 
 async function loadOverview(quiet) {
+  const gen = ++overviewSeq;
   try {
     const d = await api('overview');
+    if (gen !== overviewSeq) return;
     overviewData = d;
     // 本机旧备注自动上云（只跑一次；不 await，别拖慢首屏渲染）。
     // typeof 守卫：前端用例会把 loadOverview 单独切出来在 vm 里跑，那时这个函数不在作用域内。
@@ -618,6 +622,7 @@ async function loadOverview(quiet) {
     // 到期提醒随首页统计一起刷新：只用响应里已有的最早到期快照，零上游请求。
     renderExpirySnapshot(d);
   } catch (e) {
+    if (gen !== overviewSeq) return;
     // 轮询（quiet）时也留痕：渲染异常被静默吞掉的表现就是「统计正常、表格空白」
     console.error('[panel] 首页刷新失败', e);
     if (!quiet) toast(e.message, 'err');

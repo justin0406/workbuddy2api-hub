@@ -44,7 +44,7 @@ function makeCtx(apiImpl) {
     renderEventTable: undefined,
   };
   vm.createContext(ctx);
-  vm.runInContext('let rawEventsData = []; let eventRows = [];\n' + body +
+  vm.runInContext('let rawEventsData = []; let eventRows = []; let eventsLoadSeq = 0;\n' + body +
     '\nthis.populate = populateEventFilterOptions; this.render = renderEventTable;' +
     ' this.load = loadEvents; this.get = () => rawEventsData;', ctx);
   return { ctx, els, el };
