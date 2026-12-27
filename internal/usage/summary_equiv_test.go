@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/justin0406/workbuddy2api-hub/internal/cst"
 )
 
 // ---------------------------------------------------------------- 参考实现 ----
@@ -392,7 +394,7 @@ func TestIncrementalSummaryMatchesFullScan(t *testing.T) {
 // (realm, uid, model) 汇总行不随 rate 拆行：同小时同三元组两个倍率桶 → 1 行。
 func TestSummaryFoldsRateBuckets(t *testing.T) {
 	r := New("")
-	at := time.Now().Local().Truncate(time.Hour)
+	at := time.Now().In(cst.Loc).Truncate(time.Hour)
 	r.Add(at, "cn", "u1", "m1", Delta{TotalTokens: 10, HasTotal: true, ModelRate: "1.0"}, true)
 	r.Add(at, "cn", "u1", "m1", Delta{TotalTokens: 20, HasTotal: true, ModelRate: "2.0"}, true)
 	r.Add(at, "cn", "u1", "m1", Delta{TotalTokens: 30, HasTotal: true, ModelRate: "2.0"}, true)

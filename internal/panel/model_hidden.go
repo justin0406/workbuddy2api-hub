@@ -25,7 +25,7 @@ func (p *Panel) setModelHidden(w http.ResponseWriter, r *http.Request) {
 		ID     string `json:"id"`
 		Hidden bool   `json:"hidden"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
+	if err := decodeJSONBody(w, r, panelJSONBodyMax, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "parse body: "+err.Error())
 		return
 	}

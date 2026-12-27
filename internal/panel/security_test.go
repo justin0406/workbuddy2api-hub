@@ -162,8 +162,14 @@ func TestModuleScriptsServedAndFingerprinted(t *testing.T) {
 		if cc := rec.Header().Get("Cache-Control"); cc != immutableCacheControl {
 			t.Errorf("/panel/js/%s Cache-Control=%q want immutable", name, cc)
 		}
-		if !strings.Contains(rec.Body.String(), "globalThis") {
-			t.Errorf("/panel/js/%s body looks wrong", name)
+		body := rec.Body.String()
+		// 显式 ESM（WB-C-19）：模块不再向 globalThis 挂命名空间导出；模块间 import
+		// 说明符必须带依赖闭包指纹（immutable 长缓存下依赖变更也会换 URL）。
+		if strings.Contains(body, "globalThis.") || strings.Contains(body, "/* wb-export */") || strings.Contains(body, "/* wb-state */") {
+			t.Errorf("/panel/js/%s 仍残留 globalThis 命名空间写法", name)
+		}
+		if body != string(panelScripts[name]) && !strings.Contains(body, "?v=") {
+			t.Errorf("/panel/js/%s 含 import 但说明符未注入内容指纹", name)
 		}
 		sum := sha256.Sum256(rec.Body.Bytes())
 		quote := `import './js/` + name + `?v=` + hex.EncodeToString(sum[:8]) + `';`

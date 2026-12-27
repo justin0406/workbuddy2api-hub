@@ -1,14 +1,19 @@
 /* login.js — 添加账号：登录轮询、二维码登录、文件导入
  *
- * 拆自 internal/panel/app.js。模块之间通过共享运行时命名空间（globalThis）协作，
- * 入口 app.js 按原文件顺序 import 本模块，保证初始化顺序与原单文件一致。
- * 共享状态声明写作 globalThis.X = ...（测试用的合并源码会还原为 let X = ...）。
+ * 拆自 internal/panel/app.js。模块之间用显式 import/export 协作（依赖来自 `./模块.js`）；
+ * 共享状态是各模块导出的 `export let`，入口 app.js 按顺序 import 各模块完成加载。
  */
+import { $, LS_KEY, api, esc, loginStartAt, loginState, loginTimer, setLoginStartAt, setLoginState, setLoginTimer, setProxyData, toast } from './core.js';
+import { loadOverview } from './accounts.js';
+import { invalidatePackages } from './packages.js';
+import { qrMatrix, qrSVG } from './qr.js';
+import { remarkText } from './remarks.js';
+import { fillAddProxyOptions } from './proxies.js';
 /* ── 添加账号 ─────────────────────────────────────────────────────── */
 // 导入预览态的暂存：{files: File[], ready: bool, result?: 预览响应}。
 // 只活到确认导入或关闭弹窗为止；File 对象本身在浏览器里，再次 POST 时重发即可。
-/* wb-state */ globalThis.importPending = null;
-function openAdd() {
+export let importPending = null;
+export function openAdd() {
   $('addVeil').classList.add('on');
   // 重置到登录标签
   switchAddTab('login');
@@ -22,13 +27,12 @@ function openAdd() {
   $('addRoute').hidden = true; $('addRoute').textContent = '';
   if ($('addProxy')) $('addProxy').value = 'auto';
   fillAddProxyOptions();
-  api('proxies').then(d => { proxyData = d; fillAddProxyOptions(); }).catch(() => {});
+  api('proxies').then(d => { setProxyData(d); fillAddProxyOptions(); }).catch(() => {});
   $('btnStartLogin').hidden = false; $('btnStartLogin').disabled = false;
   $('btnAddApiKey').hidden = true;
   stopPoll();
 }
-globalThis.openAdd = openAdd; /* wb-export */
-function switchAddTab(tab) {
+export function switchAddTab(tab) {
   document.querySelectorAll('#addTabs .tab').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
   $('addTabLogin').hidden = tab !== 'login';
   $('addTabImport').hidden = tab !== 'import';
@@ -39,11 +43,10 @@ function switchAddTab(tab) {
   $('btnStartLogin').hidden = tab !== 'login' || loginState != null;
   $('btnImportCommit').hidden = !(tab === 'import' && importPending && importPending.ready);
 }
-globalThis.switchAddTab = switchAddTab; /* wb-export */
 document.querySelectorAll('#addTabs .tab').forEach(b => {
   b.onclick = () => switchAddTab(b.dataset.tab);
 });
-function startAddLogin() {
+export function startAddLogin() {
   // 站点（官方域表 cn/intl/workbuddy）：面板只传 site，realm 由后端按站点表决定，
   // 避免前端自己维护一份域表。
   const site = (document.querySelector('input[name="addSite"]:checked') || {}).value || 'cn';
@@ -52,8 +55,8 @@ function startAddLogin() {
   $('btnStartLogin').disabled = true;
   $('addLoad').hidden = false; $('addErr').hidden = true; $('addRoute').hidden = true;
   api('login/start', { method: 'POST', body: JSON.stringify({ site, proxy }) }).then(r => {
-    loginState = r.state;
-    loginStartAt = Date.now();
+    setLoginState(r.state);
+    setLoginStartAt(Date.now());
     $('addUrl').textContent = r.url;
     // 手机/异地添加：链接转发常被 IM 预览抓取或截断 state，扫码这条路径不受影响。
     // 超出编码容量（workbuddy 站带 ww_device_nonce 时 157 字节）就只留链接。
@@ -75,7 +78,7 @@ function startAddLogin() {
     $('btnStartLogin').hidden = true;
     $('btnCopyUrl').hidden = false; $('btnOpenUrl').hidden = false;
     pollFails = 0;
-  loginTimer = setInterval(pollLogin, 3000);
+  setLoginTimer(setInterval(pollLogin, 3000));
   }).catch(e => {
     $('addLoad').hidden = true;
     $('btnStartLogin').disabled = false;
@@ -83,15 +86,12 @@ function startAddLogin() {
     $('addErr').textContent = e.message;
   });
 }
-globalThis.startAddLogin = startAddLogin; /* wb-export */
-function stopPoll() { if (loginTimer) { clearInterval(loginTimer); loginTimer = null; } }
-globalThis.stopPoll = stopPoll; /* wb-export */
+export function stopPoll() { if (loginTimer) { clearInterval(loginTimer); setLoginTimer(null); } }
 // pollFails 连续查询失败计数：网络抖动不该让用户以为「重新登录没用」。OAuth 可能已经在
 // 浏览器侧完成，只是这次没收到结果——停掉轮询账号就永远不入池。
-/* wb-state */ globalThis.pollFails = 0;
-const POLL_MAX_FAILS = 20;
-globalThis.POLL_MAX_FAILS = POLL_MAX_FAILS; /* wb-export */
-async function pollLogin() {
+export let pollFails = 0;
+export const POLL_MAX_FAILS = 20;
+export async function pollLogin() {
   if (!loginState) return;
   try {
     const r = await api('login/poll?state=' + encodeURIComponent(loginState));
@@ -141,9 +141,8 @@ async function pollLogin() {
     $('addErr').textContent = '网络中断，自动重试中（' + pollFails + '/' + POLL_MAX_FAILS + '）：' + e.message;
   }
 }
-globalThis.pollLogin = pollLogin; /* wb-export */
-function closeAdd() {
-  stopPoll(); loginState = null; $('addVeil').classList.remove('on');
+export function closeAdd() {
+  stopPoll(); setLoginState(null); $('addVeil').classList.remove('on');
   // 导入预览态一并清掉：关掉弹窗再打开时不该还挂着上一次的文件和「确认导入」。
   importPending = null;
   $('importPreview').hidden = true;
@@ -153,7 +152,6 @@ function closeAdd() {
   $('importErr').hidden = true;
   $('importFile').value = '';
 }
-globalThis.closeAdd = closeAdd; /* wb-export */
 $('btnCloseAdd').onclick = closeAdd;
 $('btnStartLogin').onclick = startAddLogin;
 
@@ -241,7 +239,7 @@ $('btnImportCommit').onclick = async () => {
 
 // 预览区：先给一句人话结论（新增/覆盖/跳过），再列具体条目问题。
 // 跳过项只列前 20 条——几百条的清单塞进弹窗只会把「结论」顶出视野。
-function renderImportPreview(label, d) {
+export function renderImportPreview(label, d) {
   const bits = ['新增 ' + (d.creates || 0) + ' 个', '覆盖 ' + (d.overwrites || 0) + ' 个'];
   if (d.skipped) bits.push('跳过 ' + d.skipped + ' 个');
   let html = '<div class="hint"><b>' + esc(label) + '</b> · 共 ' + (d.total || 0) + ' 条：' + bits.join('，') + '</div>';
@@ -261,10 +259,9 @@ function renderImportPreview(label, d) {
   }
   $('importPreview').innerHTML = html;
 }
-globalThis.renderImportPreview = renderImportPreview; /* wb-export */
 
 // 导入请求：多文件按选择顺序塞进同一个 multipart，服务端逐份解码后合并。
-function postImport(dryRun) {
+export function postImport(dryRun) {
   const fd = new FormData();
   for (const f of importPending.files) fd.append('file', f, f.name);
   if (dryRun) fd.append('dryRun', 'true');
@@ -278,4 +275,3 @@ function postImport(dryRun) {
       return d;
     });
 }
-globalThis.postImport = postImport; /* wb-export */

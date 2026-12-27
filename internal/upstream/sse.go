@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/justin0406/workbuddy2api-hub/internal/session"
@@ -210,8 +211,29 @@ const StreamInterruptedPayload = `{"error":{"message":"Upstream SSE stream faile
 // Aggregate 读取完整 SSE 流，聚合 delta.content 为单个 OpenAI chat.completion 响应。
 // 分片/半行由 bufio.Reader.ReadString 处理；遇到 "data: [DONE]" 结束。
 // tool_calls 以流式 delta 到达（按 index 合并：首片带 id/type/name，后续只带 arguments 片段）。
+// sseBufPool 复用流式读取用的 16KB bufio.Reader（WB-04 第 4 步缓冲池化：只池化
+// bufio/字节，不池化任何帧对象）。归还前 Reset 成空 reader，不保留对上游 body 的引用。
+var sseBufPool = sync.Pool{New: func() any {
+	return bufio.NewReaderSize(strings.NewReader(""), sseReadBufSize)
+}}
+
+func newSSEBufReader(r io.Reader) *bufio.Reader {
+	br := sseBufPool.Get().(*bufio.Reader)
+	br.Reset(r)
+	return br
+}
+
+func putSSEBufReader(br *bufio.Reader) {
+	if br == nil {
+		return
+	}
+	br.Reset(strings.NewReader(""))
+	sseBufPool.Put(br)
+}
+
 func Aggregate(r io.Reader) (map[string]any, error) {
-	br := bufio.NewReaderSize(r, sseReadBufSize)
+	br := newSSEBufReader(r)
+	defer putSSEBufReader(br)
 	var (
 		id, model     string
 		created       float64
@@ -1432,7 +1454,8 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 		return 1, nil
 	}
 
-	br = bufio.NewReaderSize(r, sseReadBufSize)
+	br = newSSEBufReader(r)
+	defer putSSEBufReader(br)
 	validFrames := 0
 	// headOpen 首帧否决窗口：尚未向客户端写出任何字节。窗口内遇到上游 error 帧
 	// （或整个流零有效帧）就返回 HeadVetoError 而不写字节——上层据此换号重试，

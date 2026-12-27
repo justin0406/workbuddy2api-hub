@@ -1,19 +1,19 @@
 /* charts.js — 图表与数值格式化：折线工具、域标签、数值格式
  *
- * 拆自 internal/panel/app.js。模块之间通过共享运行时命名空间（globalThis）协作，
- * 入口 app.js 按原文件顺序 import 本模块，保证初始化顺序与原单文件一致。
- * 共享状态声明写作 globalThis.X = ...（测试用的合并源码会还原为 let X = ...）。
+ * 拆自 internal/panel/app.js。模块之间用显式 import/export 协作（依赖来自 `./模块.js`）；
+ * 共享状态是各模块导出的 `export let`，入口 app.js 按顺序 import 各模块完成加载。
  */
+import { esc, formatTokensBy } from './core.js';
+import { BH_REALMS } from './balance.js';
 /* ── 图表与域标签工具（迁移遗漏，20261021 补齐）── */
-const CHART_FALLBACK_W = 760;
-globalThis.CHART_FALLBACK_W = CHART_FALLBACK_W; /* wb-export */
+export const CHART_FALLBACK_W = 760;
 
 /* measureWidth 量容器内容宽（去掉 padding）。
    为什么用 clientWidth-padding 而不用 getBoundingClientRect：
    后者包含 border、且受 CSS transform 影响，算出来的坐标系
    会与 CSS 布局尺寸不一致（一个被 transform 缩放的容器会让图表
    再次被非等比拉伸）。 */
-function measureWidth(el) {
+export function measureWidth(el) {
   if (!el) return CHART_FALLBACK_W;
   const cs = getComputedStyle(el);
   const pl = parseFloat(cs.paddingLeft) || 0;
@@ -21,7 +21,6 @@ function measureWidth(el) {
   const w = el.clientWidth - pl - pr;
   return w > 40 ? Math.round(w) : CHART_FALLBACK_W;
 }
-globalThis.measureWidth = measureWidth; /* wb-export */
 
 /* ── 折线共用的三个渲染规则（两处折线图必须一致，故抽成共享函数） ──────
    为什么抽出来：余额趋势图与账号×模型图是**同类图形**（都是"真实时间 x
@@ -36,12 +35,11 @@ globalThis.measureWidth = measureWidth; /* wb-export */
    这与既有的"点标记按点数自适应"是同一思路：**图形密度决定笔触粗细**。
    分档取整（2.0/1.8/1.5）而非连续函数，是为了让同一系列数在任何容器宽度
    下都得到同一线宽，避免"窗口一拉线宽就变"的抖动感。 */
-function lineWidthFor(n) {
+export function lineWidthFor(n) {
   if (n > 6) return 1.5;
   if (n >= 4) return 1.8;
   return 2.0;
 }
-globalThis.lineWidthFor = lineWidthFor; /* wb-export */
 
 /* smoothPath 用 **Monotone 三次插值（Fritsch–Carlson）** 生成平滑 <path> 的
    d 属性。入参 pts = [{x, y}, ...]（已投影到屏幕坐标，x 单调递增）。
@@ -57,7 +55,7 @@ globalThis.lineWidthFor = lineWidthFor; /* wb-export */
 
    边界：点数 <2 退回直线（无插值意义）；点数 ==2 直接给一条线段
    （两点之间任何"平滑"都是凭空造的弧度）。 */
-function smoothPath(pts) {
+export function smoothPath(pts) {
   if (!pts || pts.length < 2) return '';
   if (pts.length === 2) {
     return 'M' + pts[0].x.toFixed(1) + ' ' + pts[0].y.toFixed(1) +
@@ -110,7 +108,6 @@ function smoothPath(pts) {
   }
   return out;
 }
-globalThis.smoothPath = smoothPath; /* wb-export */
 
 /* POINT_MARK_MAX 点标记（实心小圆）的**点数上限**：超过即不画圆点。
    为什么：60 个点 × 每点一个 r=2.2 实心圆，在 ~7px 点距下糊成花带——
@@ -119,26 +116,23 @@ globalThis.smoothPath = smoothPath; /* wb-export */
    粘连，仍能起"采样点"的作用；再多就退化为噪音。
    ⚠️ 不画圆点 ≠ 少给信息：hover 仍靠透明大热区（见 POINT_HIT_R）逐点可查，
    且"显著变化"的点在两个图上都仍然保留标记（降噪 ≠ 减信息）。 */
-const POINT_MARK_MAX = 30;
-globalThis.POINT_MARK_MAX = POINT_MARK_MAX; /* wb-export */
+export const POINT_MARK_MAX = 30;
 /* POINT_HIT_R 无圆点时使用的**透明热区半径**：圆点不画了，但命中判定不能
    跟着消失，否则 tooltip 只能靠线宽命中、悬停极难触发（线宽仅 1.5~2px）。
    取 6px ≈ 手指/光标可稳定停留的范围，且相邻热区不重叠（点距通常 >12px）。 */
-const POINT_HIT_R = 6;
-globalThis.POINT_HIT_R = POINT_HIT_R; /* wb-export */
+export const POINT_HIT_R = 6;
 
 /* shouldMarkPoints 是否画实心圆点（点数自适应）。
    为什么做成函数而不是各处内联比较：这条规则是**两个折线图共有的产品决策**，
    分散写会漂移；且集中一处后"阈值"只有一个真源，调整时不会漏改一处。 */
-function shouldMarkPoints(n) {
+export function shouldMarkPoints(n) {
   return n <= POINT_MARK_MAX;
 }
-globalThis.shouldMarkPoints = shouldMarkPoints; /* wb-export */
 
 /* drawPointMarker 画一个数据点的标记 + hover 文案。
    marked=true → 实心小圆（能被看见）；false → 透明大热区（不可见但可悬停）。
    两个折线图共用，保证"看不见的点同样查得到值"这一行为在两处一致。 */
-function drawPointMarker(x, y, marked, color, title) {
+export function drawPointMarker(x, y, marked, color, title) {
   const r = marked ? 2.6 : 0;
   const t = esc(title);
   if (marked) {
@@ -148,28 +142,19 @@ function drawPointMarker(x, y, marked, color, title) {
   return '<circle cx="' + x.toFixed(1) + '" cy="' + y.toFixed(1) + '" r="' + POINT_HIT_R +
     '" fill="transparent"><title>' + t + '</title></circle>';
 }
-globalThis.drawPointMarker = drawPointMarker; /* wb-export */
 
 
 /* realmOf 归一化账号域：空/未知归入 'other'（不静默丢弃，让它可见）。 */
 
-function realmLabel(key) {
+export function realmLabel(key) {
   const r = BH_REALMS.find(x => x.key === key);
   return r ? r.label : '其他';
 }
-globalThis.realmLabel = realmLabel; /* wb-export */
 
 /* ── 数值格式化（迁移遗漏）── */
-function fmtNum(v) {
+export function fmtNum(v) {
   const n = Number(v) || 0;
   return n.toLocaleString('zh-CN');
 }
-globalThis.fmtNum = fmtNum; /* wb-export */
 /* fmtTokens 人类可读 token 量（额度评估的数量级都是"亿"）。 */
-function fmtTokens(n) {
-  n = Number(n) || 0;
-  if (n >= 1e8) return (n / 1e8).toFixed(2) + ' 亿';
-  if (n >= 1e4) return (n / 1e4).toFixed(1) + ' 万';
-  return String(n);
-}
-globalThis.fmtTokens = fmtTokens; /* wb-export */
+export function fmtTokens(n) { return formatTokensBy(n, 'wan'); }

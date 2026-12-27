@@ -36,6 +36,8 @@ type streamChoiceT struct {
 	Index        json.RawMessage `json:"index"`
 	Delta        *streamDeltaT   `json:"delta"`
 	FinishReason json.RawMessage `json:"finish_reason"`
+	// Message 仅用于下游快路径的资格判定（含整条 message 的帧交回落路径）。
+	Message json.RawMessage `json:"message"`
 }
 
 type streamDeltaT struct {
@@ -289,4 +291,84 @@ func (t *streamFrameT) toMap(mod map[int]string) map[string]any {
 		obj["choices"] = chs
 	}
 	return obj
+}
+
+// SimpleDeltaFrame 是一帧「纯文本/推理增量」帧的极简 typed 视图（WB-04 第 3+4 步）。
+// 供 continueReader / responsesWriter / messagesWriter 在 99% 的正文增量帧上跳过
+// map[string]any 整树解码（无 map 分配、无反射建表），复杂帧（usage/tool_calls/
+// finish_reason/error/整条 message/空 choices）一律返回 ok=false 交回落路径。
+type SimpleDeltaFrame struct {
+	ID        string
+	Model     string
+	Created   json.RawMessage
+	Content   string
+	Reasoning string
+}
+
+// emptyJSONArrayOrNull 报告 RawMessage 是否缺失/null/空数组（"[]" 允许空白）。
+func emptyJSONArrayOrNull(raw json.RawMessage) bool {
+	if len(raw) == 0 || bytes.Equal(raw, rawNullJSON) {
+		return true
+	}
+	b := bytes.TrimSpace(raw)
+	if len(b) < 2 || b[0] != '[' || b[len(b)-1] != ']' {
+		return false
+	}
+	return len(bytes.TrimSpace(b[1:len(b)-1])) == 0
+}
+
+// simpleDeltaView 在已解码的 typed 帧上判定并提取简单增量视图；ok=false 时调用方
+// 必须走既有 map 路径（语义完全不变）。
+func (t *streamFrameT) simpleDeltaView() (SimpleDeltaFrame, bool) {
+	var out SimpleDeltaFrame
+	if len(t.Error) > 0 {
+		return out, false
+	}
+	if t.Choices == nil {
+		return out, false
+	}
+	if rawNonNil(t.Usage) {
+		return out, false
+	}
+	chs := *t.Choices
+	if len(chs) == 0 || chs[0] == nil {
+		return out, false
+	}
+	c := chs[0]
+	if len(c.Message) > 0 && !bytes.Equal(bytes.TrimSpace(c.Message), rawNullJSON) {
+		return out, false
+	}
+	if len(c.FinishReason) > 0 && !bytes.Equal(bytes.TrimSpace(c.FinishReason), rawNullJSON) &&
+		!bytes.Equal(bytes.TrimSpace(c.FinishReason), []byte(`""`)) {
+		return out, false
+	}
+	if c.Delta == nil {
+		return out, false
+	}
+	d := c.Delta
+	if d.ToolCalls != nil && !emptyJSONArrayOrNull(d.ToolCalls) {
+		return out, false
+	}
+	if rawNonNil(d.FunctionCall) {
+		return out, false
+	}
+	out.ID = rawJSONString(t.ID)
+	out.Model = rawJSONString(t.Model)
+	if rawNonNil(t.Created) {
+		out.Created = t.Created
+	}
+	out.Content = d.Content
+	out.Reasoning = d.ReasoningContent
+	return out, true
+}
+
+// DecodeSimpleDeltaFrame 把 payload 解码成极简增量视图。仅当这一帧对下游各层都是
+// 「纯 content/reasoning 增量、无任何终态/工具/用量/错误/message 字段」时 ok=true；
+// 否则调用方保持原 map 解码路径。
+func DecodeSimpleDeltaFrame(payload string) (SimpleDeltaFrame, bool) {
+	var t streamFrameT
+	if err := json.Unmarshal([]byte(payload), &t); err != nil {
+		return SimpleDeltaFrame{}, false
+	}
+	return t.simpleDeltaView()
 }

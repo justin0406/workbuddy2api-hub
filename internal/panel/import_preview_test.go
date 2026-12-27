@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,8 +26,8 @@ import (
 type importPreviewEnv struct {
 	panel        *Panel
 	dir          string
-	refreshCalls int
-	upstreamHits int
+	refreshCalls atomic.Int64
+	upstreamHits atomic.Int64
 }
 
 func newImportPreviewEnv(t *testing.T) *importPreviewEnv {
@@ -34,9 +35,9 @@ func newImportPreviewEnv(t *testing.T) *importPreviewEnv {
 	e := &importPreviewEnv{dir: t.TempDir()}
 	up := &upstream.Client{
 		HTTP: &http.Client{Transport: roundTripFunc2(func(r *http.Request) (*http.Response, error) {
-			e.upstreamHits++
+			e.upstreamHits.Add(1)
 			if strings.HasSuffix(r.URL.Path, "/v2/plugin/auth/token/refresh") {
-				e.refreshCalls++
+				e.refreshCalls.Add(1)
 			}
 			return &http.Response{
 				StatusCode: http.StatusNotFound,
@@ -226,8 +227,8 @@ func TestImportPreviewHasNoSideEffects(t *testing.T) {
 	if got.Creates != 2 || got.Overwrites != 1 {
 		t.Fatalf("creates/overwrites = %d/%d want 2/1（%s）", got.Creates, got.Overwrites, out)
 	}
-	if e.refreshCalls != 0 || e.upstreamHits != 0 {
-		t.Fatalf("预览发了上游请求：refresh=%d total=%d", e.refreshCalls, e.upstreamHits)
+	if e.refreshCalls.Load() != 0 || e.upstreamHits.Load() != 0 {
+		t.Fatalf("预览发了上游请求：refresh=%d total=%d", e.refreshCalls.Load(), e.upstreamHits.Load())
 	}
 	entries, err := os.ReadDir(e.dir)
 	if err != nil {
@@ -276,8 +277,8 @@ func TestImportPreviewMultiFileAndDedupe(t *testing.T) {
 	if !strings.Contains(joined, "b.json: missing required fields") {
 		t.Fatalf("缺字段应指名来源文件：%s", joined)
 	}
-	if e.upstreamHits != 0 {
-		t.Fatalf("预览发了上游请求：%d", e.upstreamHits)
+	if e.upstreamHits.Load() != 0 {
+		t.Fatalf("预览发了上游请求：%d", e.upstreamHits.Load())
 	}
 }
 
@@ -299,8 +300,8 @@ func TestImportMultiFileAbortsWhenOneFileBroken(t *testing.T) {
 	if code != http.StatusBadRequest || !strings.Contains(out, "empty accounts array") {
 		t.Fatalf("空账号列表应整体 400：code=%d %s", code, out)
 	}
-	if e.upstreamHits != 0 {
-		t.Fatalf("中止路径不应发上游请求：%d", e.upstreamHits)
+	if e.upstreamHits.Load() != 0 {
+		t.Fatalf("中止路径不应发上游请求：%d", e.upstreamHits.Load())
 	}
 }
 
@@ -428,8 +429,8 @@ func TestImportZipPreviewSelectsSubset(t *testing.T) {
 	if got.Limits["accounts"] != 128 || got.Limits["input_bytes"] != 4<<20 {
 		t.Fatalf("limits 未透出：%+v", got.Limits)
 	}
-	if e.refreshCalls != 0 || e.upstreamHits != 0 {
-		t.Fatalf("预览发了上游请求：refresh=%d total=%d", e.refreshCalls, e.upstreamHits)
+	if e.refreshCalls.Load() != 0 || e.upstreamHits.Load() != 0 {
+		t.Fatalf("预览发了上游请求：refresh=%d total=%d", e.refreshCalls.Load(), e.upstreamHits.Load())
 	}
 	ents, err := os.ReadDir(e.dir)
 	if err != nil {

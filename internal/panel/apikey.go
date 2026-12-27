@@ -8,7 +8,6 @@
 package panel
 
 import (
-	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
@@ -43,7 +42,7 @@ func (p *Panel) addAPIKey(w http.ResponseWriter, r *http.Request) {
 		Nickname    string `json:"nickname"`
 		UID         string `json:"uid"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeJSONBody(w, r, panelJSONBodyMax, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
 		return
 	}

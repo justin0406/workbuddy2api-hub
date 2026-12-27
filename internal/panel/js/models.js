@@ -1,23 +1,24 @@
 /* models.js — 模型与档位：模型列表、筛选、探测与档位保存
  *
- * 拆自 internal/panel/app.js。模块之间通过共享运行时命名空间（globalThis）协作，
- * 入口 app.js 按原文件顺序 import 本模块，保证初始化顺序与原单文件一致。
- * 共享状态声明写作 globalThis.X = ...（测试用的合并源码会还原为 let X = ...）。
+ * 拆自 internal/panel/app.js。模块之间用显式 import/export 协作（依赖来自 `./模块.js`）；
+ * 共享状态是各模块导出的 `export let`，入口 app.js 按顺序 import 各模块完成加载。
  */
+import { $, api, esc, fmtLocalDateTime, go, mdAll, mdFilter, mdLocks, mdProbeOf, mdProbes, mdRecent, prefSet, setMdAll, setMdFilter, setMdLocks, setMdProbeOf, setMdProbes, setMdRecent, toast } from './core.js';
+import { lastAccountsList } from './accounts.js';
+import { refreshEffortDowngradeNote } from './config.js';
+import { remarkText } from './remarks.js';
 /* ── 模型 ─────────────────────────────────────────────────────────── */
 /* 实测上限标注：scripts/probe_max_tokens.py --panel-out 写入探测结果，
    /panel/api/model_probes 只读透传。探测键带域前缀（cn:glm-5.2），模型表
    显示裸名，按「精确命中或 :后缀」关联。无数据时本列退回上游声称值。 */
-function fmtK(n) { n = Number(n || 0); return n >= 1000 ? Math.round(n / 1000) + 'K' : String(n); }
-globalThis.fmtK = fmtK; /* wb-export */
-function probeDays(ts) {
+export function fmtK(n) { n = Number(n || 0); return n >= 1000 ? Math.round(n / 1000) + 'K' : String(n); }
+export function probeDays(ts) {
   if (!ts) return null;
   const t = new Date(String(ts).replace(' ', 'T'));
   const d = (Date.now() - t.getTime()) / 86400000;
   return isNaN(d) ? null : Math.floor(d);
 }
-globalThis.probeDays = probeDays; /* wb-export */
-function outCell(m, pr) {
+export function outCell(m, pr) {
   if (!pr) return '<td class="num">' + (m.max_output_tokens ? fmtK(m.max_output_tokens) : '—') + '</td>';
   const tip = '声称 ' + (pr.claimed ? fmtK(pr.claimed) : '?') + ' · 实测 ' + (pr.measured ? fmtK(pr.measured) : '?') +
     (pr.note ? ' · ' + pr.note : '') + (pr.tested_at ? ' · 探测于 ' + pr.tested_at : '');
@@ -37,7 +38,6 @@ function outCell(m, pr) {
     return '<td class="num" title="' + esc(tip) + '"><span style="color:var(--ink-3)">≥' + fmtK(pr.measured) + '</span></td>';
   return '<td class="num" title="' + esc(tip) + '"><span style="color:var(--ink-3)">?</span><div class="note">未测出' + stale + '</div></td>';
 }
-globalThis.outCell = outCell; /* wb-export */
 
 /* rateCell 倍率列：牌价 vs 生效价。上游 credits 是牌价（转正后基准倍率），
    modelPromotions 给当前生效折扣（限时免费 factor=0 / 夜间五折 0.5 等）——
@@ -52,7 +52,7 @@ globalThis.outCell = outCell; /* wb-export */
    - global hy-image-3.5：实扣每张固定 0.27，回执恒 15000 output_image_tokens，
      但 low/medium/high 与 512/1024/1536 六档实测同价——token 数不代表单价，
      按 token 反推价格是错的，只能如实显示回执 credit。 */
-function rateCell(m) {
+export function rateCell(m) {
   const tip = m.promo_note ? ' title="' + esc(m.promo_note) + '"' : '';
   if (m.promo_factor != null && m.promo_credits) {
     const base = m.credits ? ' <s style="color:var(--ink-3);font-size:11.5px">' + esc(m.credits) + '</s>' : '';
@@ -70,12 +70,11 @@ function rateCell(m) {
   }
   return m.credits ? esc(m.credits) : '—';
 }
-globalThis.rateCell = rateCell; /* wb-export */
 
 /* imageRateCell 出图模型倍率格：牌价与实扣并列，档位取自 charge_variants。
    数据来源：credits = 上游目录牌价；measured_credit = 账本均值（落盘）；
    charge_last / charge_variants = 上游回执 usage.credit（本次运行，按尺寸×画质分档）。 */
-function imageRateCell(m) {
+export function imageRateCell(m) {
   const last = m.charge_last;
   const per = last && last.credit != null ? last.credit : null;
   const avg = m.measured_credit;
@@ -108,9 +107,8 @@ function imageRateCell(m) {
   return '<span title="' + esc(tip) + '" style="cursor:help;color:var(--ink)">实扣 ' +
     esc(shown) + '/张' + base + tierNote + '</span>';
 }
-globalThis.imageRateCell = imageRateCell; /* wb-export */
 
-async function loadModels(force) {
+export async function loadModels(force) {
   const tb = $('mdBody');
   tb.innerHTML = '<tr><td colspan="9"><div class="empty">正在向上游查询…</div></td></tr>';
   try {
@@ -124,10 +122,10 @@ async function loadModels(force) {
       api('overview').catch(() => ({})),
       api('request_metrics').catch(() => ({})),
     ]);
-    mdAll = d.models || [];
-    mdProbes = pr.probes || {};
-    mdLocks = Array.isArray(st.model_locks) ? st.model_locks : [];
-    mdRecent = Array.isArray(rm.recent) ? rm.recent : [];
+    setMdAll(d.models || []);
+    setMdProbes(pr.probes || {});
+    setMdLocks(Array.isArray(st.model_locks) ? st.model_locks : []);
+    setMdRecent(Array.isArray(rm.recent) ? rm.recent : []);
     if (!mdAll.length) {
       tb.innerHTML = '<tr><td colspan="9"><div class="empty">上游未返回模型</div></td></tr>';
       $('mdCount').textContent = '';
@@ -136,7 +134,7 @@ async function loadModels(force) {
     }
     // 探测键带域前缀（cn:glm-5.2），模型表显示裸名，按「精确命中或 :后缀」关联。
     const probeKeys = Object.keys(mdProbes);
-    mdProbeOf = id => mdProbes[id] || mdProbes[probeKeys.find(k => k.endsWith(':' + id))];
+    setMdProbeOf(id => mdProbes[id] || mdProbes[probeKeys.find(k => k.endsWith(':' + id))]);
     const hit = mdAll.filter(m => mdProbeOf(m.id)).length;
     // 目录来源：桌面端族是官方 picker 口径；union/enterprise 说明 v3 探测部分或全部失败，
     // 拿到的是回落目录（数量偏少、倍率可能是旧值），必须在界面上说清楚。
@@ -149,12 +147,11 @@ async function loadModels(force) {
     renderModels();
     refreshEffortDowngradeNote(); // 模型目录到位后才知道哪些档位会降级
   } catch (e) {
-    mdAll = [];
+    setMdAll([]);
     tb.innerHTML = '<tr><td colspan="9"><div class="empty">' + esc(e.message) + '</div></td></tr>';
     $('mdCount').textContent = '';
   }
 }
-globalThis.loadModels = loadModels; /* wb-export */
 
 /* ── 模型筛选（按条件查询）───────────────────────────────────────────
    模型目录一次拉全（几十条），筛选与排序全部在前端完成：改条件零延迟，且不会
@@ -162,22 +159,20 @@ globalThis.loadModels = loadModels; /* wb-export */
    条件之间是 AND；每个条件为空即不参与判定。 */
 // mdRateValue 当前生效的积分倍率数值：优先促销价（限时免费 = 0），无倍率记为
 // Infinity 排到最后（排序时"没有价格"不该冒充最便宜）。
-function mdRateValue(m) {
+export function mdRateValue(m) {
   const raw = (m.promo_credits != null && m.promo_credits !== '') ? m.promo_credits : m.credits;
   const n = parseFloat(String(raw == null ? '' : raw).replace(/[^\d.]/g, ''));
   return Number.isFinite(n) ? n : Infinity;
 }
-globalThis.mdRateValue = mdRateValue; /* wb-export */
 
 // mdSearchText 参与关键字搜索的字段（ID / 展示名 / 厂商 / 描述 / 标签）。
-function mdSearchText(m) {
+export function mdSearchText(m) {
   return [m.id, m.name, m.vendor, m.description, (m.tags || []).join(' ')]
     .filter(Boolean).join(' ').toLowerCase();
 }
-globalThis.mdSearchText = mdSearchText; /* wb-export */
 
 // mdMatch 单个模型是否满足全部筛选条件。
-function mdMatch(m, f) {
+export function mdMatch(m, f) {
   f = f || mdFilter;
   if (f.q) {
     const text = mdSearchText(m);
@@ -202,10 +197,9 @@ function mdMatch(m, f) {
   if (f.promo === 'discount' && !(factor != null && factor > 0)) return false;
   return true;
 }
-globalThis.mdMatch = mdMatch; /* wb-export */
 
 // mdSortList 按当前排序条件返回新数组（不改动入参，保持上游原始顺序可回溯）。
-function mdSortList(list, f) {
+export function mdSortList(list, f) {
   f = f || mdFilter;
   const out = list.slice();
   const num = v => { const n = Number(v || 0); return Number.isFinite(n) ? n : 0; };
@@ -215,12 +209,11 @@ function mdSortList(list, f) {
   else if (f.sort === 'name') out.sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
   return out;
 }
-globalThis.mdSortList = mdSortList; /* wb-export */
 
 // mdAvailabilityOf 合成 Global 模型当前可用性：模型锁优先于最近请求结果。
 // 只返回有真实本地证据的状态；目录中存在但从未请求过的模型标为“待验证”，
 // 避免把“上游列出了模型”误当成“当前账号有权限”。
-function mdAvailabilityOf(m, locks, recent) {
+export function mdAvailabilityOf(m, locks, recent) {
   const id = String((m && m.id) || '');
   if (!id.startsWith('global:')) return null;
   locks = Array.isArray(locks) ? locks : mdLocks;
@@ -285,21 +278,18 @@ function mdAvailabilityOf(m, locks, recent) {
   return { key: 'unknown', label: '待验证', cls: 'mute',
     tip: '尚无模型锁或近期真实请求记录；目录存在不代表当前账号有权限' };
 }
-globalThis.mdAvailabilityOf = mdAvailabilityOf; /* wb-export */
 
-function mdAvailabilityTag(m) {
+export function mdAvailabilityTag(m) {
   const av = mdAvailabilityOf(m);
   if (!av) return '';
   return ' <span class="tag ' + av.cls + ' md-avail" title="' + esc(av.tip) + '">' + esc(av.label) + '</span>';
 }
-globalThis.mdAvailabilityTag = mdAvailabilityTag; /* wb-export */
 
 // mdRowHtml 单个模型行（纯渲染，便于独立测试）。
 // 上游模型繁忙度（/v2/chat/busy）文案：只标需要避让的三档，idle/normal 不打扰。
-const BUSY_WORDS = { busy: '繁忙', congested: '拥堵', unavailable: '不可用' };
-globalThis.BUSY_WORDS = BUSY_WORDS; /* wb-export */
+export const BUSY_WORDS = { busy: '繁忙', congested: '拥堵', unavailable: '不可用' };
 
-function mdRowHtml(m, pr) {
+export function mdRowHtml(m, pr) {
   const eff = (m.supported_efforts || []).slice();
   if (m.can_disable_thinking && eff.length && !eff.includes('off')) eff.push('off（可关）');
   // 出图模型没有思考档位（上游目录里它本就不带 reasoning 字段）：显示 —，不写"不支持思考"。
@@ -371,13 +361,12 @@ function mdRowHtml(m, pr) {
     '<td class="num">' + (m.context_length ? Math.round(m.context_length / 1000) + 'K' : '—') + '</td>' +
     outCell(m, pr) + vis + '</tr>';
 }
-globalThis.mdRowHtml = mdRowHtml; /* wb-export */
 
 // mdTestResults 单模型测试的最近结果（模型 id → 一小段 HTML）。放在渲染数据里而不是
 // 直接改 DOM：表格每轮刷新都会重建行，直接写 DOM 的结果会被冲掉。
-/* wb-state */ globalThis.mdTestResults = {};
+export let mdTestResults = {};
 
-function renderModels() {
+export function renderModels() {
   const tb = $('mdBody');
   const sorted = mdSortList(mdAll.filter(m => mdMatch(m)));
   // 下游已隐藏的模型统一排到末尾（各自保持当前排序规则内的相对顺序）；重新打开
@@ -394,7 +383,6 @@ function renderModels() {
     : mdAll.length + ' 个模型';
   $('mdCount').className = filtered ? 'note src-off' : 'note';
 }
-globalThis.renderModels = renderModels; /* wb-export */
 
 // 行内「下游可见」开关：POST 写 models.hidden（保存即热生效），成功后本地更新
 // 并重排——隐藏行落到末尾，重新打开回到排序规则给出的原位置。失败回滚勾选态。
@@ -421,7 +409,7 @@ $('mdBody').addEventListener('change', async ev => {
 // saveGatewayEffort 行内「网关档位」：选项即模型支持的档位（含 off），选中即写
 // thinking.model_defaults 的「域:模型」精确键并热生效；失败直接重渲染回滚到
 // 服务端实际值（比手工还原选中的 option 可靠）。
-async function saveGatewayEffort(sel) {
+export async function saveGatewayEffort(sel) {
   const id = sel.dataset.effortId, effort = sel.value;
   sel.disabled = true;
   try {
@@ -434,7 +422,6 @@ async function saveGatewayEffort(sel) {
     renderModels();
   } finally { sel.disabled = false; }
 }
-globalThis.saveGatewayEffort = saveGatewayEffort; /* wb-export */
 
 // 行内「测」（issue #334）：点一下出「账号下拉 + 发」，选中的账号发一条最小对话。
 // 服务端是旁路观测——不动选号、冷却、权重，所以这次失败不会影响真实流量。
@@ -490,17 +477,16 @@ $('mdBody').addEventListener('click', async ev => {
   });
 });
 
-function resetModelFilter() {
-  mdFilter = { q: '', realm: '', cap: '', effort: '', promo: '', sort: 'default' };
+export function resetModelFilter() {
+  setMdFilter({ q: '', realm: '', cap: '', effort: '', promo: '', sort: 'default' });
   $('mdQ').value = ''; $('mdRealm').value = ''; $('mdCap').value = '';
   $('mdEffort').value = ''; $('mdPromo').value = ''; $('mdSort').value = 'default';
   prefSet('mdSort', '');
   renderModels();
 }
-globalThis.resetModelFilter = resetModelFilter; /* wb-export */
 
 // 筛选控件：输入框防抖 120ms（长列表逐字符重排不必每键一次），下拉即时。
-/* wb-state */ globalThis.mdQTimer = null;
+export let mdQTimer = null;
 $('mdQ').oninput = () => {
   clearTimeout(mdQTimer);
   mdQTimer = setTimeout(() => { mdFilter.q = $('mdQ').value.trim(); renderModels(); }, 120);

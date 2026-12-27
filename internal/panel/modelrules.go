@@ -7,7 +7,6 @@
 package panel
 
 import (
-	"encoding/json"
 	"net/http"
 	"strings"
 
@@ -51,7 +50,7 @@ func (p *Panel) modelRuleSave(w http.ResponseWriter, r *http.Request) {
 		MinCredits int64    `json:"min_credits"`
 		Note       string   `json:"note"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(w, r, panelJSONBodyMax, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad json: "+err.Error())
 		return
 	}
@@ -77,7 +76,7 @@ func (p *Panel) modelRuleApply(w http.ResponseWriter, r *http.Request) {
 		UIDs     []string `json:"uids"`
 		Assigned bool     `json:"assigned"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(w, r, panelJSONBodyMax, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad json: "+err.Error())
 		return
 	}
@@ -100,7 +99,7 @@ func (p *Panel) modelRuleDelete(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ID string `json:"id"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(w, r, panelJSONBodyMax, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad json: "+err.Error())
 		return
 	}
@@ -128,7 +127,7 @@ func (p *Panel) accountModelRules(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		IDs []string `json:"ids"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(w, r, panelJSONBodyMax, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad json: "+err.Error())
 		return
 	}

@@ -10,6 +10,7 @@ package livecfg
 
 import (
 	"net/netip"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -66,6 +67,10 @@ type Snapshot struct {
 	// 只改报表口径，桶与路由不动；聚合时读快照，热生效。
 	MergeAliasesInUsage bool
 	ModelAliases        map[string]string // 客户端名 → 真实模型名（键已归一化小写；"cn:x"/"global:x" 前缀键只在该域生效，裸名键两域都生效）；nil = 不映射。issue #30
+	// ModelAliasMatcher ModelAliases 的预计算匹配器（WB-20）：New/Store 时派生，精确
+	// 查表 O(1)、通配规则已小写化并按长度降序/字典序排好，modelAlias 热路径零 ToLower。
+	// 直接构造 Snapshot 字面量（未经 Holder.Store）时为 nil，调用方回落 ModelAliases。
+	ModelAliasMatcher *AliasMatcher
 	// BareRealm 裸名域偏好（config models.bare_realm，issue #320）："" / "cn" =
 	// 裸名固定走 cn（现状）；"global" = global 有号且有这个模型才走 global，否则回 cn；
 	// "auto" = 两域目录都已知时按可接号数取多、平手回 cn。目录未知一律退回 cn。
@@ -201,6 +206,83 @@ func NormalizeModelAliases(in []string) map[string]string {
 	return out
 }
 
+// AliasMatcher 是 ModelAliases 的预计算匹配器（WB-20）。
+type AliasMatcher struct {
+	exact map[string]string
+	wild  []aliasWildcardRule
+}
+
+type aliasWildcardRule struct {
+	pattern string // 已小写化
+	target  string
+}
+
+// BuildAliasMatcher 预计算别名匹配器：精确键原样入表（保持旧 modelAlias 的
+// aliases[key] 语义）；通配键（含 * 或 ?）小写化后按「模式更长优先、同长字典序」
+// 排序，查找时首个命中即旧实现的 bestKey 结果。空 map 返回 nil。
+func BuildAliasMatcher(aliases map[string]string) *AliasMatcher {
+	if len(aliases) == 0 {
+		return nil
+	}
+	m := &AliasMatcher{exact: make(map[string]string, len(aliases))}
+	for pattern, target := range aliases {
+		if strings.ContainsAny(pattern, "*?") {
+			if target == "" {
+				continue // 旧实现跳过空 target 的通配键
+			}
+			m.wild = append(m.wild, aliasWildcardRule{pattern: strings.ToLower(pattern), target: target})
+			continue
+		}
+		m.exact[pattern] = target
+	}
+	sort.Slice(m.wild, func(i, j int) bool {
+		if len(m.wild[i].pattern) != len(m.wild[j].pattern) {
+			return len(m.wild[i].pattern) > len(m.wild[j].pattern)
+		}
+		return m.wild[i].pattern < m.wild[j].pattern
+	})
+	return m
+}
+
+// Lookup 查别名：realm+":"+小写裸名精确命中优先，其次通配（排序后首个命中）。
+func (m *AliasMatcher) Lookup(realm, bare string) (string, bool) {
+	if m == nil || bare == "" {
+		return "", false
+	}
+	key := strings.ToLower(realm) + ":" + strings.ToLower(bare)
+	if target, ok := m.exact[key]; ok {
+		return target, true
+	}
+	for _, w := range m.wild {
+		if wildcardMatchLower(w.pattern, key) {
+			return w.target, true
+		}
+	}
+	return "", false
+}
+
+// wildcardMatchLower 同 server.wildcardMatch 的匹配算法，但 pattern 与 s 已小写。
+func wildcardMatchLower(pattern, s string) bool {
+	pi, ti, star, mark := 0, 0, -1, 0
+	for ti < len(s) {
+		switch {
+		case pi < len(pattern) && (pattern[pi] == '?' || pattern[pi] == s[ti]):
+			pi, ti = pi+1, ti+1
+		case pi < len(pattern) && pattern[pi] == '*':
+			star, pi, mark = pi, pi+1, ti
+		case star != -1:
+			pi, mark = star+1, mark+1
+			ti = mark
+		default:
+			return false
+		}
+	}
+	for pi < len(pattern) && pattern[pi] == '*' {
+		pi++
+	}
+	return pi == len(pattern)
+}
+
 // Holder 原子持有当前快照。
 type Holder struct {
 	p atomic.Pointer[Snapshot]
@@ -224,8 +306,11 @@ func (h *Holder) Load() Snapshot {
 	return Snapshot{}
 }
 
-// Store 整体替换快照。
-func (h *Holder) Store(s Snapshot) { h.p.Store(&s) }
+// Store 整体替换快照（顺带派生 ModelAliasMatcher 等预计算索引，WB-20）。
+func (h *Holder) Store(s Snapshot) {
+	s.ModelAliasMatcher = BuildAliasMatcher(s.ModelAliases)
+	h.p.Store(&s)
+}
 
 // NormalizeHiddenModels 把用户配置的 hidden 条目归一化为精确 id 集合。
 //

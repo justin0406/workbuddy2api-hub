@@ -840,6 +840,7 @@ type messagesWriter struct {
 	status  int
 	hdrSent bool
 	rest    []byte
+	restOff int // rest 的已消费前缀偏移（双下标切片，避免前移切片头）
 	body    []byte
 	// prelude 服务端工具块（server_tool_use / web_search_tool_result，见 searchtool.go）：
 	// 只能在 message_start 之后、正文之前落地，且占用正文之前的内容块下标。
@@ -888,15 +889,27 @@ func (w *messagesWriter) Write(p []byte) (int, error) {
 	if w.stream && strings.Contains(w.Header().Get("Content-Type"), "event-stream") {
 		w.rest = append(w.rest, p...)
 		for {
-			i := bytes.Index(w.rest, []byte("\n\n"))
+			buf := w.rest[w.restOff:]
+			i := bytes.Index(buf, []byte("\n\n"))
 			if i < 0 {
 				break
 			}
-			frame := string(bytes.TrimSpace(w.rest[:i]))
-			w.rest = w.rest[i+2:]
+			frame := string(bytes.TrimSpace(buf[:i]))
+			w.restOff += i + 2
 			if err := w.handleFrame(frame); err != nil {
 				return len(p), err
 			}
+		}
+		// 双下标缓冲回收：全部消费则清零；已消费前缀超过容量一半则整段前移，
+		// 避免底层数组只前移不回收（WB-22）。
+		switch {
+		case w.restOff == len(w.rest):
+			w.rest = w.rest[:0]
+			w.restOff = 0
+		case w.restOff > 0 && w.restOff > cap(w.rest)/2:
+			n := copy(w.rest, w.rest[w.restOff:])
+			w.rest = w.rest[:n]
+			w.restOff = 0
 		}
 		return len(p), nil
 	}
@@ -983,6 +996,34 @@ func (w *messagesWriter) handleFrame(frame string) error {
 	if strings.HasPrefix(payload, "[DONE]") {
 		return w.closeAndStop()
 	}
+	// WB-04 第 3+4 步：纯正文/推理增量帧走 typed 极简视图，不再整树 Unmarshal 成 map。
+	// 复杂帧（usage/tool_calls/finish_reason/error/message 整条/空 choices）保持原路径。
+	if v, ok := upstream.DecodeSimpleDeltaFrame(payload); ok {
+		if w.x.failed || w.x.done {
+			return nil
+		}
+		if w.x.full {
+			return nil // 已收过整条 message：后续 delta 不再重复拼（同 handleChunk 口径）
+		}
+		if err := w.ensureStartInfo(v.ID, v.Model); err != nil {
+			return err
+		}
+		if v.Reasoning != "" {
+			if err := w.emitThinking(v.Reasoning); err != nil {
+				return err
+			}
+		}
+		if v.Content != "" {
+			think, body := w.tt.Feed(v.Content)
+			if err := w.emitThinking(think); err != nil {
+				return err
+			}
+			if err := w.emitText(body); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	var obj map[string]any
 	if json.Unmarshal([]byte(payload), &obj) != nil {
 		return nil
@@ -1063,14 +1104,21 @@ func (w *messagesWriter) handleChunk(obj map[string]any) error {
 }
 
 func (w *messagesWriter) ensureStart(obj map[string]any) error {
+	var id, model string
+	if obj != nil {
+		id, _ = obj["id"].(string)
+		model, _ = obj["model"].(string)
+	}
+	return w.ensureStartInfo(id, model)
+}
+
+// ensureStartInfo 是 ensureStart 的字段版（typed 快路径复用同一 emit 语义）。
+func (w *messagesWriter) ensureStartInfo(id, model string) error {
 	if w.x.started {
 		return nil
 	}
 	w.x.started = true
-	if obj != nil {
-		w.x.id, _ = obj["id"].(string)
-		w.x.model, _ = obj["model"].(string)
-	}
+	w.x.id, w.x.model = id, model
 	// ponytail: usage 在最后一帧才到，message_start 的 input_tokens 固定 0；真实数在 message_delta。
 	err := w.emit("message_start", map[string]any{
 		"message": map[string]any{

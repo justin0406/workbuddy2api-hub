@@ -1,31 +1,32 @@
 /* logs.js — 运行日志：事件日志流、积分历史、请求记录与账号状态 CSV
  *
- * 拆自 internal/panel/app.js。模块之间通过共享运行时命名空间（globalThis）协作，
- * 入口 app.js 按原文件顺序 import 本模块，保证初始化顺序与原单文件一致。
- * 共享状态声明写作 globalThis.X = ...（测试用的合并源码会还原为 let X = ...）。
+ * 拆自 internal/panel/app.js。模块之间用显式 import/export 协作（依赖来自 `./模块.js`）；
+ * 共享状态是各模块导出的 `export let`，入口 app.js 按顺序 import 各模块完成加载。
  */
+import { $, LS_KEY, api, esc, logPin, logTab, outcomeLabel, reqFilter, setHTML, setLogPin, setLogTabState, toast, trangeBind } from './core.js';
+import { fmtMs, fmtTok, usStat } from './usage.js';
+import { remarkLabel, remarkName, remarkSysLog } from './remarks.js';
+import { eventRows, loadEvents, renderEventTable } from './events.js';
+import { mrlDownload, mrlStamp } from './modellimits.js';
 /* ── 日志（频道：全部/任务/对话/系统） ─────────────────────────────── */
-/* wb-state */ globalThis.logCh = 'all';
+export let logCh = 'all';
 // 运行日志的增量拉取状态（perf）：logRows 是本地窗口，logSeq 是下次增量的起点。
 // 常态每 5 秒只传新增行，不再每轮重拉 500 行（~90KB）并重建整块 DOM。
 // LOG_ROWS_MAX 与服务端环形缓冲同量级（500）——本地窗口不必更大。
-/* wb-state */ globalThis.logRows = [];
-/* wb-state */ globalThis.logSeq = 0;
-/* wb-state */ globalThis.logCursorAt = null;
+export let logRows = [];
+export let logSeq = 0;
+export let logCursorAt = null;
 // 轮询世代号：每次请求领一个号，响应回来只有仍是最新请求才允许改状态/重建 DOM。
-/* wb-state */ globalThis.logLoadSeq = 0;
-/* wb-state */ globalThis.sysLogSeq = 0;
-/* wb-state */ globalThis.errLoadSeq = 0;
-/* wb-state */ globalThis.creditHistSeq = 0;
-const LOG_ROWS_MAX = 500;
-globalThis.LOG_ROWS_MAX = LOG_ROWS_MAX; /* wb-export */
+export let logLoadSeq = 0;
+export let sysLogSeq = 0;
+export let errLoadSeq = 0;
+export let creditHistSeq = 0;
+export const LOG_ROWS_MAX = 500;
 // 增量游标最长有效期：超过则改全量拉（服务端环形缓冲只有 500 行，久了会淘汰
 // 中间旧行，增量就拿不到「完整的一段」）。
-const LOG_CURSOR_MAX_AGE_MS = 5 * 60 * 1000;
-globalThis.LOG_CURSOR_MAX_AGE_MS = LOG_CURSOR_MAX_AGE_MS; /* wb-export */
+export const LOG_CURSOR_MAX_AGE_MS = 5 * 60 * 1000;
 // resetLogWindow 丢弃本地窗口，下次改为全量拉（切视图/手动重载时用）。
-function resetLogWindow() { logRows = []; logSeq = 0; logCursorAt = null; }
-globalThis.resetLogWindow = resetLogWindow; /* wb-export */
+export function resetLogWindow() { logRows = []; logSeq = 0; logCursorAt = null; }
 $('logChips').addEventListener('click', ev => {
   const b = ev.target.closest('button[data-ch]');
   if (!b) return;
@@ -33,8 +34,8 @@ $('logChips').addEventListener('click', ev => {
   document.querySelectorAll('#logChips .chip').forEach(c => c.classList.toggle('on', c === b));
   loadLogs();
 });
-function setLogTab(tab, reload = true) {
-  logTab = tab === 'errors' || tab === 'sys' ? tab : 'events';
+export function setLogTab(tab, reload = true) {
+  setLogTabState(tab === 'errors' || tab === 'sys' ? tab : 'events');
   const panes = { events: $('logPaneEvents'), errors: $('logPaneErrors'), sys: $('logPaneSys') };
   for (const [k, el] of Object.entries(panes)) if (el) el.hidden = k !== logTab;
   document.querySelectorAll('#logTabs button[data-ltab]').forEach(b => {
@@ -45,7 +46,6 @@ function setLogTab(tab, reload = true) {
   if (logTab === 'sys' && !logRows.length) resetLogWindow();
   if (reload) loadLogs();
 }
-globalThis.setLogTab = setLogTab; /* wb-export */
 if ($('logTabs')) $('logTabs').addEventListener('click', ev => {
   const b = ev.target.closest('button[data-ltab]');
   if (b) setLogTab(b.dataset.ltab, true);
@@ -53,15 +53,14 @@ if ($('logTabs')) $('logTabs').addEventListener('click', ev => {
 // logLevel 日志行的颜色级别。先抹掉「空赋值」字段再判：
 // `claim_error=""`（值为空 = 这一项没有错误）里带 error 字样，裸匹配会把成功的任务行
 // 整行标红；非空赋值（`claim_error="task not completed"`）仍然照常标红。
-function logLevel(text) {
+export function logLevel(text) {
   const t = String(text == null ? '' : text).replace(/\b[a-z_]+=(?:""|'')/g, '');
   if (/error|失败|错误/.test(t)) return ' e';
   if (/warn|冷却|熔断/.test(t)) return ' w';
   return '';
 }
-globalThis.logLevel = logLevel; /* wb-export */
 
-async function loadLogs() {
+export async function loadLogs() {
   const gen = ++logLoadSeq;
   try {
     if (logTab === 'events') {
@@ -81,9 +80,8 @@ async function loadLogs() {
     if (gen === logLoadSeq && $('creditHistDetails')?.open) await loadCreditHistory();
   } catch (e) { /* 概览已提示 */ }
 }
-globalThis.loadLogs = loadLogs; /* wb-export */
 
-async function loadSysLogs() {
+export async function loadSysLogs() {
   const box = $('logBox');
   if (!box) return;
   const gen = ++sysLogSeq;
@@ -130,7 +128,6 @@ async function loadSysLogs() {
     ? '任务 ' + (counts.task || 0) + ' · 对话 ' + (counts.chat || 0) + ' · 系统 ' + (counts.sys || 0)
     : (logCh === 'task' ? '任务' : logCh === 'chat' ? '对话' : '系统') + ' ' + entries.length + ' 行';
 }
-globalThis.loadSysLogs = loadSysLogs; /* wb-export */
 
 /* 错误汇总（后端 /panel/api/error_summary?window= 已按时间窗口聚合+排序）：
    主表按「类型」汇总、可展开到账号×模型明细；info 类折叠在下方独立区块。
@@ -335,7 +332,7 @@ function errClick(ev) {
   if (b.dataset.errUnack != null) { errPostAck('unack', b.dataset.errUnack.split('\n')); return; }
 }
 
-function renderRequestMetrics(m) {
+export function renderRequestMetrics(m) {
   m = m || {};
   const a = m.archive || {};
   if ($('reqStats')) $('reqStats').innerHTML =
@@ -350,55 +347,46 @@ function renderRequestMetrics(m) {
       (a.last_error ? ' · 错误：' + a.last_error : '')
     : '仅内存指标，JSONL 归档已关闭';
 }
-globalThis.renderRequestMetrics = renderRequestMetrics; /* wb-export */
 
 /* ── 积分历史（每次真实查到余额与上次比对，变动即留痕）─────────────────
    纯格式化函数集中在此，便于前端测试按切片断言；变动列 +N / −N（U+2212，
    与请求记录一致），余额用千分位。 */
-function creditNum(n) {
+export function creditNum(n) {
   return Number(n || 0).toLocaleString('zh-CN');
 }
-globalThis.creditNum = creditNum; /* wb-export */
-function creditDeltaText(delta) {
+export function creditDeltaText(delta) {
   const d = Number(delta || 0);
   if (d > 0) return '+' + creditNum(d);
   if (d < 0) return '−' + creditNum(-d);
   return '0';
 }
-globalThis.creditDeltaText = creditDeltaText; /* wb-export */
-function creditTimeText(e) {
+export function creditTimeText(e) {
   if (!e || !e.time) return '—';
   const d = new Date(e.time);
   return isNaN(d.getTime()) ? '—' : d.toLocaleTimeString('zh-CN', { hour12: false });
 }
-globalThis.creditTimeText = creditTimeText; /* wb-export */
-function creditAccountText(e) {
+export function creditAccountText(e) {
   e = e || {};
   return e.account ? String(e.account) : (e.uid || '—');
 }
-globalThis.creditAccountText = creditAccountText; /* wb-export */
-function creditBalanceText(e) {
+export function creditBalanceText(e) {
   return creditNum(e && e.after);
 }
-globalThis.creditBalanceText = creditBalanceText; /* wb-export */
-function creditDescText(e) {
+export function creditDescText(e) {
   return '余额 ' + creditNum(e && e.before) + ' → ' + creditNum(e && e.after);
 }
-globalThis.creditDescText = creditDescText; /* wb-export */
-function creditEntryText(e) {
+export function creditEntryText(e) {
   return creditTimeText(e) + ' | ' + creditAccountText(e) + ' | ' + creditDeltaText(e && e.delta) +
     ' | ' + creditBalanceText(e) + ' | ' + creditDescText(e);
 }
-globalThis.creditEntryText = creditEntryText; /* wb-export */
-function creditHistoryNote(entries) {
+export function creditHistoryNote(entries) {
   entries = entries || [];
   if (!entries.length) return '暂无积分变动记录';
   let net = 0;
   for (const e of entries) net += Number(e && e.delta || 0);
   return entries.length + ' 条 · 净 ' + (net > 0 ? '+' : net < 0 ? '−' : '') + creditNum(Math.abs(net));
 }
-globalThis.creditHistoryNote = creditHistoryNote; /* wb-export */
-function renderCreditHistory(d) {
+export function renderCreditHistory(d) {
   const body = $('creditBody'), note = $('creditNote');
   if (!body) return;
   if (!d) {
@@ -418,25 +406,22 @@ function renderCreditHistory(d) {
       '</tr>').join('')
     : '<tr><td colspan="5" style="color:var(--ink-3)">暂无积分变动记录</td></tr>');
 }
-globalThis.renderCreditHistory = renderCreditHistory; /* wb-export */
-function creditLimitValue() {
+export function creditLimitValue() {
   const el = $('creditLimit');
   const n = el ? Number(el.value) : 100;
   return n === 300 || n === 1000 ? n : 100;
 }
-globalThis.creditLimitValue = creditLimitValue; /* wb-export */
-async function loadCreditHistory() {
+export async function loadCreditHistory() {
   const gen = ++creditHistSeq;
   let d = null;
   try { d = await api('credit_history?limit=' + creditLimitValue()); } catch (e) { d = null; }
   if (gen !== creditHistSeq) return;
   renderCreditHistory(d);
 }
-globalThis.loadCreditHistory = loadCreditHistory; /* wb-export */
 
 /* reqMatch 请求记录筛选：q 对 IP/UA/模型/账号/请求 ID 做空格分词的 AND 包含匹配，
    outcome 精确匹配。两者都在已拉取的条目上做（最多 1000 条），不发新请求。 */
-function reqMatch(e, f) {
+export function reqMatch(e, f) {
   f = f || reqFilter;
   if (f.outcome && String(e && e.outcome || '') !== f.outcome) return false;
   if (f.q) {
@@ -448,64 +433,57 @@ function reqMatch(e, f) {
   }
   return true;
 }
-globalThis.reqMatch = reqMatch; /* wb-export */
 
-function reqOutcomeTag(e) {
+export function reqOutcomeTag(e) {
   const outcome = String(e && e.outcome || '');
-  const label = { success: '成功', http_error: 'HTTP 错误', stream_error: '流错误', interrupted: '中断' }[outcome] || outcome || '—';
+  const label = outcomeLabel(outcome) || outcome || '—';
   const cls = outcome === 'success' ? 'ok'
     : outcome === 'interrupted' ? 'warn'
     : outcome ? 'bad' : 'mute';
   return '<span class="tag ' + cls + '">' + esc(String(e && e.status || '—') + ' ' + label) + '</span>';
 }
-globalThis.reqOutcomeTag = reqOutcomeTag; /* wb-export */
 
 /* reqModelText 请求记录模型列：请求模型与降级后实际模型是两个不同模型（计价/能力
    都不同，2026-10-25 实案），显示成 requested->effective；未降级保持单值旧格式。 */
-function reqModelText(e) {
+export function reqModelText(e) {
   const m = e && e.model;
   const eff = e && e.model_eff;
   if (!m) return '—';
   return eff && eff !== m ? m + '->' + eff : m;
 }
-globalThis.reqModelText = reqModelText; /* wb-export */
 
 /* ── 请求记录 CSV 导出 ───────────────────────────────────────────────
    导出的是**当前筛选后的列表**（与表格可见行一致，受「最近 N 条」上限），
    不是归档全量；转义与公式注入防护口径同 kiro2cc 的 usage CSV 导出。 */
 /* 列名 time_local：时间按浏览器本地时区输出（与表格、文件名时间戳同口径），
    不是 RFC3339 带 offset 的 UTC 时间；导出后跨机分析需自行换算。 */
-const REQ_CSV_HEADER = ['time_local', 'result', 'model', 'account', 'client_ip', 'user_agent', 'duration_ms', 'total_tokens', 'credit', 'request_id', 'session'];
-globalThis.REQ_CSV_HEADER = REQ_CSV_HEADER; /* wb-export */
+export const REQ_CSV_HEADER = ['time_local', 'result', 'model', 'account', 'client_ip', 'user_agent', 'duration_ms', 'total_tokens', 'credit', 'request_id', 'session'];
 
 /* reqCsvField RFC 4180 字段转义。guardFormula 用于模型 / UA / 账号这类来自客户端或
    上游的文本：以 = + - @ 或制表/回车开头时前置单引号，避免被 Excel / WPS 当公式执行。 */
-function reqCsvField(value, guardFormula) {
+export function reqCsvField(value, guardFormula) {
   const s = String(value == null ? '' : value);
   const guard = guardFormula && /^[=+\-@\t\r]/.test(s);
   if (!guard && !/[",\r\n]/.test(s)) return s;
   return '"' + (guard ? "'" : '') + s.replace(/"/g, '""') + '"';
 }
-globalThis.reqCsvField = reqCsvField; /* wb-export */
 
-function reqCsvTime(iso) {
+export function reqCsvTime(iso) {
   const d = new Date(iso || '');
   if (isNaN(d.getTime())) return '';
   const p = n => String(n).padStart(2, '0');
   return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' +
     p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
 }
-globalThis.reqCsvTime = reqCsvTime; /* wb-export */
 
-function reqCsvText(rows) {
+export function reqCsvText(rows) {
   const lines = [REQ_CSV_HEADER.join(',')];
-  const labels = { success: '成功', http_error: 'HTTP 错误', stream_error: '流错误', interrupted: '中断' };
   for (const e of rows || []) {
     const model = (e && e.model) || '';
     const eff = (e && e.model_eff) || '';
     const outcome = (e && e.outcome) || '';
     // status 为 0（归档旧行缺字段）时仍保留 outcome 标签，与表格 reqOutcomeTag 同口径。
-    const resultLabel = labels[outcome] || outcome;
+    const resultLabel = outcomeLabel(outcome) || outcome;
     const total = Number(e && e.total_tokens || 0) ||
       (Number(e && e.prompt_tokens || 0) + Number(e && e.completion_tokens || 0));
     lines.push([
@@ -525,16 +503,14 @@ function reqCsvText(rows) {
   // BOM 让 Excel 按 UTF-8 识别中文；CRLF 是 RFC 4180 的换行。
   return '\uFEFF' + lines.join('\r\n') + '\r\n';
 }
-globalThis.reqCsvText = reqCsvText; /* wb-export */
 
 /* ── 账号状态清单 CSV（issue #338）─────────────────────────────────────
    与「导出账号」（凭证 JSON）并列：那个含 token、用于换实例；这份**不含任何 token**、
    用于派活/对账/钉群里。范围 = 当前筛选视图（lastVisibleAccounts），选了「待重登」就只导
    那几行。转义与公式注入防护复用 reqCsvField（昵称/禁用原因都是外部来源文本）。 */
-const ACC_STATE_HEADER = ['uid', 'nickname', 'realm', 'auth_state', 'disabled_reason', 'session_dead_fails', 'last_fail_at', 'last_success_at'];
-globalThis.ACC_STATE_HEADER = ACC_STATE_HEADER; /* wb-export */
+export const ACC_STATE_HEADER = ['uid', 'nickname', 'realm', 'auth_state', 'disabled_reason', 'session_dead_fails', 'last_fail_at', 'last_success_at'];
 
-function accStateCsvText(rows) {
+export function accStateCsvText(rows) {
   const lines = [ACC_STATE_HEADER.join(',')];
   for (const s of rows || []) {
     lines.push([
@@ -550,10 +526,9 @@ function accStateCsvText(rows) {
   }
   return '\uFEFF' + lines.join('\r\n') + '\r\n';
 }
-globalThis.accStateCsvText = accStateCsvText; /* wb-export */
 
 /* renderRequestTable（已与请求事件表合并；保留此锚点注释以兼容 CSV 导出切片测试）*/
-/* wb-state */ globalThis.reqQTimer = null;
+export let reqQTimer = null;
 if ($('reqQ')) $('reqQ').oninput = () => {
   clearTimeout(reqQTimer);
   reqQTimer = setTimeout(() => { reqFilter.q = $('reqQ').value.trim(); renderEventTable(); }, 150);
@@ -571,9 +546,8 @@ if ($('creditHistDetails')) $('creditHistDetails').addEventListener('toggle', ()
 if ($('creditLimit')) $('creditLimit').onchange = loadCreditHistory;
 if ($('btnCreditReload')) $('btnCreditReload').onclick = loadCreditHistory;
 
-function requestLogText(e) {
+export function requestLogText(e) {
   const when = e && e.time ? new Date(e.time).toLocaleTimeString('zh-CN', { hour12: false }) : '—';
-  const outcomeLabel = { success: '成功', http_error: 'HTTP 错误', stream_error: '流错误', interrupted: '中断' };
   const token = Number(e && e.total_tokens || 0) ||
     (Number(e && e.prompt_tokens || 0) + Number(e && e.completion_tokens || 0));
   let credit = 'credit —';
@@ -583,7 +557,7 @@ function requestLogText(e) {
   }
   return [
     when,
-    String(e && e.status || '—') + ' ' + (outcomeLabel[e && e.outcome] || (e && e.outcome) || '—'),
+    String(e && e.status || '—') + ' ' + (outcomeLabel(e && e.outcome) || (e && e.outcome) || '—'),
     e && e.model || '—',
     (e && e.model_eff && e.model_eff !== e.model) ? '⤳ ' + e.model_eff : '',
     remarkLabel(e && e.account) || e && e.account || '—',
@@ -597,24 +571,21 @@ function requestLogText(e) {
     e && e.session ? '会话 ' + e.session : '',
   ].filter(Boolean).join(' | ');
 }
-globalThis.requestLogText = requestLogText; /* wb-export */
 
 /* 缓存命中率纯文本（issue #92 同步）：requestLogText 与积分表/kpi 卡共用。
    自包含（不依赖 trimFixed）：前端纯函数切片测试只截取本段。 */
-function cacheRateText(hit, miss) {
+export function cacheRateText(hit, miss) {
   const h = Number(hit || 0), m = Number(miss || 0), total = h + m;
   if (!total) return '—';
   return String(Math.round(h / total * 1000) / 10) + '%';
 }
-globalThis.cacheRateText = cacheRateText; /* wb-export */
 
-function fmtBytes(bytes) {
+export function fmtBytes(bytes) {
   const n = Number(bytes || 0);
   if (n < 1024) return n + ' B';
   if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
   return (n / 1024 / 1024).toFixed(1) + ' MB';
 }
-globalThis.fmtBytes = fmtBytes; /* wb-export */
 /* 运行日志导出：落盘文件按区间打包成 ZIP。
  * 走 fetch+Bearer→blob 而不是 location.href——启用鉴权后顶层导航带不上
  * Authorization 头，只会拿到 401（与账号导出同款处理，见 accounts.js）。
@@ -650,7 +621,7 @@ $('btnLogExport').onclick = async () => {
 };
 
 $('btnLogPin').onclick = () => {
-  logPin = !logPin;
+  setLogPin(!logPin);
   $('btnLogPin').textContent = '自动滚动：' + (logPin ? '开' : '关');
 };
 

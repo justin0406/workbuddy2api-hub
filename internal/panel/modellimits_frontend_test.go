@@ -82,7 +82,7 @@ func TestModelLimitsAppWiring(t *testing.T) {
 	js := readModellimitsAsset(t, "app.js")
 	for _, want := range []string{
 		"modellimits: '模型限流映射'",
-		"if (v === 'modellimits') loadModelLimits();",
+		"if (v === 'modellimits') viewHooks.loadModelLimits();",
 		"else if (view === 'modellimits') { loadOverview(true); loadModelLimits(true); }",
 		"function limitRowHtml(",
 		"function limitDetailHtml(",

@@ -6,15 +6,20 @@
 //
 // 语义：确认 = 我已知晓，直到这条错误再次发生前不再提醒。key → 确认时刻（unix 秒），
 // 明细行 last_unix <= acked_unix 即已确认；新的一次发生 last_unix 更大，自动回到未确认。
-// 文件格式 {"<key>": <acked_unix>}，原子写（tmp+rename，0600）。
+// 文件格式 {"<key>": <acked_unix>}；落盘统一走 safefile（fsync + .bak 回退，0600），
+// 与全仓其它状态文件同一口径（旧的 tmp+rename 无 fsync，掉电可能留空文件）。
 package panel
 
 import (
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/justin0406/workbuddy2api-hub/internal/safefile"
 )
 
 // errorAckRetention 确认条目的保留期：超过后清理，避免文件无界增长。
@@ -34,10 +39,11 @@ func NewErrorAckStore(path string) *ErrorAckStore {
 	if path == "" {
 		return s
 	}
-	raw, err := os.ReadFile(path)
+	// safefile.Read：剥 BOM，正文损坏时回退 .bak（与其它状态文件同口径）。
+	raw, err := safefile.Read(path, nil)
 	if err != nil {
-		if !os.IsNotExist(err) {
-			s.err = err.Error()
+		if !errors.Is(err, fs.ErrNotExist) {
+			s.err = "确认状态文件损坏，已从空表开始: " + err.Error()
 		}
 		return s
 	}
@@ -117,13 +123,8 @@ func (s *ErrorAckStore) saveLocked(now time.Time) error {
 		s.err = err.Error()
 		return err
 	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		s.err = err.Error()
-		return err
-	}
-	if err := os.Rename(tmp, s.path); err != nil {
-		_ = os.Remove(tmp)
+	// safefile.WriteKeep：临时文件 fsync 后 rename，并把上一份好内容留成 .bak。
+	if err := safefile.WriteKeep(s.path, raw, 0o600); err != nil {
 		s.err = err.Error()
 		return err
 	}

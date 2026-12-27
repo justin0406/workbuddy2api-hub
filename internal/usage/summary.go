@@ -1,6 +1,10 @@
 package usage
 
-import "time"
+import (
+	"time"
+
+	"github.com/justin0406/workbuddy2api-hub/internal/cst"
+)
 
 // 增量汇总索引
 //
@@ -175,15 +179,15 @@ func (a *creditAcc) merge(o *creditAcc) {
 	a.CacheMissTokens += o.CacheMissTokens
 }
 
-// bucketDay 把一个桶 scope 解析成本地日历日（"2006-01-02"）。脏 scope 返回 false。
+// bucketDay 把一个桶 scope 解析成 CST 日历日（"2006-01-02"）。脏 scope 返回 false。
 func bucketDay(scope string) (string, bool) {
 	var ts time.Time
 	var err error
 	switch {
 	case len(scope) > 2 && scope[:2] == "h:":
-		ts, err = time.ParseInLocation(hourLayout, scope[2:], time.Local)
+		ts, err = time.ParseInLocation(hourLayout, scope[2:], cst.Loc)
 	case len(scope) > 2 && scope[:2] == "d:":
-		ts, err = time.ParseInLocation(dayLayout, scope[2:], time.Local)
+		ts, err = time.ParseInLocation(dayLayout, scope[2:], cst.Loc)
 	default:
 		return "", false
 	}

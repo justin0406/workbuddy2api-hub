@@ -18,6 +18,7 @@ import (
 // 都受 taskScanConcurrency(=4) 信号量约束：10 个账号同时 in-flight 的账号数
 // 不超过 4，且全部账号都能扫完。
 func TestTaskScanAllBoundedConcurrency(t *testing.T) {
+	fastAutoTaskSleeps(t)
 	var inFlight, peak atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/v2/activity/growth/tasks") {

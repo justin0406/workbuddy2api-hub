@@ -99,9 +99,7 @@ func missingCodePanel(t *testing.T, f fakeProvider) (*Panel, *auth.Auth) {
 // TestRunAutoAllSkipsCodesAccountDoesNotHave 账号任务列表里没有的 code 不再打上游
 // （线上 26 个 CN 号每轮为 4 个已下线的任务白打 104 次调用），但结果行照旧是 skipped。
 func TestRunAutoAllSkipsCodesAccountDoesNotHave(t *testing.T) {
-	old := reportGap
-	reportGap = 0
-	t.Cleanup(func() { reportGap = old })
+	fastAutoTaskSleeps(t)
 
 	f := &missingCodeFake{codes: []string{"chat_5"}}
 	p, a := missingCodePanel(t, f)
@@ -127,9 +125,7 @@ func TestRunAutoAllSkipsCodesAccountDoesNotHave(t *testing.T) {
 
 // TestRunAutoAllNoFilterWhenListFails 列表读失败时不能筛选：一次读失败不该把所有任务跳过。
 func TestRunAutoAllNoFilterWhenListFails(t *testing.T) {
-	old := reportGap
-	reportGap = 0
-	t.Cleanup(func() { reportGap = old })
+	fastAutoTaskSleeps(t)
 
 	f := &missingCodeFake{codes: []string{"chat_5"}, mpErr: true}
 	p, a := missingCodePanel(t, f)
@@ -154,9 +150,7 @@ func TestRunAutoAllNoFilterWhenListFails(t *testing.T) {
 // 列表（issue #149）：整轮列表查询次数应停在阶段 0 的两次（默认 + mp），而不是
 // 每个已领任务各多打一次。fake 的列表响应把所有 code 都标成 claimed。
 func TestRunAutoAllSnapshotSkipsClaimed(t *testing.T) {
-	old := reportGap
-	reportGap = 0
-	t.Cleanup(func() { reportGap = old })
+	fastAutoTaskSleeps(t)
 
 	f := &claimedFake{missingCodeFake: missingCodeFake{codes: []string{"chat_5", "template_5", "Sequential_Tasks_1"}, accept: "claimed"}}
 	p, a := missingCodePanel(t, f)
@@ -226,9 +220,7 @@ func (f *claimedFake) listCalls() int {
 // 改版后 mp 口径不再是默认口径的超集，只拿 mp 列表会把默认列表里的任务判成「该账号
 // 没有此任务」，一项都不做（issue #243 的 Library_read）。
 func TestRunAutoAllMergesBothTaskLists(t *testing.T) {
-	oldGap, oldPoll := reportGap, claimPollGap
-	reportGap, claimPollGap = 0, 0
-	t.Cleanup(func() { reportGap, claimPollGap = oldGap, oldPoll })
+	fastAutoTaskSleeps(t)
 
 	f := &missingCodeFake{codes: []string{"Library_read"}, mpCodes: []string{"Sequential_Tasks_1"}}
 	p, a := missingCodePanel(t, f)

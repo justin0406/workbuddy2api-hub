@@ -1,443 +1,28 @@
-/* vouchers.js — 开学季券码、账号备注、积分包加载与同步
+/* balance.js — 余额趋势（域切换、折线/日柱图、每日变化与月度流量）
  *
- * 拆自 internal/panel/app.js。模块之间通过共享运行时命名空间（globalThis）协作，
- * 入口 app.js 按原文件顺序 import 本模块，保证初始化顺序与原单文件一致。
- * 共享状态声明写作 globalThis.X = ...（测试用的合并源码会还原为 let X = ...）。
+ * 拆自 internal/panel/app.js（WB-C-20 拆分 vouchers.js）。模块之间用显式 import/export 协作；
+ * 共享状态是各模块导出的 `export let`，需要跨模块改写的状态走定义模块的 setter。
  */
-/* ── 开学季券码查询（弹窗，仿活动页 #/prizes?tab=vouchers）──────────── */
-/* copyText：clipboard API 只在 secure context（https/localhost）可用，
-   远程 http 面板会拿不到 navigator.clipboard → 降级 execCommand。 */
-function copyText(text) {
-  if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
-  return new Promise((resolve, reject) => {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.style.cssText = 'position:fixed;opacity:0';
-    document.body.appendChild(ta);
-    ta.select();
-    try { document.execCommand('copy') ? resolve() : reject(new Error('copy failed')); }
-    catch (e) { reject(e); }
-    finally { ta.remove(); }
-  });
-}
-globalThis.copyText = copyText; /* wb-export */
-
-function vcCard(v) {
-  const expired = v.valid_to && new Date(v.valid_to) < new Date();
-  return '<div class="vc' + (expired ? ' expired' : '') + '">' +
-    '<div class="hd"><span class="nm">' + esc(v.prize_name || v.sku_code || '券') + '</span>' +
-    (expired ? '<span class="tag bad">已过期</span>' : '<span class="tag ok">可使用</span>') + '</div>' +
-    '<div class="meta">' +
-      (v.valid_to ? '有效期至 ' + esc(v.valid_to) : '长期有效') +
-      (v.granted_at ? ' · ' + esc(v.granted_at.slice(0, 10)) + ' 抽中' : '') +
-    '</div>' +
-    '<div class="sep"></div>' +
-    '<div class="ft"><span class="lab">券码</span><code>' + esc(v.code || '-') + '</code>' +
-    '<span class="acts">' +
-      (v.code ? '<button class="xs ghost" data-qr="' + esc(v.code) + '">二维码</button>' : '') +
-      '<button class="xs ghost" data-copy="' + esc(v.code || '') + '">复制</button>' +
-    '</span></div>' +
-    '</div>';
-}
-globalThis.vcCard = vcCard; /* wb-export */
-
-async function loadSchoolVouchers() {
-  const body = $('vcBody');
-  $('vcVeil').classList.add('on');
-  body.innerHTML = '<div class="state"><span class="dots">查询中</span></div>';
-  $('vcNote').textContent = '';
-  try {
-    const d = await api('school/vouchers');
-    const arr = d.accounts || [];
-    const ok = arr.filter(a => !a.error);
-    const total = ok.reduce((n, a) => n + (a.vouchers || []).length, 0);
-    body.innerHTML = ok.filter(a => (a.vouchers || []).length).map(a =>
-      '<div class="vc-acct"><span class="nm">' + remarkName(a.uid, esc(a.nickname || a.uid)) + '</span>' +
-      '<span>' + a.vouchers.length + ' 张</span></div>' +
-      a.vouchers.map(vcCard).join('')
-    ).join('') || '<div class="empty"><div class="big">🎟️</div>还没有抽到券</div>';
-    $('vcNote').textContent = total ? total + ' 张券 · ' + ok.filter(a => !(a.vouchers || []).length).length + ' 个账号未抽中' : '';
-    const errs = arr.filter(a => a.error);
-    if (errs.length) {
-      body.insertAdjacentHTML('beforeend', '<div class="note" style="color:var(--warn);margin-top:8px">查询失败：' +
-        errs.map(a => remarkName(a.uid, esc(a.nickname || a.uid.slice(0, 8))) + '（' + esc(a.error) + '）').join('、') + '</div>');
-    }
-    body.querySelectorAll('button[data-copy]').forEach(b => b.onclick = async () => {
-      try { await copyText(b.dataset.copy); toast('券码已复制', 'ok'); }
-      catch (e) { toast('复制失败，请手动选择券码', 'err'); }
-    });
-    // 二维码：券码本体编码为 QR（到店出示扫描），点击切换显示/隐藏
-    body.querySelectorAll('button[data-qr]').forEach(b => b.onclick = () => {
-      const card = b.closest('.vc');
-      const old = card.querySelector('.vc-qr');
-      if (old) { old.remove(); return; }
-      const box = document.createElement('div');
-      box.className = 'vc-qr';
-      try { box.innerHTML = qrSVG(qrMatrix(b.dataset.qr), 148); }
-      catch (e) { box.innerHTML = '<span class="note">二维码生成失败：' + esc(e.message) + '</span>'; }
-      card.appendChild(box);
-    });
-  } catch (e) {
-    body.innerHTML = '<div class="state err">' + esc(e.message) + '</div>';
-  }
-}
-globalThis.loadSchoolVouchers = loadSchoolVouchers; /* wb-export */
-
-// 按需拉取（移植上游 8391a05）：packages 是**逐账号实时查上游**，切进本视图就打一次，
-// 账号一多既慢又压上游。有缓存先直接渲染（标注数据年龄），只有首次进入或显式刷新生效。
-/* wb-state */ globalThis.lastPackages = null;
-/* wb-state */ globalThis.lastPackagesAt = 0;
-/* wb-state */ globalThis.lastPkLimit = 0;
-
-// invalidatePackages 账号/凭据/余额变更后作废积分构成与到期明细缓存。
-// 缓存没有 TTL，不加这一处会把旧 401 行一直顶到用户手点刷新——重新登录后
-// 「点检查还是 401」的观感就是这么来的。
-function invalidatePackages() { lastPackages = null; lastPackagesAt = 0; }
-globalThis.invalidatePackages = invalidatePackages; /* wb-export */
-
-async function loadPackages(force) {
-  if (!force && lastPackages) {
-    renderPackages(lastPackages, lastPkLimit);
-    const ageMin = Math.floor((Date.now() - lastPackagesAt) / 60000);
-    if (ageMin > 0) $('pkNote').textContent = lastPackages.accounts.length + ' 个账号 · ' + ageMin + ' 分钟前的数据，点「刷新」更新';
-    return;
-  }
-  $('pkSummary').innerHTML = '<div class="empty">查询中…（逐账号向上游实时查询）</div>';
-  $('pkDetail').innerHTML = '';
-  $('pkExpiry').innerHTML = '<div class="pk-expiry-empty">查询中…</div>';
-  try {
-    const [d, c] = await Promise.all([
-      api('packages'),
-      api('config').catch(() => null),
-    ]);
-    lastPackages = d;
-    lastPackagesAt = Date.now();
-    lastPkLimit = pkDetailLimit(c && c.config);
-    renderPackages(d, lastPkLimit);
-  } catch (e) {
-    $('pkSummary').innerHTML = '<div class="empty">读取失败：' + esc(e.message) + '</div>';
-    $('pkExpiry').innerHTML = '<div class="pk-expiry-empty">读取失败：' + esc(e.message) + '</div>';
-  }
-}
-globalThis.loadPackages = loadPackages; /* wb-export */
-
-// 「刷新」始终实时查：必须显式 force —— 直接 `onclick = loadPackages` 会把事件对象当真值传进去，恒等于强刷。
-if ($('btnPk')) $('btnPk').onclick = () => loadPackages(true);
-
-/* ══ 账号备注（服务端 state.json；账号池 / 用量两个视图共用 overview 里的值）══════
-   备注存在服务端（与分组同一条通路），换浏览器 / 清缓存都还在。
-   展示层只替换文本并挂 .rm-ghost 虚体，账号标识本身仍由服务端下发；
-   备注是纯管理信息，不参与选号 / 计费 / 鉴权。 */
-function remarksAll() {
-  if (remarksCache) return remarksCache;
-  try { remarksCache = JSON.parse(localStorage.getItem(LS_REMARKS)) || {}; }
-  catch (e) { remarksCache = {}; }
-  return remarksCache;
-}
-globalThis.remarksAll = remarksAll; /* wb-export */
-/* 本机旧备注自动上云：只跑一次。
-   备注改存服务端之后，老用户浏览器里那份（键是 uid 前 8 位）如果不管，第一次打开就
-   会「备注自己没了」——不报错、也没人会发现。这里在拿到第一份 overview（账号列表齐了）
-   后自动逐条 POST，全部成功才清本地键；部分失败保留原样，下次启动重试（同值覆盖幂等）。
-   账号列表还没加载时直接返回，免得把「查不到」当成「迁完了」。 */
-/* wb-state */ globalThis.remarkAutoMigrated = false;
-async function autoMigrateRemarks() {
-  if (remarkAutoMigrated) return;
-  const accs = (overviewData && overviewData.accounts) || [];
-  if (!accs.length) return;
-  remarkAutoMigrated = true;
-  let pending = [];
-  try { pending = remarkMigrateMap(remarksAll(), accs); } catch (e) { return; }
-  if (!pending.length) {
-    // 没有可迁移的：顺手把空键删掉，免得每次启动都解析一遍。
-    try { if (!Object.keys(remarksAll() || {}).length) localStorage.removeItem(LS_REMARKS); } catch (e) { /* 无所谓 */ }
-    return;
-  }
-  const { ok, bad } = await postRemarks(pending);
-  if (!bad.length) {
-    try { localStorage.removeItem(LS_REMARKS); } catch (e) { /* 删不掉就下次再传，幂等 */ }
-    remarksCache = {};
-  }
-  if (ok) {
-    toast('本机旧备注已自动上传到服务端（' + ok + ' 条）' +
-      (bad.length ? '，失败 ' + bad.length + ' 条' : ''), bad.length ? 'err' : 'ok');
-    await reloadRemarkViews();
-  }
-}
-globalThis.autoMigrateRemarks = autoMigrateRemarks; /* wb-export */
-// 账号记录（服务端 overview 快照里的一条），按完整 uid 精确匹配；查不到返回 null。
-function accountOf(uid) {
-  const u = String(uid == null ? '' : uid);
-  if (!u) return null;
-  return ((overviewData && overviewData.accounts) || []).find(s => String(s.uid || '') === u) || null;
-}
-globalThis.accountOf = accountOf; /* wb-export */
-// 服务端昵称；没有记录/昵称为空白返回空串。
-// 必须 trim：上游偶尔回 "   "，非空判断会放过它，界面上就变成一片空白。
-function nicknameOf(uid) {
-  const a = accountOf(uid);
-  const n = a && a.nickname != null ? String(a.nickname).trim() : '';
-  return n;
-}
-globalThis.nicknameOf = nicknameOf; /* wb-export */
-// 备注值取自服务端下发的 overviewData.accounts[].remark（完整 uid）。
-function remarkOf(uid) {
-  const a = accountOf(uid);
-  return a ? String(a.remark || '') : '';
-}
-globalThis.remarkOf = remarkOf; /* wb-export */
-/* nameHtml 必须是已转义的 HTML。回落链「备注 → 服务端昵称 → 调用点自己拼的兜底」：
-   显示名的判定必须收在这里。此前没备注时原样返回 nameHtml，而三十多个调用点各自拼的
-   兜底值不同（uid8 / uid12 / 昵称/未命名 / 昵称||uid），同一个账号在五个页面能显示成
-   五种样子，运维对不上号。昵称为空（上游没给 / 快照里没这个号）时才用调用点的值，
-   行为与改动前一致。 */
-function remarkName(uid, nameHtml) {
-  const r = remarkOf(uid);
-  if (r) return esc(r) + '<span class="rm-ghost">' + nameHtml + '</span>';
-  const nick = nicknameOf(uid);
-  return nick ? esc(nick) : nameHtml;
-}
-globalThis.remarkName = remarkName; /* wb-export */
-/* 纯文本上下文（title / toast / confirm / option / textContent）不能塞 HTML */
-function remarkText(uid, name) {
-  const r = remarkOf(uid);
-  if (r) return r + ' ' + name;
-  const nick = nicknameOf(uid);
-  return nick || name;
-}
-globalThis.remarkText = remarkText; /* wb-export */
-/* 只有一列账号标识、没有独立 uid 列的表（用量按账号 / 配额扫描 / 模型限流明细）用这个：
-   昵称顶掉 uid 之后就定位不到是哪个号，所以没备注时输出「昵称 + 浅色 uid」两样都留。
-   有备注时与 remarkName 完全一致（备注 + 原标识虚体）。 */
-function remarkNameWithUID(uid, uidHtml) {
-  const r = remarkOf(uid);
-  if (r) return esc(r) + '<span class="rm-ghost">' + uidHtml + '</span>';
-  const nick = nicknameOf(uid);
-  return nick ? esc(nick) + '<span class="rm-ghost">' + uidHtml + '</span>' : uidHtml;
-}
-globalThis.remarkNameWithUID = remarkNameWithUID; /* wb-export */
-/* C 类：只拿得到「昵称(uid8)」标签，按 uid 前 8 位反查；前缀撞车或查不到就原样返回。
-   shown 可覆盖展示文本（请求记录表格只显示剥掉括号的昵称，但仍按完整标签反查）。 */
-function remarkLabel(acctLabel, shown) {
-  const label = String(acctLabel == null ? '' : acctLabel);
-  const out = shown == null ? label : String(shown);
-  const m = /^(.*)\(([^()]*)\)$/.exec(label);
-  if (!m || !m[2] || m[2].length > 8) return out;
-  const hits = ((overviewData && overviewData.accounts) || []).filter(s => String(s.uid || '').slice(0, 8) === m[2]);
-  if (hits.length !== 1) return out;
-  const r = remarkOf(hits[0].uid);
-  return r ? r + ' ' + out : out;
-}
-globalThis.remarkLabel = remarkLabel; /* wb-export */
-/* C006：日志行是「昵称(uid8)」自由文本，只按已知标签做精确子串替换（不用正则） */
-function remarkSysLog(text) {
-  let t = String(text == null ? '' : text);
-  for (const s of (overviewData && overviewData.accounts) || []) {
-    const nick = String(s.nickname || '').trim();
-    if (!nick || !s.remark) continue;
-    const label = nick + '(' + String(s.uid || '').slice(0, 8) + ')';
-    t = t.split(label).join(remarkOf(s.uid) + ' ' + label);
-  }
-  return t;
-}
-globalThis.remarkSysLog = remarkSysLog; /* wb-export */
-/* 旧版本机备注迁移：本地键是 uid 前 8 位，服务端按完整 uid 存。把前缀映射回池内
-   账号；前缀撞车（多个账号同前缀）或池里没有的，跳过不猜——宁可漏也不写到错的号上。 */
-function remarkMigrateMap(local, accounts) {
-  const byPrefix = {};
-  for (const s of accounts || []) {
-    const p = String(s.uid || '').slice(0, 8);
-    if (p) (byPrefix[p] = byPrefix[p] || []).push(s.uid);
-  }
-  const out = [];
-  for (const k of Object.keys(local || {})) {
-    const v = String(local[k] || '').trim();
-    const hits = byPrefix[k] || [];
-    if (v && hits.length === 1) out.push([hits[0], v]);
-  }
-  return out;
-}
-globalThis.remarkMigrateMap = remarkMigrateMap; /* wb-export */
-
-/* 编辑器的行来自 overview 缓存（账号池加载过就有）。只列池内账号——账号移出池后
-   服务端不再下发它，本机也没有真值可改。 */
-function remarkFormRows() {
-  return ((overviewData && overviewData.accounts) || [])
-    .filter(s => s.uid)
-    .map(s => ({ uid: s.uid, who: s.nickname || s.uid, group: s.group || '', remark: s.remark || '' }));
-}
-globalThis.remarkFormRows = remarkFormRows; /* wb-export */
-
-/* 备注 / 分组的原始值（保存时只提交真正改动过的行，避免「保存」顺手把几十个账号
-   各打一次接口）。 */
-/* wb-state */ globalThis.remarkOrig = {};
-/* onlyUID 非空时只渲染该账号一行（账号池行内「备注」按钮走这条），避免为改一个号
-   在几十行里翻找。 */
-function renderRemarkBody(onlyUID) {
-  const box = $('remarkBody');
-  if (!box) return;
-  let rows = remarkFormRows();
-  if (onlyUID) rows = rows.filter(r => r.uid === onlyUID);
-  remarkOrig = {};
-  rows.forEach(r => { remarkOrig[r.uid] = { remark: r.remark, group: r.group }; });
-  // 旧版本机备注（uid 前 8 位）只在用户点按钮后逐条上传，不自动写服务端。
-  const pending = remarkMigrateMap(remarksAll(), (overviewData && overviewData.accounts) || []);
-  box.innerHTML = (rows.length
-    ? rows.map(r => '<div class="rm-row"><span class="rm-who" title="' + esc(r.who) + '">' + esc(r.who) + '</span>' +
-        '<input type="text" data-uid="' + esc(r.uid) + '" value="' + esc(r.remark) + '" placeholder="备注（留空即清除）" maxlength="24">' +
-        '<input type="text" data-guid="' + esc(r.uid) + '" value="' + esc(r.group) + '" placeholder="分组（留空即未分组）" maxlength="24">' +
-        '</div>').join('')
-    : '<div class="empty">暂无账号：先在「账号池」加载一次账号列表。</div>') +
-    (pending.length
-      ? '<div class="rm-row"><span class="rm-who">本机旧备注</span>' +
-        '<button class="xs" data-rmigrate="1" type="button">把 ' + pending.length + ' 条本机旧备注上传到服务端</button></div>'
-      : '');
-  const mb = box.querySelector('[data-rmigrate]');
-  if (mb) mb.onclick = migrateLocalRemarks;
-}
-globalThis.renderRemarkBody = renderRemarkBody; /* wb-export */
-function openRemarks(onlyUID) {
-  renderRemarkBody(typeof onlyUID === 'string' ? onlyUID : '');
-  if ($('remarkVeil')) $('remarkVeil').classList.add('on');
-}
-globalThis.openRemarks = openRemarks; /* wb-export */
-function closeRemarks() { if ($('remarkVeil')) $('remarkVeil').classList.remove('on'); }
-globalThis.closeRemarks = closeRemarks; /* wb-export */
-/* 保存后重拉 overview（备注/分组都在它里面），用量视图再按新数据重渲染。 */
-async function reloadRemarkViews() {
-  try { await loadOverview(true); } catch (e) { /* 拉取失败保持旧画面，保存结果由 toast 报 */ }
-  if (view === 'usage' && usageData) renderUsage(usageData);
-}
-globalThis.reloadRemarkViews = reloadRemarkViews; /* wb-export */
-async function postRemarks(pairs) {
-  let ok = 0;
-  const bad = [];
-  for (const [uid, remark] of pairs) {
-    try { await api('accounts/' + encodeURIComponent(uid) + '/remark', { method: 'POST', body: JSON.stringify({ remark }) }); ok++; }
-    catch (e) { bad.push(remarkText(uid, uid.slice(0, 8)) + '：' + e.message); }
-  }
-  return { ok, bad };
-}
-globalThis.postRemarks = postRemarks; /* wb-export */
-async function migrateLocalRemarks() {
-  const pending = remarkMigrateMap(remarksAll(), (overviewData && overviewData.accounts) || []);
-  if (!pending.length) return;
-  const { ok, bad } = await postRemarks(pending);
-  // 全部成功才清本地键；部分失败保留，重试只会覆盖同值，无副作用。
-  if (!bad.length) {
-    try { localStorage.removeItem(LS_REMARKS); } catch (e) { /* 删不掉就下次再传，幂等 */ }
-    remarksCache = {};
-  }
-  await reloadRemarkViews();
-  renderRemarkBody('');
-  toast(bad.length
-    ? '本机备注已上传 ' + ok + ' 条，失败 ' + bad.length + ' 条（' + bad[0] + '）'
-    : '本机备注已全部上传到服务端（' + ok + ' 条）', bad.length ? 'err' : 'ok');
-}
-globalThis.migrateLocalRemarks = migrateLocalRemarks; /* wb-export */
-async function saveRemarkForm() {
-  // 备注与分组都是服务端字段：只提交真正改动过的行，其余账号不发请求。
-  const changed = [];
-  document.querySelectorAll('#remarkBody input[data-uid]').forEach(inp => {
-    const uid = inp.getAttribute('data-uid'), v = inp.value.trim();
-    if (((remarkOrig[uid] || {}).remark || '') !== v) changed.push([uid, 'remark', { remark: v }]);
-  });
-  document.querySelectorAll('#remarkBody input[data-guid]').forEach(inp => {
-    const uid = inp.getAttribute('data-guid'), v = inp.value.trim();
-    if (((remarkOrig[uid] || {}).group || '') !== v) changed.push([uid, 'group', { group: v }]);
-  });
-  closeRemarks();
-  let ok = 0;
-  const bad = [];
-  for (const [uid, kind, body] of changed) {
-    try { await api('accounts/' + encodeURIComponent(uid) + '/' + kind, { method: 'POST', body: JSON.stringify(body) }); ok++; }
-    catch (e) { bad.push(remarkText(uid, uid.slice(0, 8)) + '：' + e.message); }
-  }
-  await reloadRemarkViews();
-  if (!changed.length) { toast('没有改动'); return; }
-  const head = bad.length
-    ? '已更新 ' + ok + ' 项，失败 ' + bad.length + ' 项（' + bad[0] + '）'
-    : '已更新 ' + ok + ' 项';
-  toast(head, bad.length ? 'err' : 'ok');
-}
-globalThis.saveRemarkForm = saveRemarkForm; /* wb-export */
-if ($('btnRemarks')) $('btnRemarks').onclick = () => openRemarks('');
-if ($('btnRemarkClose')) $('btnRemarkClose').onclick = closeRemarks;
-if ($('btnRemarkClear')) $('btnRemarkClear').onclick = async () => {
-  const rows = ((overviewData && overviewData.accounts) || []).filter(s => s.uid && s.remark);
-  if (!rows.length) { toast('当前没有备注可清空'); return; }
-  const names = rows.slice(0, 5).map(s => remarkText(s.uid, s.nickname || String(s.uid).slice(0, 8))).join('、');
-  if (!confirm('将清空服务端 ' + rows.length + ' 个账号的备注：' + names +
-    (rows.length > 5 ? ' 等' : '') + '。确认？')) return;
-  const { ok, bad } = await postRemarks(rows.map(s => [s.uid, '']));
-  await reloadRemarkViews();
-  renderRemarkBody('');
-  toast(bad.length
-    ? '已清空 ' + ok + ' 个，失败 ' + bad.length + ' 个（' + bad[0] + '）'
-    : '已清空 ' + ok + ' 个账号的备注', bad.length ? 'err' : 'ok');
-};
-if ($('btnRemarkSave')) $('btnRemarkSave').onclick = saveRemarkForm;
-
-/* 账号身份色板（8 槽）。槽位 0 = var(--accent)（**主题主色**，浅色主题下
-   自动跟随；刻意保留，因为它承载的是"第一条线=当前主题强调色"的既有语义，
-   不是与状态语义撞车），槽位 1~7 走 CSS 变量 --bh-1..--bh-7，两套主题各一份。
-
-   ── 各槽色相与选它的理由（色相为实测值） ──────────────────────────
-   槽0 227°  var(--accent)   主题主色，非新增取舍
-   槽1  58°  黄                语义色的 38°(warn) 与 154°(ok) 之间唯一能放的点
-   槽2  96°  黄绿              离三语义色都远（≥46°），最"安全"的槽位
-   槽3 135°  绿                在 warn/ok 之间的另一侧，与 58° 相距 77°
-   槽4 191°  青                冷色区，与 accent(227°) 相距 36°
-   槽5 247°  蓝紫              与 accent 相距 19°，靠明度/饱和度区分（见下）
-   槽6 295°  品红              远离所有语义色（≥66°）
-   槽7 343°  玫红              与 bad(2.6°) 相距 20°，靠低饱和暖粉区分
-   相邻间距：77/40/42/42/42/42/40 度（槽1→槽7 内部链），最小 40°。
-
-   ── 为何避开语义色 ────────────────────────────────────────────────
-   绿/红/黄已被状态语义占用（--ok 可用 / --bad 失败 / --warn 限流告警）。
-   账号身份色若与它们同色相，同一颜色就有两个互斥含义（"某账号" vs "状态"），
-   读者必然误读 —— 这是 §十一"一个视觉通道只承载一种含义"的直接推论。
-   故 1~7 槽都把色相放在距 warn/ok/bad 至少 20° 的位置（浅色主题下
-   warn 37°、ok 155°、bad 3°，均已核验）。
-
-   ⚠️ 这里有一个**已实测的取舍**，勿轻改：要求「8 色 + 相邻相差距 ≥40° +
-   同时避开 全部 4 个语义色(含 accent) ±20°」三者**数学上不可同时成立** ——
-   4 个禁区共占 160°，而 8 槽相邻 ≥40° 需要 320° 的弧，160+320 > 360。
-   穷举求解证实：若同时避开 accent，最大可实现的相邻最小间距只有 38.5°。
-   因此本色板选择：**槽位 0 复用 accent（不视为撞车）**，1~7 槽避开 warn/ok/bad
-   且相邻间距 ≥40°。槽 5(247°) 与 accent 相距仅 19° 是这一取舍的唯一代价 ——
-   它靠**明显不同的明度/饱和度**（accent 是高饱和靛蓝、槽5 是亮紫）来区分，
-   这是 20° 色相判据之外的第二条判据，符合任务"或明度/饱和度明显不同"的允许。
-
-   ── 两套主题（硬编码 hex 必须两套，见 index.html） ────────────────
-   对比度实测（深底 #14171f / 浅底 #ffffff，WCAG 对比度）：
-     槽1 13.3/4.6  槽2 14.1/4.5  槽3 13.5/4.5  槽4 11.8/4.5
-     槽5  6.4/11.8 槽6  7.1/5.9  槽7  6.7/6.4   槽0(var(--accent)) 4.9/5.4
-   全部达到非文本对比度 3:1 的要求，且多数 ≥4.5:1。 */
-const BH_COLORS = [
-  'var(--accent)', 'var(--bh-1)', 'var(--bh-2)', 'var(--bh-3)',
-  'var(--bh-4)', 'var(--bh-5)', 'var(--bh-6)', 'var(--bh-7)',
-];
-globalThis.BH_COLORS = BH_COLORS; /* wb-export */
+import { $, BH_COLORS, acctStateOf, api, bhColorOf, bhIsDead, disabledKind, esc } from './core.js';
+import { remarkName, remarkText } from './remarks.js';
+import { drawPointMarker, fmtNum, lineWidthFor, measureWidth, realmLabel, shouldMarkPoints, smoothPath } from './charts.js';
 /* 域元数据：cn = 国内（CodeBuddy），global = 国际（WorkBuddy）。
    两域的积分不同源、不可互换（连上游 base 与模型目录都不同），
    因此**跨域求和语义不成立** —— 余额趋势与模型页都必须分域展示，
    不做"国内 + 国际"的全局总计。 */
-const BH_REALMS = [
+export const BH_REALMS = [
   { key: 'cn', label: '国内' },
   { key: 'global', label: '国际' },
 ];
-globalThis.BH_REALMS = BH_REALMS; /* wb-export */
 /* bhRealm 当前选中的域。null = 尚未初始化（首次加载时按数据自动选一个非空域）。 */
-/* wb-state */ globalThis.bhRealm = null;
+export let bhRealm = null;
 /* realmOf 归一化账号域：空/未知归入 'other'（不静默丢弃，让它可见）。 */
-function realmOf(s) {
+export function realmOf(s) {
   const r = (s && s.realm) || '';
   return r === 'cn' || r === 'global' ? r : 'other';
 }
-globalThis.realmOf = realmOf; /* wb-export */
 /* pickRealm 选择默认域：优先记住的选择，其次第一个有数据的已知域。 */
-function pickRealm(rows) {
+export function pickRealm(rows) {
   const have = {};
   rows.forEach(s => { have[realmOf(s)] = true; });
   const remembered = (function () {
@@ -448,16 +33,14 @@ function pickRealm(rows) {
   if (first) return first.key;
   return have.other ? 'other' : (BH_REALMS[0] && BH_REALMS[0].key) || 'cn';
 }
-globalThis.pickRealm = pickRealm; /* wb-export */
 /* filterRealm 取当前域的账号行。 */
-function filterRealm(rows, realm) {
+export function filterRealm(rows, realm) {
   return rows.filter(s => realmOf(s) === realm);
 }
-globalThis.filterRealm = filterRealm; /* wb-export */
 /* renderBalanceChart 画多账号余额折线。
    x 轴按**真实时间比例**排布（30 分钟等间隔），而非数据序号等距——
    因为"什么时候到账/掉分"本身就是这张图要回答的问题。 */
-function renderBalanceChart(series) {
+export function renderBalanceChart(series) {
   const host = $('bhChart');
   const rows = (series || []).filter(s => (s.points || []).length >= 1);
   if (!rows.length) {
@@ -603,12 +186,11 @@ function renderBalanceChart(series) {
       '<span class="lg-name" title="' + esc(remarkText(s.uid, nm)) + '">' + remarkName(s.uid, esc(nm)) + '</span>';
   }).join(' ');
 }
-globalThis.renderBalanceChart = renderBalanceChart; /* wb-export */
 /* renderDailyBars 画「每日变化」分组柱状图：x = 日期，每账号一根。
    与余额折线的区别：折线看"水位随时间"，这里看"每天的净变化量"（涨跌方向 + 幅度）。
    不完整日（今日 / 服务中途启用那天）用低透明度 + 虚线描边标出 —— 否则
    「今天只涨了一点」会被误读成「今天赚得少」，其实是当天还没采完。 */
-function renderDailyBars(series) {
+export function renderDailyBars(series) {
   const host = $('bhDaily');
   if (!host) return;
   // 收集所有日期（并集，升序）
@@ -762,16 +344,14 @@ function renderDailyBars(series) {
     series.map((s, i) => (i + 1) + '. ' + remarkName(s.uid, esc(s.name || s.uid.slice(0, 8)))).join('　') +
     '</span>';
 }
-globalThis.renderDailyBars = renderDailyBars; /* wb-export */
 /* 取某账号的「今日/昨日」变化（用于表格列）。 */
-function dayChangeOf(s, which) {
+export function dayChangeOf(s, which) {
   const d = s.daily || [];
   if (!d.length) return null;
   if (which === 'today') return d[d.length - 1];
   return d.length >= 2 ? d[d.length - 2] : null;
 }
-globalThis.dayChangeOf = dayChangeOf; /* wb-export */
-function fmtChange(v, full) {
+export function fmtChange(v, full) {
   if (v === null || v === undefined) return '—';
   const txt = (v > 0 ? '+' : '') + fmtNum(v);
   const color = v > 0 ? 'var(--ok)' : v < 0 ? 'var(--bad)' : 'inherit';
@@ -779,7 +359,6 @@ function fmtChange(v, full) {
   return '<span style="color:' + color + (full ? '' : '; opacity:.6') + '"' +
     (full ? '' : ' title="该日采样不完整（当天未结束或中途启用），不宜与完整日直接比较"') + '>' + txt + '</span>';
 }
-globalThis.fmtChange = fmtChange; /* wb-export */
 /* monthFlowOf 取某账号**当月**的消耗/到账合计，以及这份合计是否覆盖了整月。
    返回 { consumed, gained, covered, firstDay, today }：
      - consumed/gained：本月已发生部分的下界估计（口径同 Daily，相邻采样差值累加）；
@@ -791,7 +370,7 @@ globalThis.fmtChange = fmtChange; /* wb-export */
    折叠时已把当日流量写在点上（Point.Consumed/Gained），但 30 天窗口以外的
    日仍受 dayKeep 约束，且 balance_history 的 days 被钳在 30（panel.go）。
    超出窗口的月份这里拿不到数据，故只算本月、且显式标注覆盖范围。 */
-function monthFlowOf(s, now) {
+export function monthFlowOf(s, now) {
   const d = s.daily || [];
   const today = new Date(now || Date.now());
   const ym = today.getFullYear() + '-' + String(today.getMonth() + 1).padStart(2, '0');
@@ -812,7 +391,6 @@ function monthFlowOf(s, now) {
     days: n,
   };
 }
-globalThis.monthFlowOf = monthFlowOf; /* wb-export */
 /* fmtFlow 渲染「消耗/到账」这类恒非负的流量值。
    与 fmtChange 的区别：这些量不表示方向（消耗恒 >=0），故不用涨跌色，
    用中性色 + 弱化不完整日。0 显示为 "–"（无变化比 "0" 更易扫读）。 */
@@ -823,7 +401,7 @@ globalThis.monthFlowOf = monthFlowOf; /* wb-export */
    两者都是一条横线，12px 下仅差 6px 宽，扫视时无法区分（用户看到「今日消耗 –」
    以为是"没数据"，实际是当天消耗 0）。故：零值显式写 0（灰化），无数据才「—」。
    dim=true 表示该数口径受限（不完整日 / 本月未覆盖整月），淡化 + title 说明。 */
-function fmtFlow(v, dim, dimTitle) {
+export function fmtFlow(v, dim, dimTitle) {
   if (v === null || v === undefined) return '<span class="fl-na">—</span>';
   const n = Number(v);
   if (!n) {
@@ -834,13 +412,12 @@ function fmtFlow(v, dim, dimTitle) {
     (dim ? ' title="' + esc(dimTitle || "该区间采样不完整，为下界估计") + '"' : '') + '>' +
     fmtNum(n) + '</span>';
 }
-globalThis.fmtFlow = fmtFlow; /* wb-export */
 /* fmtFlowCell 把「今日 / 本月」两行合成一个单元格（方案 A：不增列）。
    上行 = 今日（完整度口径同「今日」列），下行 = 本月。
    本月行有两种受限情形，都必须标注而不是静默给数字：
      - 窗口未覆盖整月（monthFlowOf().covered === false）→ 淡化 + 说明起算日；
      - bhWindow 选了「近 24 小时」→ 本月合计几乎等于今日，等于没意义，直接说明。 */
-function fmtFlowCell(today, month, key, winDays) {
+export function fmtFlowCell(today, month, key, winDays) {
   const t = fmtFlow(today && today[key], !!today && !today.full,
     '该日采样不完整（当天未结束或中途启用），消耗/到账均为下界估计');
   let m;
@@ -859,15 +436,13 @@ function fmtFlowCell(today, month, key, winDays) {
     '<span class="fl-row">' + t + '</span>' +
     '<span class="fl-row fl-sub">' + m + '</span></td>';
 }
-globalThis.fmtFlowCell = fmtFlowCell; /* wb-export */
-function bhCard(k, v, tone) {
+export function bhCard(k, v, tone) {
   return '<div class="st"><span class="k">' + esc(k) + '</span><span class="v' +
     (tone ? ' ' + tone : '') + '">' + esc(v) + '</span></div>';
 }
-globalThis.bhCard = bhCard; /* wb-export */
 /* renderRealmSeg 画域切换分段控件。只列出**有数据的域**（避免点了空白页），
    并在按钮上标明账号数，让"这个域有几个号"一眼可见。 */
-function renderRealmSeg(all) {
+export function renderRealmSeg(all) {
   const seg = $('bhRealmSeg');
   if (!seg) return;
   const count = {};
@@ -886,14 +461,13 @@ function renderRealmSeg(all) {
     };
   });
 }
-globalThis.renderRealmSeg = renderRealmSeg; /* wb-export */
 /* renderBalanceFoot 画「按账号」表的合计行（**域内小计**）。
    口径纪律（§十：不得产出语义错误的数）：
      - 当前 / 净变化 / 今日 / 昨日 / 采样点 —— 可加，给出合计；
      - 最低 / 最高 —— **不可加**！各账号的低谷/高峰不在同一时刻，
        Σ最低 没有任何物理含义（会得出一个从未存在过的水位），故填 "—"。
    不做跨域总计：cn 与 global 的积分不同源、不可互换（见 BH_REALMS）。 */
-function renderBalanceFoot(rows, now, winDays) {
+export function renderBalanceFoot(rows, now, winDays) {
   const host = $('bhAccFoot');
   if (!host) return;
   if (!rows.length) { host.innerHTML = ''; return; }
@@ -955,8 +529,7 @@ function renderBalanceFoot(rows, now, winDays) {
     '<td class="num">' + fmtNum(pts) + '</td>' +
     '</tr>';
 }
-globalThis.renderBalanceFoot = renderBalanceFoot; /* wb-export */
-async function loadBalance() {
+export async function loadBalance() {
   const host = $('bhChart');
   const days = Number(($('bhWindow') || {}).value || 30);
   try {
@@ -1044,7 +617,6 @@ async function loadBalance() {
     if (host) host.innerHTML = '<div class="us-empty">读取余额趋势失败：' + esc(e.message) + '</div>';
   }
 }
-globalThis.loadBalance = loadBalance; /* wb-export */
 /* 窗口选择与「刷新」自己没有事件：切换视图才会重跑 loadBalance，
    改了窗口或点刷新都没反应，控件形同摆设（issue #186）。 */
 if ($('bhWindow')) $('bhWindow').onchange = loadBalance;

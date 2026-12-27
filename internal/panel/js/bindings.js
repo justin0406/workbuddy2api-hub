@@ -1,9 +1,10 @@
 /* bindings.js — 模型限流映射的 DOM 事件绑定（独立成模块避免与渲染逻辑混杂）
  *
- * 拆自 internal/panel/app.js。模块之间通过共享运行时命名空间（globalThis）协作，
- * 入口 app.js 按原文件顺序 import 本模块，保证初始化顺序与原单文件一致。
- * 共享状态声明写作 globalThis.X = ...（测试用的合并源码会还原为 let X = ...）。
+ * 拆自 internal/panel/app.js。模块之间用显式 import/export 协作（依赖来自 `./模块.js`）；
+ * 共享状态是各模块导出的 `export let`，入口 app.js 按顺序 import 各模块完成加载。
  */
+import { $, api, toast } from './core.js';
+import { applyMrlSuggestion, applyMrlView, deleteMrlLimit, loadModelLimits, mrlExpanded, mrlExport, mrlKey, mrlManualOnly, mrlRowOf, mrlRows, mrlShowAll, mrlTightOnly, openMrlDlg, previewMrlLimit, renderMrlDraftPreview, renderMrlRows, resetMrlPolicy, saveMrlLimit, setMrlManualOnly, setMrlQ, setMrlRealm, setMrlTightOnly, syncMrlChainHint, syncMrlDlgLinked } from './modellimits.js';
 /* ── 事件绑定 ─────────────────────────────────────────────────────── */
 $('btnMrlRefresh').addEventListener('click', () => loadModelLimits(false));
 $('btnMrlNew').addEventListener('click', () => openMrlDlg(null));
@@ -112,23 +113,23 @@ $('mrlOrder').addEventListener('change', async e => {
 });
 
 $('mrlRealm').addEventListener('change', e => {
-  mrlRealm = String(e.target.value || 'all');
+  setMrlRealm(String(e.target.value || 'all'));
   renderMrlRows();
 });
 
 $('mrlQ').addEventListener('input', e => {
-  mrlQ = String(e.target.value || '');
+  setMrlQ(String(e.target.value || ''));
   renderMrlRows();
 });
 
 $('mrlTight').addEventListener('change', e => {
-  mrlTightOnly = !!e.target.checked;
+  setMrlTightOnly(!!e.target.checked);
   $('mrlTightLbl').classList.toggle('on', mrlTightOnly);
   renderMrlRows();
 });
 
 $('mrlManual').addEventListener('change', e => {
-  mrlManualOnly = !!e.target.checked;
+  setMrlManualOnly(!!e.target.checked);
   $('mrlManualLbl').classList.toggle('on', mrlManualOnly);
   renderMrlRows();
 });

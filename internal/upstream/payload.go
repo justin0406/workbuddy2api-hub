@@ -148,6 +148,14 @@ func prepareBodyOptConsole(src []byte, sanitize, brandGlobal bool, efforts map[s
 	if err := json.Unmarshal(src, &obj); err != nil {
 		return src, "", ""
 	}
+	return prepareBodyObjConsole(obj, src, sanitize, brandGlobal, efforts, defaultEfforts, maxOut, realm, policy, cacheUID, cacheConversation, injectCache, keepRounds, convReqID, traceID, cliVersion, consoleSystem, promptTransform)
+}
+
+// prepareBodyObjConsole 是 prepareBodyOptConsole 的「对象已解析」版本（WB-23）：
+// handler 的 bodyView 已为入站 body 建好 map 时直接移交所有权（本函数会就地改写
+// obj，调用方不得再使用同一 map），省掉 prepareBody 内的整树 Unmarshal。
+// 语义与字节入口逐字节一致（同一套改写顺序与唯一一次 Marshal）。
+func prepareBodyObjConsole(obj map[string]any, src []byte, sanitize, brandGlobal bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64, realm string, policy *EffortPolicy, cacheUID, cacheConversation string, injectCache bool, keepRounds int, convReqID, traceID, cliVersion string, consoleSystem bool, promptTransform func(map[string]any)) ([]byte, string, string) {
 	// 系统提示词改写（WB-03）：custom/append/首条非 system 兜底并入本次唯一一次
 	// map 解析，排在所有既有归一化之前——与旧实现「handler 先改写整树、prepareBody
 	// 再整树解析」的先后顺序一致，出站语义等价。nil = 不改写（续写/测试默认）。

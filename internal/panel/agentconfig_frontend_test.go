@@ -77,7 +77,7 @@ func TestAgentConfigFrontendWiring(t *testing.T) {
 	if !ok {
 		t.Fatal("找不到 go() 函数体")
 	}
-	if !strings.Contains(goBody, "if (v === 'agents') loadAgentConfig();") {
+	if !strings.Contains(goBody, "if (v === 'agents') viewHooks.loadAgentConfig();") {
 		t.Errorf("go() 没有分发到 loadAgentConfig")
 	}
 

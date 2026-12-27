@@ -496,13 +496,16 @@ const escStart = src.indexOf('function esc(');
 const escEnd = src.indexOf('function ago(');
 const fmtStart = src.indexOf('function fmtTok(');
 const fmtEnd = src.indexOf('function usStat(');
+const implStart = src.indexOf('function formatTokensBy');
+const implEnd = src.indexOf('function formatTokenCount');
+if (implStart < 0 || implEnd < 0) throw new Error('formatter impl not found');
 const reqStart = src.indexOf('function requestLogText');
 const reqEnd = src.indexOf('function fmtBytes');
 if ([escStart, escEnd, fmtStart, fmtEnd, reqStart, reqEnd].some(v => v < 0)) throw new Error('request log helpers not found');
 const ctx = { Date, Number, String, Math, RegExp, isNaN, remarkLabel: s => (s || '—') };
 vm.createContext(ctx);
 vm.runInContext("'use strict';\n" +
-  src.slice(escStart, escEnd) + src.slice(fmtStart, fmtEnd) + src.slice(reqStart, reqEnd) +
+  src.slice(escStart, escEnd) + src.slice(implStart, implEnd) + src.slice(fmtStart, fmtEnd) + src.slice(reqStart, reqEnd) +
   '\nthis.requestLogText=requestLogText;',
   ctx
 );
@@ -551,6 +554,7 @@ if (start < 0 || end < 0) throw new Error('request csv helpers not found');
 const ctx = { Date, Number, String, Math, RegExp, isNaN };
 vm.createContext(ctx);
 vm.runInContext("'use strict';\n" + src.slice(start, end) +
+  '\nfunction outcomeLabel(o){ return ({success:"成功",http_error:"HTTP 错误",stream_error:"流错误",interrupted:"中断"})[o] || ""; }' +
   '\nthis.reqCsvText=reqCsvText;', ctx);
 const time = new Date(2026, 8, 28, 14, 5, 6).toISOString();
 const rows = [
@@ -840,7 +844,10 @@ const escStart = src.indexOf('function esc(');
 const escEnd = src.indexOf('function ago(');
 const fmtStart = src.indexOf('function fmtTok(');
 const fmtEnd = src.indexOf('function usStat(');
-if ([start, end, escStart, escEnd, fmtStart, fmtEnd].some(v => v < 0)) throw new Error('usage chart helpers not found');
+const implStart = src.indexOf('function formatTokensBy');
+const implEnd = src.indexOf('function formatTokenCount');
+if (implStart < 0 || implEnd < 0) throw new Error('formatter impl not found');
+if ([start, end, escStart, escEnd, fmtStart, fmtEnd, implStart, implEnd].some(v => v < 0)) throw new Error('usage chart helpers not found');
 const host = { innerHTML: '', textContent: '' };
 const ctx = {
   Date, Number, String, Math, RegExp, isNaN, Set, Array, Object, Infinity,
@@ -848,7 +855,7 @@ const ctx = {
   $: () => host,
 };
 vm.createContext(ctx);
-vm.runInContext("'use strict';\n" + src.slice(escStart, escEnd) + src.slice(fmtStart, fmtEnd) + src.slice(start, end) +
+vm.runInContext("'use strict';\n" + src.slice(escStart, escEnd) + src.slice(implStart, implEnd) + src.slice(fmtStart, fmtEnd) + src.slice(start, end) +
   '\nthis.renderUsageChart=renderUsageChart;', ctx);
 const series = [
   { t: '2026-09-30T09', scope: 'hour', prompt_tokens: 35, completion_tokens: 16, total_tokens: 51, requests: 1 },
@@ -2068,7 +2075,7 @@ func TestAppJSExpirySnapshot(t *testing.T) {
 const vm = require('vm');
 const src = fs.readFileSync(process.argv[2], 'utf8');
 const start = src.indexOf('function expCSTDate');
-const end = src.indexOf('let lastPackages');
+const end = src.indexOf("bindGroupToggle('expBody');", start);
 if (start < 0 || end < 0 || end < start) throw new Error('expiry snapshot region not found');
 const els = {};
 const ctx = {

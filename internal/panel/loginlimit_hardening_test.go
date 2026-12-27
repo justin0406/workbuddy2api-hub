@@ -70,3 +70,77 @@ func TestLoginLimiterEntriesHardCap(t *testing.T) {
 		t.Fatalf("分桶表必须被硬上限封住（%d），实际 %d", loginMaxEntries, got)
 	}
 }
+
+// trimLocked：一次排序完成淘汰（原 O(n²)），且语义不变——
+// 未封禁的最久未交互先删；全在封禁中才动封禁中最旧的；封禁中的桶优先保留。
+func TestLoginLimiterTrimEvictsOldestUnblockedFirst(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	target := loginMaxEntries * 7 / 8
+	mk := func() *loginLimiter {
+		l := newLoginLimiter()
+		l.now = func() time.Time { return now }
+		return l
+	}
+
+	// 1) 混合表：最旧的 500 条在封禁中，其余未封禁；应只淘汰未封禁中最旧的一批。
+	l := mk()
+	total := loginMaxEntries + 10
+	for i := 0; i < total; i++ {
+		e := &loginFail{lastSeen: now.Add(-time.Duration(i) * time.Second), windowStart: now, blockDur: loginBaseBlock}
+		if i < 500 {
+			e.blockedUntil = now.Add(time.Hour)
+		}
+		l.entries[fmt.Sprintf("10.%d.%d.%d", (i>>16)&255, (i>>8)&255, i&255)] = e
+	}
+	l.trimLocked(now)
+	if got := len(l.entries); got != target {
+		t.Fatalf("trim 后应留 %d 条，实际 %d", target, got)
+	}
+	for i := 0; i < 500; i++ {
+		if _, ok := l.entries[fmt.Sprintf("10.%d.%d.%d", 0, (i>>8)&255, i&255)]; !ok {
+			t.Fatalf("封禁中的桶 #%d 被误删（应优先淘汰未封禁桶）", i)
+		}
+	}
+	// 未封禁中还有比被封禁桶更旧的被删掉；剩下的未封禁条目的 lastSeen 必须都不早于已删条目。
+	var minKept, maxEvicted time.Time
+	for _, e := range l.entries {
+		if now.Before(e.blockedUntil) {
+			continue
+		}
+		if minKept.IsZero() || e.lastSeen.Before(minKept) {
+			minKept = e.lastSeen
+		}
+	}
+	for i := 0; i < total; i++ {
+		ip := fmt.Sprintf("10.%d.%d.%d", (i>>16)&255, (i>>8)&255, i&255)
+		if _, ok := l.entries[ip]; ok {
+			continue
+		}
+		ls := now.Add(-time.Duration(i) * time.Second)
+		if maxEvicted.IsZero() || ls.After(maxEvicted) {
+			maxEvicted = ls
+		}
+	}
+	if !maxEvicted.Before(minKept) {
+		t.Fatalf("淘汰顺序应严格按 lastSeen 从旧到新（maxEvicted=%v minKept=%v）", maxEvicted, minKept)
+	}
+
+	// 2) 全封禁表：只能淘汰封禁中最旧的，保留最新 target 条。
+	l2 := mk()
+	for i := 0; i < total; i++ {
+		l2.entries[fmt.Sprintf("10.1.%d.%d", (i>>8)&255, i&255)] = &loginFail{
+			lastSeen: now.Add(-time.Duration(i) * time.Second), windowStart: now,
+			blockDur: loginBaseBlock, blockedUntil: now.Add(time.Hour),
+		}
+	}
+	l2.trimLocked(now)
+	if got := len(l2.entries); got != target {
+		t.Fatalf("全封禁 trim 后应留 %d 条，实际 %d", target, got)
+	}
+	if _, ok := l2.entries["10.1.0.0"]; !ok {
+		t.Fatal("最新的封禁桶不应被淘汰")
+	}
+	if _, ok := l2.entries[fmt.Sprintf("10.1.%d.%d", ((total-1)>>8)&255, (total-1)&255)]; ok {
+		t.Fatal("最旧的封禁桶应被淘汰")
+	}
+}

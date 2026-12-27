@@ -39,6 +39,12 @@ const ctx = {
   startPolling: () => {},
   pollAutoRefresh: true, pollIntervalMs: 5000, updateData: null,
 };
+ctx.setOverviewData = v => { ctx.overviewData = v; };
+ctx.setAccountProxyMeta = v => { ctx.accountProxyMeta = v; };
+ctx.setPollAutoRefresh = v => { ctx.pollAutoRefresh = v; };
+ctx.setPollIntervalMs = v => { ctx.pollIntervalMs = v; };
+ctx.setUpdateBusy = v => { ctx.updateBusy = v; };
+ctx.setUpdateData = v => { ctx.updateData = v; };
 vm.createContext(ctx);
 vm.runInContext(src.slice(s, e), ctx);
 

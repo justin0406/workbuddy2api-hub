@@ -1,36 +1,35 @@
 /* quotascan.js — 主动额度扫描：队列、批量扫描、释放限制
  *
- * 拆自 internal/panel/app.js。模块之间通过共享运行时命名空间（globalThis）协作，
- * 入口 app.js 按原文件顺序 import 本模块，保证初始化顺序与原单文件一致。
- * 共享状态声明写作 globalThis.X = ...（测试用的合并源码会还原为 let X = ...）。
+ * 拆自 internal/panel/app.js。模块之间用显式 import/export 协作（依赖来自 `./模块.js`）；
+ * 共享状态是各模块导出的 `export let`，入口 app.js 按顺序 import 各模块完成加载。
  */
+import { $, ago, api, esc, toast } from './core.js';
+import { remarkName } from './remarks.js';
 // <<< modellimits-app
 
 /* ── 主动额度扫描 ─────────────────────────────────────────────────── */
 // 视图只读快照 + 一个手动触发按钮。扫描本身在后台跑，前端轮询即可看进度：
 // 手动触发回 202 后立刻返回，running=true 期间每 3 秒刷一次，结束就停。
-/* wb-state */ globalThis.qsTimer = null;
-/* wb-state */ globalThis.qsRows = [];
+export let qsTimer = null;
+export let qsRows = [];
 
 // 状态取自后端 last_result（Result* 常量），不是前端猜的：
 // 注意 last_kind 是上游原始 code/原因摘要，成功时是空串——读它会恒显「未知」（issue #342）。
 //   ok=可用 / quota=额度满 / busy=上游繁忙(不算满) / transient=网络抖动 / denied=凭据失效
-const QS_KINDS = {
+export const QS_KINDS = {
   ok: ['<span class="tag ok">可用</span>', ''],
   quota: ['<span class="tag bad">额度满</span>', '等重置窗口'],
   busy: ['<span class="tag">上游繁忙</span>', '不算额度满'],
   transient: ['<span class="tag">抖动</span>', '下次重试'],
   denied: ['<span class="tag bad">凭据失效</span>', '该号需重新登录'],
 };
-globalThis.QS_KINDS = QS_KINDS; /* wb-export */
 
-function qsState(row) {
+export function qsState(row) {
   if (!row.last_try) return ['<span class="tag">未扫过</span>', ''];
   return QS_KINDS[row.last_result] || ['<span class="tag">未知</span>', ''];
 }
-globalThis.qsState = qsState; /* wb-export */
 
-function renderQuotaScan(d) {
+export function renderQuotaScan(d) {
   qsRows = d.rows || [];
   const en = !!d.enabled;
   const note = $('qsNote');
@@ -80,9 +79,8 @@ function renderQuotaScan(d) {
     '</tr>';
   }).join('');
 }
-globalThis.renderQuotaScan = renderQuotaScan; /* wb-export */
 
-async function loadQuotaScan() {
+export async function loadQuotaScan() {
   try {
     const d = await api('quotascan');
     renderQuotaScan(d);
@@ -96,9 +94,8 @@ async function loadQuotaScan() {
     if (note) note.textContent = '读取失败：' + (e.message || e);
   }
 }
-globalThis.loadQuotaScan = loadQuotaScan; /* wb-export */
 
-async function runQuotaScan() {
+export async function runQuotaScan() {
   const btn = $('btnQuotaScan');
   if (btn) { btn.disabled = true; btn.textContent = '启动中…'; }
   try {
@@ -112,7 +109,6 @@ async function runQuotaScan() {
     if (btn) { btn.disabled = false; btn.textContent = '立即扫描一次'; }
   }
 }
-globalThis.runQuotaScan = runQuotaScan; /* wb-export */
 
 /* 事件绑定放在本块末尾：前端测试会按函数边界切片跑 node 校验，
    绑定写在别人切片里会引用到尚未定义的函数（实测 packages 用例 ReferenceError）。 */
@@ -120,7 +116,7 @@ if ($('btnQuotaScan')) $('btnQuotaScan').onclick = runQuotaScan;
 
 /* 风控连坐暂停的人工解除入口（POST /panel/api/restriction/release）。
    幂等：没有暂停时后端返回空 map，提示「当前没有暂停」，不当错误处理。 */
-async function releaseRestriction() {
+export async function releaseRestriction() {
   const btn = $('btnRestrictRelease');
   if (btn) { btn.disabled = true; btn.textContent = '解除中…'; }
   try {
@@ -136,6 +132,5 @@ async function releaseRestriction() {
     if (btn) { btn.disabled = false; btn.textContent = '立即解除'; }
   }
 }
-globalThis.releaseRestriction = releaseRestriction; /* wb-export */
 if ($('btnRestrictRelease')) $('btnRestrictRelease').onclick = releaseRestriction;
 if ($('qsQ')) $('qsQ').oninput = () => renderQuotaScan({ rows: qsRows, enabled: true });

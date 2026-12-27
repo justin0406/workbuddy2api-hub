@@ -1335,6 +1335,7 @@ type responsesWriter struct {
 	status             int
 	hdrSent            bool
 	rest               []byte
+	restOff            int // rest 的已消费前缀偏移（双下标切片，避免前移切片头）
 	body               []byte
 	x                  streamState
 	meta               *responsesMeta
@@ -1449,15 +1450,27 @@ func (w *responsesWriter) Write(p []byte) (int, error) {
 	if w.stream && strings.Contains(w.Header().Get("Content-Type"), "event-stream") {
 		w.rest = append(w.rest, p...)
 		for {
-			i := bytes.Index(w.rest, []byte("\n\n"))
+			buf := w.rest[w.restOff:]
+			i := bytes.Index(buf, []byte("\n\n"))
 			if i < 0 {
 				break
 			}
-			frame := string(bytes.TrimSpace(w.rest[:i]))
-			w.rest = w.rest[i+2:]
+			frame := string(bytes.TrimSpace(buf[:i]))
+			w.restOff += i + 2
 			if err := w.handleFrame(frame); err != nil {
 				return len(p), err
 			}
+		}
+		// 双下标缓冲回收：全部消费则清零；已消费前缀超过容量一半则整段前移，
+		// 避免底层数组只前移不回收（WB-22）。
+		switch {
+		case w.restOff == len(w.rest):
+			w.rest = w.rest[:0]
+			w.restOff = 0
+		case w.restOff > 0 && w.restOff > cap(w.rest)/2:
+			n := copy(w.rest, w.rest[w.restOff:])
+			w.rest = w.rest[:n]
+			w.restOff = 0
 		}
 		return len(p), nil
 	}
@@ -1615,6 +1628,11 @@ func (w *responsesWriter) handleFrame(frame string) error {
 		_ = w.closeOpenItems()
 		return w.emitCompleted()
 	}
+	// WB-04 第 3+4 步：纯正文/推理增量帧走 typed 极简视图，不再整树 Unmarshal 成 map。
+	// 复杂帧（usage/tool_calls/finish_reason/error/空 choices）保持原 map 路径。
+	if v, ok := upstream.DecodeSimpleDeltaFrame(payload); ok {
+		return w.handleSimpleDelta(v)
+	}
 	var obj map[string]any
 	if json.Unmarshal([]byte(payload), &obj) != nil {
 		return nil
@@ -1625,39 +1643,101 @@ func (w *responsesWriter) handleFrame(frame string) error {
 	return w.handleChunk(obj)
 }
 
-func (w *responsesWriter) handleChunk(obj map[string]any) error {
+// ensureCreated 发出 response.created 与前置 item（首帧一次性，handleChunk 与 typed
+// 快路径共用；id 为空时生成 wb2a- 时间戳 id，有状态请求优先用网关 id）。
+func (w *responsesWriter) ensureCreated(id, model string, createdAt int64) error {
+	if w.x.created {
+		return nil
+	}
+	if id == "" {
+		id = fmt.Sprintf("wb2a-%d", time.Now().UnixNano())
+	}
+	w.x.id = id
+	w.x.model = model
+	// 有状态请求从第一条事件起就用网关 id：客户端可能在上游首个 chunk 之前就调
+	// cancel，那时只有我们自己生成的 id 可用。
+	if w.state != nil && w.state.id != "" {
+		w.x.id = w.state.id
+	}
+	w.x.created = true
+	if createdAt > 0 {
+		w.x.createdAt = createdAt
+	} else {
+		w.x.createdAt = time.Now().Unix()
+	}
+	if err := w.emit("response.created", map[string]any{
+		"response": map[string]any{
+			"id":         w.responseID(),
+			"object":     "response",
+			"status":     "in_progress",
+			"created_at": w.x.createdAt,
+			"model":      model,
+			"output":     []any{},
+		},
+	}); err != nil {
+		return err
+	}
+	return w.emitPreItems()
+}
+
+// handleSimpleDelta 处理 typed 极简增量帧（无 usage/tool_calls/finish/error/message）。
+func (w *responsesWriter) handleSimpleDelta(v upstream.SimpleDeltaFrame) error {
+	if w.x.failed || w.x.completed {
+		return nil
+	}
 	if !w.x.created {
-		id, _ := obj["id"].(string)
-		if id == "" {
-			id = fmt.Sprintf("wb2a-%d", time.Now().UnixNano())
+		var created float64
+		if len(v.Created) > 0 {
+			_ = json.Unmarshal(v.Created, &created)
 		}
-		model, _ := obj["model"].(string)
-		w.x.id = id
-		w.x.model = model
-		// 有状态请求从第一条事件起就用网关 id：客户端可能在上游首个 chunk 之前就调
-		// cancel，那时只有我们自己生成的 id 可用。
-		if w.state != nil && w.state.id != "" {
-			w.x.id = w.state.id
+		createdAt := int64(0)
+		if created > 0 {
+			createdAt = int64(created)
 		}
-		w.x.created = true
-		if v, ok := obj["created"].(float64); ok && v > 0 {
-			w.x.createdAt = int64(v)
-		} else {
-			w.x.createdAt = time.Now().Unix()
+		if err := w.ensureCreated(v.ID, v.Model, createdAt); err != nil {
+			return err
 		}
-		if err := w.emit("response.created", map[string]any{
-			"response": map[string]any{
-				"id":         w.responseID(),
-				"object":     "response",
-				"status":     "in_progress",
-				"created_at": w.x.createdAt,
-				"model":      model,
-				"output":     []any{},
-			},
+	}
+	if v.Reasoning != "" {
+		if err := w.ensureReasoning(); err != nil {
+			return err
+		}
+		w.x.reasoningText.WriteString(v.Reasoning)
+		if err := w.emit("response.reasoning_summary_text.delta", map[string]any{
+			"item_id":       w.x.reasoningID,
+			"output_index":  w.x.reasoningIdx,
+			"summary_index": 0,
+			"delta":         v.Reasoning,
 		}); err != nil {
 			return err
 		}
-		if err := w.emitPreItems(); err != nil {
+	}
+	if v.Content != "" {
+		if err := w.ensureMessageText(); err != nil {
+			return err
+		}
+		w.x.messageText.WriteString(v.Content)
+		if err := w.emit("response.output_text.delta", map[string]any{
+			"item_id":       w.x.msgID,
+			"output_index":  w.x.messageIdx,
+			"content_index": 0,
+			"delta":         v.Content,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *responsesWriter) handleChunk(obj map[string]any) error {
+	if !w.x.created {
+		id, _ := obj["id"].(string)
+		model, _ := obj["model"].(string)
+		var createdAt int64
+		if v, ok := obj["created"].(float64); ok && v > 0 {
+			createdAt = int64(v)
+		}
+		if err := w.ensureCreated(id, model, createdAt); err != nil {
 			return err
 		}
 	}
