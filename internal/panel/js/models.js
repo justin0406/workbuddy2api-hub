@@ -6,7 +6,7 @@
 import { $, api, esc, fmtLocalDateTime, go, mdAll, mdFilter, mdLocks, mdProbeOf, mdProbes, mdRecent, prefSet, setMdAll, setMdFilter, setMdLocks, setMdProbeOf, setMdProbes, setMdRecent, toast } from './core.js';
 import { lastAccountsList } from './accounts.js';
 import { refreshEffortDowngradeNote } from './config.js';
-import { remarkText } from './vouchers.js';
+import { remarkText } from './remarks.js';
 /* ── 模型 ─────────────────────────────────────────────────────────── */
 /* 实测上限标注：scripts/probe_max_tokens.py --panel-out 写入探测结果，
    /panel/api/model_probes 只读透传。探测键带域前缀（cn:glm-5.2），模型表

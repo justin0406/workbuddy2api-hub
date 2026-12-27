@@ -6,7 +6,7 @@
 import { $, api, esc, fmtLocalDateTime, formatTokenCount, parseAPITime, setHTML, toast } from './core.js';
 import { rateCell } from './models.js';
 import { fmtCredit } from './usage.js';
-import { remarkName } from './vouchers.js';
+import { remarkName } from './remarks.js';
 // <<< modelrules-app
 
 // >>> modellimits-app

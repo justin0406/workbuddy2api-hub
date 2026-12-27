@@ -5,7 +5,8 @@
  */
 import { $, api, esc, overviewData, toast, view } from './core.js';
 import { loadOverview } from './accounts.js';
-import { loadSchoolVouchers, remarkName, remarkText } from './vouchers.js';
+import { loadSchoolVouchers } from './school.js';
+import { remarkName, remarkText } from './remarks.js';
 /* ── 积分任务 ─────────────────────────────────────────────────────── */
 export let taskUID = null;
 export let taskCapabilities = { accept: false, claim: false, automate: false };

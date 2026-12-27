@@ -3,8 +3,8 @@
  * 拆自 internal/panel/app.js。模块之间用显式 import/export 协作（依赖来自 `./模块.js`）；
  * 共享状态是各模块导出的 `export let`，入口 app.js 按顺序 import 各模块完成加载。
  */
-import { esc } from './core.js';
-import { BH_REALMS } from './vouchers.js';
+import { esc, formatTokensBy } from './core.js';
+import { BH_REALMS } from './balance.js';
 /* ── 图表与域标签工具（迁移遗漏，20261021 补齐）── */
 export const CHART_FALLBACK_W = 760;
 
@@ -157,9 +157,4 @@ export function fmtNum(v) {
   return n.toLocaleString('zh-CN');
 }
 /* fmtTokens 人类可读 token 量（额度评估的数量级都是"亿"）。 */
-export function fmtTokens(n) {
-  n = Number(n) || 0;
-  if (n >= 1e8) return (n / 1e8).toFixed(2) + ' 亿';
-  if (n >= 1e4) return (n / 1e4).toFixed(1) + ' 万';
-  return String(n);
-}
+export function fmtTokens(n) { return formatTokensBy(n, 'wan'); }

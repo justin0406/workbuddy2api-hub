@@ -4,7 +4,7 @@
  * 共享状态是各模块导出的 `export let`，入口 app.js 按顺序 import 各模块完成加载。
  */
 import { $, ago, api, esc, toast } from './core.js';
-import { remarkName } from './vouchers.js';
+import { remarkName } from './remarks.js';
 // <<< modellimits-app
 
 /* ── 主动额度扫描 ─────────────────────────────────────────────────── */

@@ -21,7 +21,10 @@ const cacheStart = src.indexOf('function cacheRateText');
 const cacheEnd = src.indexOf('function fmtBytes');
 const kpiStart = src.indexOf('function fmtTok(n)');
 const kpiEnd = src.indexOf('/* renderUsageChart');
-if ([escStart, escEnd, cacheStart, cacheEnd, kpiStart, kpiEnd].some(v => v < 0))
+const implStart = src.indexOf('function formatTokensBy');
+const implEnd = src.indexOf('function formatTokenCount');
+if (implStart < 0 || implEnd < 0) throw new Error('formatter impl not found');
+if ([escStart, escEnd, cacheStart, cacheEnd, kpiStart, kpiEnd, implStart, implEnd].some(v => v < 0))
   throw new Error('usage overview helpers not found');
 const els = {};
 const $ = id => (els[id] || (els[id] =
@@ -39,7 +42,7 @@ vm.runInContext(
   'function renderUsageHours(){ }' +
   'function fmtHit(){ return "—"; }' +
   'function cacheRateCell(){ return "—"; }' +
-  src.slice(escStart, escEnd) + src.slice(cacheStart, cacheEnd) + src.slice(kpiStart, kpiEnd) +
+  src.slice(escStart, escEnd) + src.slice(implStart, implEnd) + src.slice(cacheStart, cacheEnd) + src.slice(kpiStart, kpiEnd) +
   '\nthis.renderUsage=renderUsage;', ctx);
 const out = {};
 const run = (key, fn) => { try { fn(); out[key] = true; } catch (e) { out[key] = String((e && e.stack) || e); } };

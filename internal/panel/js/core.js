@@ -541,9 +541,30 @@ export function rateLimitRowsHtml(rows, now, realm) {
   }).join('') + '</div>';
 }
 
-export function formatTokenCount(tokens) {
-  if (tokens == null || tokens === '') return '—';
-  const n = Number(tokens);
+/* ── 统一数值 / 结果文案格式化（实现只此一份；各页历史显示口径由 style 保留）── */
+export function formatTokensBy(value, style) {
+  if (style === 'si') {
+    const n = Number(value || 0);
+    if (n >= 1e9) return (n / 1e9).toFixed(2) + 'B';
+    if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M';
+    if (n >= 1e3) return (n / 1e3).toFixed(1) + 'k';
+    return String(n);
+  }
+  if (style === 'wan') {
+    const n = Number(value) || 0;
+    if (n >= 1e8) return (n / 1e8).toFixed(2) + ' 亿';
+    if (n >= 1e4) return (n / 1e4).toFixed(1) + ' 万';
+    return String(n);
+  }
+  if (style === 'event') {
+    if (!value || value < 0) return '0';
+    if (value >= 1000000) return (value / 1000000).toFixed(2) + 'M';
+    if (value >= 1000) return (value / 1000).toFixed(2) + 'K';
+    return String(value);
+  }
+  // compact（账号/模型页）：k/m/b 一位小数，四舍五入越界自动进位，非法 → '—'。
+  if (value == null || value === '') return '—';
+  const n = Number(value);
   if (!Number.isFinite(n) || n < 0) return '—';
   if (n < 1000) return String(Math.round(n));
   const units = [['k', 1e3], ['m', 1e6], ['b', 1e9]];
@@ -551,30 +572,43 @@ export function formatTokenCount(tokens) {
   for (const candidate of units) {
     if (n >= candidate[1]) unit = candidate;
   }
-  let value = n / unit[1];
-  let rounded = Number(value.toFixed(1));
-  // 999999 → 1m，而不是 1000k；四舍五入后自动升级单位。
+  let value2 = n / unit[1];
+  let rounded = Number(value2.toFixed(1));
   const next = units[units.indexOf(unit) + 1];
   if (next && rounded >= 1000) {
     unit = next;
-    value = n / unit[1];
-    rounded = Number(value.toFixed(1));
+    value2 = n / unit[1];
+    rounded = Number(value2.toFixed(1));
   }
   return rounded + unit[0];
 }
-
-export function formatLatency(ms) {
+export function formatLatencyBy(ms, style) {
+  if (style === 'usage') {
+    const n = Number(ms || 0);
+    if (!n) return '—';
+    if (n >= 1000) return (n / 1000).toFixed(2) + 's';
+    return Math.round(n) + 'ms';
+  }
   if (ms == null || ms === '') return '—';
   const n = Number(ms);
   if (!Number.isFinite(n) || n <= 0) return '—';
   return n < 1000 ? Math.round(n) + 'ms' : (n / 1000).toFixed(1).replace(/\.0$/, '') + 's';
 }
-export function formatRate(rate) {
+export function formatRateBy(rate, style) {
+  if (style === 'usage') return rate ? Number(rate).toFixed(1) + ' tok/s' : '—';
   if (rate == null || rate === '') return '—';
   const n = Number(rate);
   if (!Number.isFinite(n) || n < 0) return '—';
   return n.toFixed(1) + 'tok/s';
 }
+// outcomeLabel 请求结果的标准中文标签（未知 outcome 返回空串，由调用方决定兜底）。
+export function outcomeLabel(outcome) {
+  return ({ success: '成功', http_error: 'HTTP 错误', stream_error: '流错误', interrupted: '中断' })[outcome] || '';
+}
+
+export function formatTokenCount(tokens) { return formatTokensBy(tokens, 'compact'); }
+export function formatLatency(ms) { return formatLatencyBy(ms, 'compact'); }
+export function formatRate(rate) { return formatRateBy(rate, 'compact'); }
 
 /* ── 密钥门 ───────────────────────────────────────────────────────── */
 export function openKey() { $('keyVeil').classList.add('on'); setTimeout(() => $('keyInput').focus(), 60); }

@@ -4,7 +4,7 @@
  * 共享状态是各模块导出的 `export let`，入口 app.js 按顺序 import 各模块完成加载。
  */
 import { $, api, toast } from './core.js';
-import { applyMrlSuggestion, applyMrlView, deleteMrlLimit, loadModelLimits, mrlExpanded, mrlExport, mrlKey, mrlManualOnly, mrlQ, mrlRealm, mrlRowOf, mrlRows, mrlShowAll, mrlTightOnly, openMrlDlg, previewMrlLimit, renderMrlDraftPreview, renderMrlRows, resetMrlPolicy, saveMrlLimit, setMrlManualOnly, setMrlQ, setMrlRealm, setMrlTightOnly, syncMrlChainHint, syncMrlDlgLinked } from './modellimits.js';
+import { applyMrlSuggestion, applyMrlView, deleteMrlLimit, loadModelLimits, mrlExpanded, mrlExport, mrlKey, mrlManualOnly, mrlRowOf, mrlRows, mrlShowAll, mrlTightOnly, openMrlDlg, previewMrlLimit, renderMrlDraftPreview, renderMrlRows, resetMrlPolicy, saveMrlLimit, setMrlManualOnly, setMrlQ, setMrlRealm, setMrlTightOnly, syncMrlChainHint, syncMrlDlgLinked } from './modellimits.js';
 /* ── 事件绑定 ─────────────────────────────────────────────────────── */
 $('btnMrlRefresh').addEventListener('click', () => loadModelLimits(false));
 $('btnMrlNew').addEventListener('click', () => openMrlDlg(null));

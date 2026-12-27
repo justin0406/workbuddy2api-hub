@@ -3,9 +3,9 @@
  * 拆自 internal/panel/app.js。模块之间用显式 import/export 协作（依赖来自 `./模块.js`）；
  * 共享状态是各模块导出的 `export let`，入口 app.js 按顺序 import 各模块完成加载。
  */
-import { $, LS_KEY, api, esc, logPin, logTab, reqFilter, setHTML, setLogPin, setLogTabState, toast, trangeBind } from './core.js';
+import { $, LS_KEY, api, esc, logPin, logTab, outcomeLabel, reqFilter, setHTML, setLogPin, setLogTabState, toast, trangeBind } from './core.js';
 import { fmtMs, fmtTok, usStat } from './usage.js';
-import { remarkLabel, remarkName, remarkSysLog } from './vouchers.js';
+import { remarkLabel, remarkName, remarkSysLog } from './remarks.js';
 import { eventRows, loadEvents, renderEventTable } from './events.js';
 import { mrlDownload, mrlStamp } from './modellimits.js';
 /* ── 日志（频道：全部/任务/对话/系统） ─────────────────────────────── */
@@ -436,7 +436,7 @@ export function reqMatch(e, f) {
 
 export function reqOutcomeTag(e) {
   const outcome = String(e && e.outcome || '');
-  const label = { success: '成功', http_error: 'HTTP 错误', stream_error: '流错误', interrupted: '中断' }[outcome] || outcome || '—';
+  const label = outcomeLabel(outcome) || outcome || '—';
   const cls = outcome === 'success' ? 'ok'
     : outcome === 'interrupted' ? 'warn'
     : outcome ? 'bad' : 'mute';
@@ -478,13 +478,12 @@ export function reqCsvTime(iso) {
 
 export function reqCsvText(rows) {
   const lines = [REQ_CSV_HEADER.join(',')];
-  const labels = { success: '成功', http_error: 'HTTP 错误', stream_error: '流错误', interrupted: '中断' };
   for (const e of rows || []) {
     const model = (e && e.model) || '';
     const eff = (e && e.model_eff) || '';
     const outcome = (e && e.outcome) || '';
     // status 为 0（归档旧行缺字段）时仍保留 outcome 标签，与表格 reqOutcomeTag 同口径。
-    const resultLabel = labels[outcome] || outcome;
+    const resultLabel = outcomeLabel(outcome) || outcome;
     const total = Number(e && e.total_tokens || 0) ||
       (Number(e && e.prompt_tokens || 0) + Number(e && e.completion_tokens || 0));
     lines.push([
@@ -549,7 +548,6 @@ if ($('btnCreditReload')) $('btnCreditReload').onclick = loadCreditHistory;
 
 export function requestLogText(e) {
   const when = e && e.time ? new Date(e.time).toLocaleTimeString('zh-CN', { hour12: false }) : '—';
-  const outcomeLabel = { success: '成功', http_error: 'HTTP 错误', stream_error: '流错误', interrupted: '中断' };
   const token = Number(e && e.total_tokens || 0) ||
     (Number(e && e.prompt_tokens || 0) + Number(e && e.completion_tokens || 0));
   let credit = 'credit —';
@@ -559,7 +557,7 @@ export function requestLogText(e) {
   }
   return [
     when,
-    String(e && e.status || '—') + ' ' + (outcomeLabel[e && e.outcome] || (e && e.outcome) || '—'),
+    String(e && e.status || '—') + ' ' + (outcomeLabel(e && e.outcome) || (e && e.outcome) || '—'),
     e && e.model || '—',
     (e && e.model_eff && e.model_eff !== e.model) ? '⤳ ' + e.model_eff : '',
     remarkLabel(e && e.account) || e && e.account || '—',

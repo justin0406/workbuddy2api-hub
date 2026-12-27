@@ -3,28 +3,17 @@
  * 拆自 internal/panel/app.js。模块之间用显式 import/export 协作（依赖来自 `./模块.js`）；
  * 共享状态是各模块导出的 `export let`，入口 app.js 按顺序 import 各模块完成加载。
  */
-import { $, api, esc, overviewData, setUsCreditDim, setUsDim, setUsSort, setUsageData, trangeBind, trangeLabel, trangeQuery, usCreditDim, usDim, usSort, usageData } from './core.js';
+import { $, api, esc, formatLatencyBy, formatRateBy, formatTokensBy, overviewData, setUsCreditDim, setUsDim, setUsSort, setUsageData, trangeBind, trangeLabel, trangeQuery, usCreditDim, usDim, usSort, usageData } from './core.js';
 import { loadOverview } from './accounts.js';
 import { cacheRateText } from './logs.js';
-import { remarkName, remarkNameWithUID, remarkOf } from './vouchers.js';
+import { remarkName, remarkNameWithUID, remarkOf } from './remarks.js';
 /* ── 用量 ─────────────────────────────────────────────────────────── */
 /* 图表用原生 SVG 手绘：面板是 go:embed 单文件、无构建步骤，引入图表库
    就得带上打包器，得不偿失。这里只需要堆叠柱状图，二十行足够。 */
 
-export function fmtTok(n) {
-  n = Number(n || 0);
-  if (n >= 1e9) return (n / 1e9).toFixed(2) + 'B';
-  if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M';
-  if (n >= 1e3) return (n / 1e3).toFixed(1) + 'k';
-  return String(n);
-}
-export function fmtMs(ms) {
-  ms = Number(ms || 0);
-  if (!ms) return '—';
-  if (ms >= 1000) return (ms / 1000).toFixed(2) + 's';
-  return Math.round(ms) + 'ms';
-}
-export function fmtRate(r) { return r ? Number(r).toFixed(1) + ' tok/s' : '—'; }
+export function fmtTok(n) { return formatTokensBy(n, 'si'); }
+export function fmtMs(ms) { return formatLatencyBy(ms, 'usage'); }
+export function fmtRate(r) { return formatRateBy(r, 'usage'); }
 export function trimFixed(s) {
   if (!String(s).includes('.')) return String(s);
   return String(s).replace(/0+$/, '').replace(/\.$/, '');

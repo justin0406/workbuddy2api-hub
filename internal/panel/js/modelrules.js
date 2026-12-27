@@ -5,7 +5,7 @@
  */
 import { $, api, esc, overviewData, toast } from './core.js';
 import { loadOverview } from './accounts.js';
-import { remarkName, remarkOf, remarkText } from './vouchers.js';
+import { remarkName, remarkOf, remarkText } from './remarks.js';
 // >>> modelrules-app
 /* ── 模型规则（黑/白名单） ────────────────────────────────────────────
    背景：贵模型只给少数账号用，其余账号只用便宜常用的——一个账号把额度打穿，

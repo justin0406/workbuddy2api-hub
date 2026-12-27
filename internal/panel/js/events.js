@@ -3,10 +3,10 @@
  * 拆自 internal/panel/app.js。模块之间用显式 import/export 协作（依赖来自 `./模块.js`）；
  * 共享状态是各模块导出的 `export let`，入口 app.js 按顺序 import 各模块完成加载。
  */
-import { $, api, esc, fmtLocalDateTime, prefGet, prefSet, reqFilter, setHTML, toast, trangeQuery } from './core.js';
+import { $, api, esc, fmtLocalDateTime, formatTokensBy, outcomeLabel, prefGet, prefSet, reqFilter, setHTML, toast, trangeQuery } from './core.js';
 import { fmtBytes, reqMatch, reqModelText } from './logs.js';
 import { trimFixed } from './usage.js';
-import { remarkLabel } from './vouchers.js';
+import { remarkLabel } from './remarks.js';
 /* ── 请求事件日志 (Keeper 风格大屏) ────────────────────────────────── */
 export let rawEventsData = [];
 // eventRows 当前筛选后的行序（与表格 data-ev 下标一致）：展开上下文时按它取事件。
@@ -131,7 +131,7 @@ export function renderEventTable() {
       resTag = '<span class="tag-badge tag-error">' + e.status + ' 错误</span>';
     } else if (e.outcome && e.outcome !== 'success') {
       // 状态码 2xx 但逻辑失败（SSE 已提交后出错/中断/被剪流）：按 outcome 标失败。
-      const olabel = ({ http_error: 'HTTP 错误', stream_error: '流错误', interrupted: '中断' })[e.outcome] || '失败';
+      const olabel = outcomeLabel(e.outcome) || '失败';
       const ocls = e.outcome === 'interrupted' ? 'tag-warn' : 'tag-error';
       resTag = '<span class="tag-badge ' + ocls + '">' + esc(olabel) + '</span>';
     }
@@ -233,12 +233,8 @@ if ($('btnEvCtxClose')) $('btnEvCtxClose').onclick = () => $('evCtxVeil').classL
 // 点遮罩关闭（与其它弹窗一致：只在点在 veil 自身时关，点内容不关）。
 if ($('evCtxVeil')) $('evCtxVeil').onclick = ev => { if (ev.target === $('evCtxVeil')) $('evCtxVeil').classList.remove('on'); };
 
-export function formatEventNum(n) {
-  if (!n || n < 0) return '0';
-  if (n >= 1000000) return (n / 1000000).toFixed(2) + 'M';
-  if (n >= 1000) return (n / 1000).toFixed(2) + 'K';
-  return String(n);
-}
+export function formatEventNum(n) { return formatTokensBy(n, 'event'); }
+
 
 export function deriveEventExecutor(ua) {
   if (!ua) return 'WorkBuddyExecutor';

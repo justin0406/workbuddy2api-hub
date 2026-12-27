@@ -3,10 +3,11 @@
  * 拆自 internal/panel/app.js。模块之间用显式 import/export 协作（依赖来自 `./模块.js`）；
  * 共享状态是各模块导出的 `export let`，入口 app.js 按顺序 import 各模块完成加载。
  */
-import { $, LS_KEY, api, esc, loginStartAt, loginState, loginTimer, proxyData, setLoginStartAt, setLoginState, setLoginTimer, setProxyData, toast } from './core.js';
+import { $, LS_KEY, api, esc, loginStartAt, loginState, loginTimer, setLoginStartAt, setLoginState, setLoginTimer, setProxyData, toast } from './core.js';
 import { loadOverview } from './accounts.js';
+import { invalidatePackages } from './packages.js';
 import { qrMatrix, qrSVG } from './qr.js';
-import { invalidatePackages, remarkText } from './vouchers.js';
+import { remarkText } from './remarks.js';
 import { fillAddProxyOptions } from './proxies.js';
 /* ── 添加账号 ─────────────────────────────────────────────────────── */
 // 导入预览态的暂存：{files: File[], ready: bool, result?: 预览响应}。

@@ -42,6 +42,8 @@ function makeCtx(apiImpl) {
     setHTML: (node, html) => { node.innerHTML = html; },
     api: apiImpl,
     renderEventTable: undefined,
+    outcomeLabel: o => ({ success: '成功', http_error: 'HTTP 错误', stream_error: '流错误', interrupted: '中断' })[o] || '',
+    formatTokensBy: v => String(v),
   };
   vm.createContext(ctx);
   vm.runInContext('let rawEventsData = []; let eventRows = []; let eventsLoadSeq = 0; let eventsPollAt = 0; let eventsLastSig = \'\'; let eventsRendered = false;\n' + body +

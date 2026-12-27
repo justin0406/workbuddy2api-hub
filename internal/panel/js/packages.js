@@ -3,9 +3,9 @@
  * 拆自 internal/panel/app.js。模块之间用显式 import/export 协作（依赖来自 `./模块.js`）；
  * 共享状态是各模块导出的 `export let`，入口 app.js 按顺序 import 各模块完成加载。
  */
-import { $, esc, restOpen } from './core.js';
+import { $, api, esc, restOpen } from './core.js';
 import { fmtTok } from './usage.js';
-import { remarkName, remarkText } from './vouchers.js';
+import { remarkName, remarkText } from './remarks.js';
 /* ── 积分构成 ─────────────────────────────────────────────────────── */
 // 套餐标签（后端 pool.ClassifyPlan 判定，unknown 不显示）：一眼看出该指望哪个号。
 export const PLAN_LABELS = { free: '免费版', trial: '体验版', activity: '活动号', standard: '标准版' };
@@ -639,4 +639,45 @@ export function bindGroupToggle(id) {
     applyGroupToggle(body, key, next);
   });
 }
+
 bindGroupToggle('expBody');
+
+/* ── 积分构成缓存与按需拉取（原 vouchers.js；WB-C-20 收拢到 packages.js）────── */
+// 按需拉取（移植上游 8391a05）：packages 是**逐账号实时查上游**，切进本视图就打一次，
+// 账号一多既慢又压上游。有缓存先直接渲染（标注数据年龄），只有首次进入或显式刷新生效。
+export let lastPackages = null;
+export let lastPackagesAt = 0;
+export let lastPkLimit = 0;
+
+// invalidatePackages 账号/凭据/余额变更后作废积分构成与到期明细缓存。
+// 缓存没有 TTL，不加这一处会把旧 401 行一直顶到用户手点刷新——重新登录后
+// 「点检查还是 401」的观感就是这么来的。
+export function invalidatePackages() { lastPackages = null; lastPackagesAt = 0; }
+
+export async function loadPackages(force) {
+  if (!force && lastPackages) {
+    renderPackages(lastPackages, lastPkLimit);
+    const ageMin = Math.floor((Date.now() - lastPackagesAt) / 60000);
+    if (ageMin > 0) $('pkNote').textContent = lastPackages.accounts.length + ' 个账号 · ' + ageMin + ' 分钟前的数据，点「刷新」更新';
+    return;
+  }
+  $('pkSummary').innerHTML = '<div class="empty">查询中…（逐账号向上游实时查询）</div>';
+  $('pkDetail').innerHTML = '';
+  $('pkExpiry').innerHTML = '<div class="pk-expiry-empty">查询中…</div>';
+  try {
+    const [d, c] = await Promise.all([
+      api('packages'),
+      api('config').catch(() => null),
+    ]);
+    lastPackages = d;
+    lastPackagesAt = Date.now();
+    lastPkLimit = pkDetailLimit(c && c.config);
+    renderPackages(d, lastPkLimit);
+  } catch (e) {
+    $('pkSummary').innerHTML = '<div class="empty">读取失败：' + esc(e.message) + '</div>';
+    $('pkExpiry').innerHTML = '<div class="pk-expiry-empty">读取失败：' + esc(e.message) + '</div>';
+  }
+}
+
+// 「刷新」始终实时查：必须显式 force —— 直接 `onclick = loadPackages` 会把事件对象当真值传进去，恒等于强刷。
+if ($('btnPk')) $('btnPk').onclick = () => loadPackages(true);

@@ -3,12 +3,12 @@
  * 拆自 internal/panel/app.js。模块之间用显式 import/export 协作（依赖来自 `./模块.js`）；
  * 共享状态是各模块导出的 `export let`，入口 app.js 按顺序 import 各模块完成加载。
  */
-import { $, LS_KEY, accountProxyMeta, ago, api, disabledAge, disabledKind, dur, esc, fallbackTargetFor, fmtLocalDateTime, formatLatency, formatRate, formatTokenCount, go, overviewData, prefGet, prefSet, rateLimitRowsHtml, setAccountProxyMeta, setHTML, setOverviewData, setUpdateBusy, setUpdateData, toast, updateBusy, updateData } from './core.js';
+import { $, LS_KEY, accountProxyMeta, ago, api, disabledAge, disabledKind, dur, esc, fallbackTargetFor, fmtLocalDateTime, formatLatency, formatRate, formatTokenCount, go, prefGet, prefSet, rateLimitRowsHtml, setAccountProxyMeta, setHTML, setOverviewData, setUpdateBusy, setUpdateData, toast, updateBusy, updateData } from './core.js';
 import { accStateCsvText } from './logs.js';
 import { pollAutoRefresh, pollIntervalMs, setPollAutoRefresh, setPollIntervalMs, startPolling } from './polling.js';
 import { checkinBatchResult, checkinResultNote, openTasks } from './tasks.js';
-import { pkExpiryText, renderExpirySnapshot } from './packages.js';
-import { autoMigrateRemarks, invalidatePackages, openRemarks, remarkName, remarkText } from './vouchers.js';
+import { invalidatePackages, pkExpiryText, renderExpirySnapshot } from './packages.js';
+import { autoMigrateRemarks, openRemarks, remarkName, remarkText } from './remarks.js';
 import { accountProxyHTML } from './proxies.js';
 import { mrlDownload, mrlStamp } from './modellimits.js';
 /* ── 账号池 ───────────────────────────────────────────────────────── */
