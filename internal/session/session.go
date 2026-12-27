@@ -48,6 +48,11 @@ type entry struct {
 // RTT 50~300ms，fire-and-forget goroutine + 排队），把 Redis 写放大到与 QPS 同阶。
 const touchMirrorInterval = 30 * time.Second
 
+// touchThrottle 快路径滚动 lastActive / 模型标的节流间隔（WB-07）：TTL 是 30 分钟
+// 级，lastActive 精确到 10 秒足够；窗口内 ResolveForModel/BindForModel 只读快查
+// 直接返回，不再取全局写锁（热路径 0 写锁，每 10s 1 次）。
+const touchThrottle = 10 * time.Second
+
 // shouldMirror 报告这条绑定现在该不该镜像（值未变时的定期续期）。
 func (e entry) shouldMirror(now time.Time) bool {
 	return e.lastMirror.IsZero() || now.Sub(e.lastMirror) >= touchMirrorInterval
@@ -124,7 +129,15 @@ type Router struct {
 	// putEntryLocked / delEntryLocked 改，保证与 entries 一致。
 	leadCount map[string]int
 	// availSnap 可用集合的短 TTL 快照（cfg.AvailableSnapshotTTL>0 时启用）。
-	availSnap atomic.Pointer[availSnapshot]
+	// 按模型多槽缓存（WB-07）：整张 map 不可变、原子替换（copy-on-write），读路径
+	// 无锁；重建由 snapMu 单飞，避免同模型惊群同时扫 pool 表。
+	availSnap atomic.Pointer[availCache]
+	snapMu    sync.Mutex
+}
+
+// availCache 不可变的「模型 → 可用集合快照」映射；发布后只读。
+type availCache struct {
+	byModel map[string]*availSnapshot
 }
 
 // availSnapshot 某个模型上的可用集合快照。set/slice 都是只读的，调用方不得修改。
@@ -344,17 +357,27 @@ func (r *Router) ResolveForModel(key, model string) (string, bool) {
 	available := r.availableSet(model)
 
 	// ── Fast path: RLock 快查 ──────────────────────────────
+	// 节流窗口内（lastActive 够新、模型一致、镜像未到期）连写锁都不取，直接返回；
+	// 需要滚动 lastActive 或续镜像时才升级到 touch 的写锁（WB-07）。
 	r.mu.RLock()
 	e, found := r.entries[key]
 	ttl := r.ttlForModel(model)
-	r.mu.RUnlock()
+	hitLead := ""
+	skipTouch := false
 	if found && !expired(e, now, ttl) {
 		if lead := e.lead(); lead != "" && available[lead] {
-			r.touch(key, lead, now, model)
-			return lead, true
+			hitLead = lead
+			skipTouch = e.model == model && now.Sub(e.lastActive) < touchThrottle && !e.shouldMirror(now)
 		}
-		// 首位不可用 → 落入慢路径，按 MRU 历史依次探测其余号（降级回暖号）。
 	}
+	r.mu.RUnlock()
+	if hitLead != "" {
+		if !skipTouch {
+			r.touch(key, hitLead, now, model)
+		}
+		return hitLead, true
+	}
+	// 首位不可用（或绑定不存在/过期）→ 落入慢路径，按 MRU 历史依次探测其余号（降级回暖号）。
 
 	// ── Slow path: 写锁 re-check 后分配 ────────────────────
 	r.mu.Lock()
@@ -551,6 +574,15 @@ func (r *Router) BindForModel(key, uid, model string) {
 	}
 	key = normalizeKey(key)
 	now := time.Now()
+	// 热路径（已是 lead、模型一致、节流窗口内且镜像未到期）：只读快查直接返回，
+	// 不取全局写锁（WB-07：每请求成功后的 Bind 曾是无条件写锁）。
+	r.mu.RLock()
+	if prev, ok := r.entries[key]; ok && prev.lead() == uid && prev.model == model &&
+		now.Sub(prev.lastActive) < touchThrottle && !prev.shouldMirror(now) {
+		r.mu.RUnlock()
+		return
+	}
+	r.mu.RUnlock()
 	r.maybeGC(now)
 	r.mu.Lock()
 	ttl := r.ttlForModel(model)
@@ -724,12 +756,18 @@ func (r *Router) availableSet(model string) map[string]bool {
 }
 
 // availableSnapshot 取（或重建）该模型的可用集合快照；未启用快照时返回 nil。
+// 每模型独立缓存（WB-07）：多模型交替不再互相顶掉快照；重建持 snapMu 单飞。
 func (r *Router) availableSnapshot(model string) *availSnapshot {
 	ttl := r.cfg.AvailableSnapshotTTL
 	if ttl <= 0 {
 		return nil
 	}
-	if s := r.availSnap.Load(); s != nil && s.model == model && time.Since(s.at) < ttl {
+	if s := r.lookupAvailSnap(model, ttl); s != nil {
+		return s
+	}
+	r.snapMu.Lock()
+	defer r.snapMu.Unlock()
+	if s := r.lookupAvailSnap(model, ttl); s != nil {
 		return s
 	}
 	uids := r.availableSlice(model)
@@ -738,8 +776,31 @@ func (r *Router) availableSnapshot(model string) *availSnapshot {
 		set[u] = true
 	}
 	s := &availSnapshot{model: model, set: set, slice: uids, at: time.Now()}
-	r.availSnap.Store(s)
+	next := map[string]*availSnapshot{}
+	if prev := r.availSnap.Load(); prev != nil {
+		for k, v := range prev.byModel {
+			if k == model || time.Since(v.at) >= ttl {
+				continue // 同模型将被覆盖；其他模型过期项顺手清掉（保持 map 有界）
+			}
+			next[k] = v
+		}
+	}
+	next[model] = s
+	r.availSnap.Store(&availCache{byModel: next})
 	return s
+}
+
+// lookupAvailSnap 无锁读取指定模型的未过期快照（不可变 map，发布后只读）。
+func (r *Router) lookupAvailSnap(model string, ttl time.Duration) *availSnapshot {
+	c := r.availSnap.Load()
+	if c == nil {
+		return nil
+	}
+	s := c.byModel[model]
+	if s != nil && time.Since(s.at) < ttl {
+		return s
+	}
+	return nil
 }
 
 // availableSlice 安全调用 AvailableForModel；未注入时回落 Available（nil 视空池）。
