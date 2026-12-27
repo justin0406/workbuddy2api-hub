@@ -364,6 +364,15 @@ func (b *proxyBody) Close() error {
 	return b.ReadCloser.Close()
 }
 
+// probeTimeoutUnit 把 Settings.TimeoutSeconds 换算成单次探测的墙钟预算。
+// 生产恒为 1s（TimeoutSeconds=30 → 30s，见 hub#63）；仅测试通过
+// SetProbeTimeoutUnitForTest 压到毫秒级，避免超时类用例真实等待数十秒。
+var probeTimeoutUnit = time.Second
+
+func probeTimeout(seconds int) time.Duration {
+	return time.Duration(seconds) * probeTimeoutUnit
+}
+
 // Probe uses a separate total deadline and never carries account headers or cookies.
 func (m *Manager) Probe(ctx context.Context, id string) error {
 	select {
@@ -408,7 +417,7 @@ func (m *Manager) Probe(ctx context.Context, id string) error {
 	m.health[id] = h
 	m.mu.Unlock()
 
-	checkCtx, cancel := context.WithTimeout(ctx, time.Duration(settings.TimeoutSeconds)*time.Second)
+	checkCtx, cancel := context.WithTimeout(ctx, probeTimeout(settings.TimeoutSeconds))
 	defer cancel()
 	start := time.Now()
 	req, _ := http.NewRequestWithContext(checkCtx, http.MethodGet, settings.URL, nil)
