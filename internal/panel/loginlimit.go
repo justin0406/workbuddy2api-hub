@@ -18,6 +18,7 @@ package panel
 
 import (
 	"os"
+	"sort"
 	"strconv"
 	"sync"
 	"time"
@@ -115,35 +116,40 @@ func (l *loginLimiter) maybeSweepLocked(now time.Time) {
 
 // trimLocked 分桶表硬上限：超限时按最久未交互淘汰到 7/8 水位（留滞回区间，避免
 // 每次请求都触发 O(n) 淘汰）。未封禁的先淘汰，全在封禁中才动封禁中的。调用方须持有 l.mu。
+//
+// 一次性收集+排序（O(n log n)）而不是「每删一条扫一遍全表」（旧实现 8192→7168
+// 约 7.8M 次 map 迭代，持锁 20–100ms，可被周期性触发）。
 func (l *loginLimiter) trimLocked(now time.Time) {
 	if len(l.entries) <= loginMaxEntries {
 		return
 	}
 	target := loginMaxEntries * 7 / 8
-	for len(l.entries) > target {
-		var oldestKey string
-		var oldest time.Time
-		var oldestBlockedKey string
-		var oldestBlocked time.Time
-		for ip, e := range l.entries {
-			if now.Before(e.blockedUntil) {
-				if oldestBlockedKey == "" || e.lastSeen.Before(oldestBlocked) {
-					oldestBlockedKey, oldestBlocked = ip, e.lastSeen
-				}
-				continue
-			}
-			if oldestKey == "" || e.lastSeen.Before(oldest) {
-				oldestKey, oldest = ip, e.lastSeen
-			}
+	type victim struct {
+		ip       string
+		lastSeen time.Time
+		blocked  bool
+	}
+	all := make([]victim, 0, len(l.entries))
+	for ip, e := range l.entries {
+		all = append(all, victim{ip: ip, lastSeen: e.lastSeen, blocked: now.Before(e.blockedUntil)})
+	}
+	// 未封禁的排在前面优先淘汰；同类按 lastSeen 升序（更久未交互先走），
+	// lastSeen 相同按 ip 定序保证结果可复现。
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].blocked != all[j].blocked {
+			return !all[i].blocked
 		}
-		switch {
-		case oldestKey != "":
-			delete(l.entries, oldestKey)
-		case oldestBlockedKey != "":
-			delete(l.entries, oldestBlockedKey)
-		default:
-			return
+		if !all[i].lastSeen.Equal(all[j].lastSeen) {
+			return all[i].lastSeen.Before(all[j].lastSeen)
 		}
+		return all[i].ip < all[j].ip
+	})
+	n := len(all) - target
+	if n > len(all) {
+		n = len(all)
+	}
+	for i := 0; i < n; i++ {
+		delete(l.entries, all[i].ip)
 	}
 }
 

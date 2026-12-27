@@ -6,7 +6,7 @@
 //   - theme.js    首屏主题预热（<head> 同步加载，早于样式表）
 //   - app.js      前端入口（原生 ES module，只负责按原单文件顺序 import js/*.js）
 //   - js/*.js     按视图拆分的原生 ES modules（core/accounts/usage/...），
-//     模块间共享运行时命名空间（globalThis），无构建链、无 npm 依赖
+//     模块间用显式 import/export 协作，无构建链、无 npm 依赖
 //
 // 安全头对"面板页面与全部 /panel/api/* 响应"统一生效：CSP 限制脚本只能来自本服务，
 // 禁止被 iframe 嵌套（防点击劫持），禁 MIME 嗅探，并声明不泄露 Referer 出去。
@@ -22,6 +22,8 @@ import (
 	"io/fs"
 	"net/http"
 	"path"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -82,6 +84,90 @@ func fingerprint(b []byte) string {
 	return hex.EncodeToString(sum[:8])
 }
 
+// panelModuleImportRE 匹配 js/ 模块内的同目录相对 import 说明符（'./core.js'）。
+var panelModuleImportRE = regexp.MustCompile(`'\./([A-Za-z0-9_.-]+\.js)'`)
+
+// buildPanelModules 为每个模块生成「实际服务的字节」与内容指纹：
+//   - 模块内部的 `'./dep.js'` 重写为 `'./dep.js?v=<closureFP>'`：closureFP 覆盖该依赖
+//     及其全部传递依赖的原始内容——依赖链上任何一环变了，引用它的 URL 就变；
+//   - fp[name] 是所服务字节（重写之后）的 sha256 前 8 字节，app.js 入口 import 用它；
+//   - imported 模块若自带 import，其 URL 也带指纹，浏览器长缓存（immutable）下依然
+//     旧模块被任何缓存层回放都命不中新入口要的 URL（issue #33 同一套防御）。
+func buildPanelModules(raw map[string][]byte) (map[string][]byte, map[string]string) {
+	deps := make(map[string][]string, len(raw))
+	for name, b := range raw {
+		seen := map[string]bool{}
+		for _, m := range panelModuleImportRE.FindAllStringSubmatch(string(b), -1) {
+			dep := m[1]
+			if dep == name || seen[dep] {
+				continue
+			}
+			if _, ok := raw[dep]; !ok {
+				continue
+			}
+			seen[dep] = true
+			deps[name] = append(deps[name], dep)
+		}
+		sort.Strings(deps[name])
+	}
+	closureCache := make(map[string]string, len(raw))
+	var closureFP func(name string) string
+	closureFP = func(name string) string {
+		if fp, ok := closureCache[name]; ok {
+			return fp
+		}
+		reach := map[string]bool{name: true}
+		stack := []string{name}
+		for len(stack) > 0 {
+			cur := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			for _, d := range deps[cur] {
+				if !reach[d] {
+					reach[d] = true
+					stack = append(stack, d)
+				}
+			}
+		}
+		names := make([]string, 0, len(reach))
+		for n := range reach {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		h := sha256.New()
+		for _, n := range names {
+			h.Write([]byte(n))
+			h.Write([]byte{0})
+			h.Write(raw[n])
+			h.Write([]byte{0})
+		}
+		fp := hex.EncodeToString(h.Sum(nil)[:8])
+		closureCache[name] = fp
+		return fp
+	}
+	served := make(map[string][]byte, len(raw))
+	fp := make(map[string]string, len(raw))
+	for name, b := range raw {
+		rewritten := panelModuleImportRE.ReplaceAllStringFunc(string(b), func(spec string) string {
+			m := panelModuleImportRE.FindStringSubmatch(spec)
+			if m == nil {
+				return spec
+			}
+			dep := m[1]
+			if _, ok := raw[dep]; !ok {
+				return spec
+			}
+			return "'./" + dep + "?v=" + closureFP(dep) + "'"
+		})
+		served[name] = []byte(rewritten)
+		fp[name] = fingerprint(served[name])
+	}
+	return served, fp
+}
+
+var (
+	panelModuleServed, panelModuleFP = buildPanelModules(panelScripts)
+)
+
 // appJS 是注入模块指纹之后的入口内容：每个 `import './js/NAME';` 变成
 // `import './js/NAME?v=<内容指纹>';`。模块内容变了 URL 就变，和页面/入口的
 // 指纹策略一致（issue #33）：旧模块被任何缓存层回放也命不中新入口要的 URL。
@@ -89,8 +175,8 @@ func fingerprint(b []byte) string {
 // 入口自身的 URL 指纹按「实际服务的字节」（即注入之后的内容）计算。
 var appJSWithImports = func() []byte {
 	s := string(appJS)
-	for name, b := range panelScripts {
-		s = strings.ReplaceAll(s, "'./js/"+name+"'", "'./js/"+name+"?v="+fingerprint(b)+"'")
+	for name := range panelScripts {
+		s = strings.ReplaceAll(s, "'./js/"+name+"'", "'./js/"+name+"?v="+panelModuleFP[name]+"'")
 	}
 	return []byte(s)
 }()
@@ -141,7 +227,7 @@ var (
 	indexAsset  = compressStaticAsset(indexHTML)
 	moduleAsset = func() map[string]staticAsset {
 		out := make(map[string]staticAsset, len(panelScripts))
-		for name, body := range panelScripts {
+		for name, body := range panelModuleServed {
 			out[name] = compressStaticAsset(body)
 		}
 		return out

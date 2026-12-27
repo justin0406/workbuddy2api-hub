@@ -186,7 +186,13 @@ const ctx = { Object, Array, String, RegExp,
   $: id => host[id],
   setHTML: (el, html) => { el.innerHTML = html; },
   esc: s => String(s == null ? '' : s),
-  fmtLocalDateTime: ms => 'T(' + ms + ')' };
+  fmtLocalDateTime: ms => 'T(' + ms + ')',
+  fallbackTargetFor: (model, realm) => {
+    if (!model) return '';
+    const bare = String(model).replace(/^[a-z]+:/, '');
+    const t = (ctx.overviewData && ctx.overviewData.model_fallback) || {};
+    return (realm ? t[realm + ':' + bare] : '') || t[model] || t[bare] || '';
+  } };
 vm.createContext(ctx);
 vm.runInContext(src.slice(start, src.indexOf('async function loadOverview(')) + '\nthis.render = renderModelLocks;', ctx);
 // ① 空清单（后端 null）→ 空态文案，不留空表
@@ -279,6 +285,12 @@ const ctx = { Math, Object, Array, JSON, Number, String,
   api: async () => fake, $: () => inert, toast: () => {},
   renderAccounts: v => { accountsPainted = v; },
   renderModelLocks: v => { painted = v; } };
+ctx.setOverviewData = v => { ctx.overviewData = v; };
+ctx.setAccountProxyMeta = v => { ctx.accountProxyMeta = v; };
+ctx.setPollAutoRefresh = v => { ctx.pollAutoRefresh = v; };
+ctx.setPollIntervalMs = v => { ctx.pollIntervalMs = v; };
+ctx.setUpdateBusy = v => { ctx.updateBusy = v; };
+ctx.setUpdateData = v => { ctx.updateData = v; };
 vm.createContext(ctx);
 vm.runInContext(src.slice(start, end) + '\nthis.loadOverview = loadOverview;', ctx);
 (async () => {

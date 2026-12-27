@@ -1,8 +1,7 @@
 /* qr.js — 精简 QR 编码器（券码 + 登录授权链接用）
  *
- * 拆自 internal/panel/app.js。模块之间通过共享运行时命名空间（globalThis）协作，
- * 入口 app.js 按原文件顺序 import 本模块，保证初始化顺序与原单文件一致。
- * 共享状态声明写作 globalThis.X = ...（测试用的合并源码会还原为 let X = ...）。
+ * 拆自 internal/panel/app.js。模块之间用显式 import/export 协作（依赖来自 `./模块.js`）；
+ * 共享状态是各模块导出的 `export let`，入口 app.js 按顺序 import 各模块完成加载。
  */
 /* ── 精简 QR 编码器（券码 + 登录授权链接用）────────────────────────────
    规格子集：byte 模式、ECC L、版本 1-6（v6 两块相等，需交织）、固定掩码 0。
@@ -10,30 +9,25 @@
    可扫描性；已用 python qrcode 库对多输入多版本做逐像素交叉验证
    （强制 byte 模式 + mask 0，5/5 全部 diff=0）。面板 CSP 只允许 self，外链 QR 服务不可用。 */
 // GF(256) 对数/指数表（本原多项式 0x11d）
-const QR_EXP = new Array(512), QR_LOG = new Array(256);
-globalThis.QR_EXP = QR_EXP; /* wb-export */
-globalThis.QR_LOG = QR_LOG; /* wb-export */
+export const QR_EXP = new Array(512), QR_LOG = new Array(256);
 (() => {
   let x = 1;
   for (let i = 0; i < 255; i++) { QR_EXP[i] = x; QR_LOG[x] = i; x <<= 1; if (x & 0x100) x ^= 0x11d; }
   for (let i = 255; i < 512; i++) QR_EXP[i] = QR_EXP[i - 255];
 })();
-const gmul = (a, b) => (a && b) ? QR_EXP[QR_LOG[a] + QR_LOG[b]] : 0;
-globalThis.gmul = gmul; /* wb-export */
+export const gmul = (a, b) => (a && b) ? QR_EXP[QR_LOG[a] + QR_LOG[b]] : 0;
 
 // 各版本参数（下标 = 版本-1）：[数据码字总数, 每块纠错码字数, 块数]，ECC L。
 // v1-5 单块（免交织）；v6 两块相等各 68 数据字。授权链接约 108 字节，v5 上限 106
 // 差两个字节，正好卡在版本边界上，所以必须补 v6。
-const QR_V = [[19, 7, 1], [34, 10, 1], [55, 15, 1], [80, 20, 1], [108, 26, 1], [136, 18, 2], [156, 20, 2], [194, 24, 2], [232, 30, 2]];
-globalThis.QR_V = QR_V; /* wb-export */
+export const QR_V = [[19, 7, 1], [34, 10, 1], [55, 15, 1], [80, 20, 1], [108, 26, 1], [136, 18, 2], [156, 20, 2], [194, 24, 2], [232, 30, 2]];
 // 对齐图案中心坐标（v2+；与定位图案重叠的位置在放置时跳过）
-const QR_ALIGN = [[], [6, 18], [6, 22], [6, 26], [6, 30], [6, 34], [6, 22, 38], [6, 24, 42], [6, 26, 46]];
-globalThis.QR_ALIGN = QR_ALIGN; /* wb-export */
-const QR_MASK = (r, c) => (r + c) % 2 === 0;
-globalThis.QR_MASK = QR_MASK; /* wb-export */ // 掩码模式 0
+export const QR_ALIGN = [[], [6, 18], [6, 22], [6, 26], [6, 30], [6, 34], [6, 22, 38], [6, 24, 42], [6, 26, 46]];
+export const QR_MASK = (r, c) => (r + c) % 2 === 0;
+// 掩码模式 0
 
 // 生成多项式（最高次系数在前，g[0] 恒为 1）
-function qrGenPoly(deg) {
+export function qrGenPoly(deg) {
   let g = [1];
   for (let i = 0; i < deg; i++) {
     const a = QR_EXP[i], ng = new Array(g.length + 1).fill(0);
@@ -44,10 +38,9 @@ function qrGenPoly(deg) {
   }
   return g;
 }
-globalThis.qrGenPoly = qrGenPoly; /* wb-export */
 
 // Reed-Solomon 求余（综合除法），返回 deg 个纠错码字
-function rsRem(data, deg) {
+export function rsRem(data, deg) {
   const g = qrGenPoly(deg);
   const res = data.concat(new Array(deg).fill(0));
   for (let i = 0; i < data.length; i++) {
@@ -56,10 +49,9 @@ function rsRem(data, deg) {
   }
   return res.slice(data.length);
 }
-globalThis.rsRem = rsRem; /* wb-export */
 
 // 文本 → 码字流（byte 模式：0100 + 8 位计数 + 数据 + 终止符 + 0xEC/0x11 填充）
-function qrDataCodewords(text, dataCap) {
+export function qrDataCodewords(text, dataCap) {
   const bytes = Array.from(new TextEncoder().encode(text));
   const bits = [];
   const push = (val, n) => { for (let i = n - 1; i >= 0; i--) bits.push((val >> i) & 1); };
@@ -77,10 +69,9 @@ function qrDataCodewords(text, dataCap) {
   for (let p = 0; out.length < dataCap; p ^= 1) out.push(p ? 0x11 : 0xEC);
   return out;
 }
-globalThis.qrDataCodewords = qrDataCodewords; /* wb-export */
 
 // 主入口：text → 布尔矩阵（true=深色模块）
-function qrMatrix(text) {
+export function qrMatrix(text) {
   const bytes = Array.from(new TextEncoder().encode(text));
   // 版本选择：需求 ≈ 2 码字头 + 文本长度，取首个放得下的版本
   let ver = 0;
@@ -175,14 +166,12 @@ function qrMatrix(text) {
   }
   return M;
 }
-globalThis.qrMatrix = qrMatrix; /* wb-export */
 
 // 矩阵 → SVG（quiet zone 4 模块）
-function qrSVG(M, px) {
+export function qrSVG(M, px) {
   const n = M.length, q = 4, total = n + q * 2;
   let s = '<svg viewBox="0 0 ' + total + ' ' + total + '" width="' + px + '" height="' + px + '" shape-rendering="crispEdges" role="img" style="background:#fff">';
   for (let r = 0; r < n; r++) for (let c = 0; c < n; c++)
     if (M[r][c]) s += '<rect x="' + (c + q) + '" y="' + (r + q) + '" width="1" height="1"/>';
   return s + '</svg>';
 }
-globalThis.qrSVG = qrSVG; /* wb-export */

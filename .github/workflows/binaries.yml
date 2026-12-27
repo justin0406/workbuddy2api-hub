@@ -31,6 +31,12 @@ jobs:
       - name: test
         run: go test ./...
 
+      # 控制面核心包并发竞态门禁：只在非 PR（push main / tag / 手动触发）上跑，
+      # 不拖慢 PR 反馈；PR 仍由上面的 go test ./... 覆盖功能正确性。
+      - name: race (control plane)
+        if: github.event_name != 'pull_request'
+        run: go test -race -count=1 ./internal/panel ./internal/usage ./internal/scheduler ./internal/proxypool ./internal/safefile ./internal/taskhist ./internal/redisstore ./internal/debugcap ./internal/httpauth ./internal/balance
+
       # 出站头与官方真机夹具对拍（默认跳过，CI 显式开启作门禁）。
       # 夹具是 WorkBuddy 桌面端真机抓包原文；头名/大小写/值漂移都会红（UA 与 X-IDE-Version 的版本号只比形态）。
       # 改夹具必须同时说明抓包依据，否则等于自己给自己放水。

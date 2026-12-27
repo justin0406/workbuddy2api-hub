@@ -2,6 +2,7 @@ package usage
 
 import (
 	"encoding/json"
+	"github.com/justin0406/workbuddy2api-hub/internal/cst"
 	"os"
 	"path/filepath"
 	"testing"
@@ -146,7 +147,7 @@ func TestShardRetentionCleanup(t *testing.T) {
 	if got := r2.Snapshot(0, nil).Totals.TotalTokens; got != 8 {
 		t.Fatalf("清理后重启 totals=%d, want 8", got)
 	}
-	from := time.Date(oldAt.Year(), oldAt.Month(), oldAt.Day(), 0, 0, 0, 0, time.Local)
+	from := time.Date(oldAt.Year(), oldAt.Month(), oldAt.Day(), 0, 0, 0, 0, cst.Loc)
 	to := from.Add(23 * time.Hour)
 	if got := r2.SnapshotWindow(Window{From: from, To: to}, nil, nil).Totals.TotalTokens; got != 5 {
 		t.Fatalf("冷存里的旧日桶窗口查询=%d, want 5", got)

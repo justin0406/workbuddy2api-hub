@@ -1,6 +1,7 @@
 package balance
 
 import (
+	"github.com/justin0406/workbuddy2api-hub/internal/cst"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -13,7 +14,7 @@ import (
 func fixedClock(t time.Time) func() time.Time { return func() time.Time { return t } }
 
 func TestAddRespectsInterval(t *testing.T) {
-	now := time.Date(2026, 9, 16, 10, 0, 0, 0, time.Local)
+	now := time.Date(2026, 9, 16, 10, 0, 0, 0, cst.Loc)
 	r := New("")
 	cur := now
 	r.clock = func() time.Time { return cur }
@@ -52,7 +53,7 @@ func TestAddSkipsEmptyUID(t *testing.T) {
 
 // 关键行为：超期原始点折叠为日粒度，每账号每天只留「当日最后一个值」。
 func TestRollupFoldsToDailyKeepLast(t *testing.T) {
-	base := time.Date(2026, 8, 1, 0, 0, 0, 0, time.Local)
+	base := time.Date(2026, 8, 1, 0, 0, 0, 0, cst.Loc)
 	r := New("")
 	// 手工构造 3 天前的多个点（同一天 3 个，值递增）
 	d0 := base
@@ -79,7 +80,7 @@ func TestRollupFoldsToDailyKeepLast(t *testing.T) {
 
 // 多账号折叠互相独立：同名日不同账号不得互相覆盖。
 func TestRollupPerUID(t *testing.T) {
-	base := time.Date(2026, 8, 1, 0, 0, 0, 0, time.Local)
+	base := time.Date(2026, 8, 1, 0, 0, 0, 0, cst.Loc)
 	r := New("")
 	r.points = []Point{
 		{TS: base.Unix(), UID: "u1", Credits: 100},
@@ -93,7 +94,7 @@ func TestRollupPerUID(t *testing.T) {
 
 // 未超期的点不得被折叠（边界：刚过 detailedKeep 才折）。
 func TestRollupKeepsRecent(t *testing.T) {
-	now := time.Date(2026, 9, 16, 10, 0, 0, 0, time.Local)
+	now := time.Date(2026, 9, 16, 10, 0, 0, 0, cst.Loc)
 	r := New("")
 	r.points = []Point{{TS: now.Add(-time.Hour).Unix(), UID: "u1", Credits: 999}}
 	r.Rollup(now)
@@ -104,10 +105,10 @@ func TestRollupKeepsRecent(t *testing.T) {
 
 // 超期日粒度点应被丢弃（dayKeep 上限）。
 func TestRollupPrunesOldDays(t *testing.T) {
-	now := time.Date(2026, 9, 16, 10, 0, 0, 0, time.Local)
+	now := time.Date(2026, 9, 16, 10, 0, 0, 0, cst.Loc)
 	old := now.Add(-400 * 24 * time.Hour)
 	r := New("")
-	r.points = []Point{{TS: old.Unix(), UID: "u1", Credits: 1, Day: old.In(time.Local).Format(dayLayout)}}
+	r.points = []Point{{TS: old.Unix(), UID: "u1", Credits: 1, Day: old.In(cst.Loc).Format(dayLayout)}}
 	r.Rollup(now)
 	if len(r.points) != 0 {
 		t.Errorf("超期日点应被丢弃, 得到 %d", len(r.points))
@@ -115,7 +116,7 @@ func TestRollupPrunesOldDays(t *testing.T) {
 }
 
 func TestSnapshotSeriesStats(t *testing.T) {
-	now := time.Date(2026, 9, 16, 10, 0, 0, 0, time.Local)
+	now := time.Date(2026, 9, 16, 10, 0, 0, 0, cst.Loc)
 	r := New("")
 	r.points = []Point{
 		{TS: now.Add(-2 * time.Hour).Unix(), UID: "u1", Credits: 1000},
@@ -143,7 +144,7 @@ func TestSnapshotSeriesStats(t *testing.T) {
 
 // since 过滤：只返回窗口内的点。
 func TestSnapshotSinceFilter(t *testing.T) {
-	now := time.Date(2026, 9, 16, 10, 0, 0, 0, time.Local)
+	now := time.Date(2026, 9, 16, 10, 0, 0, 0, cst.Loc)
 	r := New("")
 	r.points = []Point{
 		{TS: now.Add(-48 * time.Hour).Unix(), UID: "u1", Credits: 1},
@@ -162,7 +163,7 @@ func TestSnapshotSinceFilter(t *testing.T) {
 func TestPersistAndReload(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "balance_history.json")
-	now := time.Date(2026, 9, 16, 10, 0, 0, 0, time.Local)
+	now := time.Date(2026, 9, 16, 10, 0, 0, 0, cst.Loc)
 
 	r := New(path)
 	r.clock = fixedClock(now)
@@ -238,7 +239,7 @@ func TestNilRecorderSafe(t *testing.T) {
 // 触达所有账号 → 同一窗口只有"抢到"的账号落点，其余被静默丢弃，症状是
 // 「多个账号只有一条线」。单账号时该缺陷不显形，故当初漏测——本用例专门钉住它。
 func TestAddThrottleIsPerAccount(t *testing.T) {
-	now := time.Date(2026, 9, 16, 10, 0, 0, 0, time.Local)
+	now := time.Date(2026, 9, 16, 10, 0, 0, 0, cst.Loc)
 	r := New("")
 	cur := now
 	r.clock = func() time.Time { return cur }
@@ -284,7 +285,7 @@ func TestAddThrottleIsPerAccount(t *testing.T) {
 func TestReloadRestoresPerAccountThrottle(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "b.json")
-	t0 := time.Date(2026, 9, 16, 10, 0, 0, 0, time.Local)
+	t0 := time.Date(2026, 9, 16, 10, 0, 0, 0, cst.Loc)
 
 	r := New(path)
 	cur := t0
@@ -317,8 +318,8 @@ func TestReloadRestoresPerAccountThrottle(t *testing.T) {
 
 // 每日聚合：口径 = 末值 − 首值；跨日要正确切分。
 func TestDailyOfBasic(t *testing.T) {
-	d1 := time.Date(2026, 9, 16, 8, 0, 0, 0, time.Local)
-	d2 := time.Date(2026, 9, 17, 8, 0, 0, 0, time.Local)
+	d1 := time.Date(2026, 9, 16, 8, 0, 0, 0, cst.Loc)
+	d2 := time.Date(2026, 9, 17, 8, 0, 0, 0, cst.Loc)
 	pts := []Point{
 		{TS: d1.Unix(), Credits: 1000},
 		{TS: d1.Add(30 * time.Minute).Unix(), Credits: 900},
@@ -326,7 +327,7 @@ func TestDailyOfBasic(t *testing.T) {
 		{TS: d2.Unix(), Credits: 1200},
 		{TS: d2.Add(30 * time.Minute).Unix(), Credits: 1100}, // 9/17 末值 1100 → 变化 -100
 	}
-	now := time.Date(2026, 9, 18, 10, 0, 0, 0, time.Local) // 站在 9/18 看，两天都已过完
+	now := time.Date(2026, 9, 18, 10, 0, 0, 0, cst.Loc) // 站在 9/18 看，两天都已过完
 	got := dailyOf(pts, now)
 	if len(got) != 2 {
 		t.Fatalf("应 2 天, 得到 %d", len(got))
@@ -347,7 +348,7 @@ func TestDailyOfBasic(t *testing.T) {
 
 // ⭐ 关键边界：今日必须标记为「不完整」——否则"今天只涨一点"会被误读。
 func TestDailyOfTodayNotFull(t *testing.T) {
-	now := time.Date(2026, 9, 17, 10, 0, 0, 0, time.Local)
+	now := time.Date(2026, 9, 17, 10, 0, 0, 0, cst.Loc)
 	// 今日只采了 3 点（远少于 expectedPerDay=40）
 	pts := []Point{
 		{TS: now.Add(-2 * time.Hour).Unix(), Credits: 500},
@@ -365,12 +366,12 @@ func TestDailyOfTodayNotFull(t *testing.T) {
 
 // 历史完整日（点数达标）应标记 Full=true。
 func TestDailyOfPastFullDay(t *testing.T) {
-	day := time.Date(2026, 9, 16, 0, 0, 0, 0, time.Local)
+	day := time.Date(2026, 9, 16, 0, 0, 0, 0, cst.Loc)
 	var pts []Point
 	for i := 0; i < 48; i++ { // 全天 48 点
 		pts = append(pts, Point{TS: day.Add(time.Duration(i) * 30 * time.Minute).Unix(), Credits: 1000 - int64(i)})
 	}
-	now := time.Date(2026, 9, 17, 12, 0, 0, 0, time.Local)
+	now := time.Date(2026, 9, 17, 12, 0, 0, 0, cst.Loc)
 	got := dailyOf(pts, now)
 	if len(got) != 1 || !got[0].Full {
 		t.Errorf("48 点的历史日应 Full=true, 得到 %+v", got)
@@ -379,12 +380,12 @@ func TestDailyOfPastFullDay(t *testing.T) {
 
 // 点数不足的历史日（服务中途启用）也应标记不完整。
 func TestDailyOfPastPartialDay(t *testing.T) {
-	day := time.Date(2026, 9, 16, 20, 0, 0, 0, time.Local)
+	day := time.Date(2026, 9, 16, 20, 0, 0, 0, cst.Loc)
 	pts := []Point{
 		{TS: day.Unix(), Credits: 100},
 		{TS: day.Add(30 * time.Minute).Unix(), Credits: 90},
 	}
-	now := time.Date(2026, 9, 17, 12, 0, 0, 0, time.Local)
+	now := time.Date(2026, 9, 17, 12, 0, 0, 0, cst.Loc)
 	got := dailyOf(pts, now)
 	if len(got) != 1 {
 		t.Fatalf("应 1 天, 得到 %d", len(got))
@@ -402,7 +403,7 @@ func TestDailyOfEmpty(t *testing.T) {
 
 // Snapshot 应把 daily 一并带出（前端每日对照视图的数据来源）。
 func TestSnapshotIncludesDaily(t *testing.T) {
-	base := time.Date(2026, 9, 16, 8, 0, 0, 0, time.Local)
+	base := time.Date(2026, 9, 16, 8, 0, 0, 0, cst.Loc)
 	r := New("")
 	r.points = []Point{
 		{TS: base.Unix(), UID: "u1", Credits: 1000},
@@ -424,7 +425,7 @@ func TestSnapshotIncludesDaily(t *testing.T) {
 // 供前端分域切换（cn 与 global 的积分不可跨域求和）。
 func TestSetRealmAppearsInSnapshot(t *testing.T) {
 	r := New("")
-	now := time.Date(2026, 9, 17, 10, 0, 0, 0, time.Local)
+	now := time.Date(2026, 9, 17, 10, 0, 0, 0, cst.Loc)
 	r.clock = func() time.Time { return now }
 	r.SetRealm("uid-cn", "cn")
 	r.SetRealm("uid-global", "global")
@@ -495,7 +496,7 @@ func TestSetRealmNotPersisted(t *testing.T) {
 func TestDailyConsumedGained(t *testing.T) {
 	r := New("")
 	// 逐点推进时钟，全部落在同一天内
-	base := time.Date(2026, 9, 17, 10, 0, 0, 0, time.Local)
+	base := time.Date(2026, 9, 17, 10, 0, 0, 0, cst.Loc)
 	cur := base
 	r.clock = func() time.Time { return cur }
 	step := 31 * time.Minute
@@ -529,7 +530,7 @@ func TestDailyConsumedGained(t *testing.T) {
 // 昨日末值 → 今日首值 的差值属于隔夜变化，不是今天的消耗/到账。
 func TestDailyConsumedNotCrossDay(t *testing.T) {
 	r := New("")
-	cur := time.Date(2026, 9, 16, 23, 30, 0, 0, time.Local)
+	cur := time.Date(2026, 9, 16, 23, 30, 0, 0, cst.Loc)
 	r.clock = func() time.Time { return cur }
 	step := 31 * time.Minute
 
@@ -568,7 +569,7 @@ func TestDailyConsumedNotCrossDay(t *testing.T) {
 // TestDailyZeroFlowIsZero 余额全程不变时，消耗/到账必须都是 0（不是负值、不是残留）。
 func TestDailyZeroFlowIsZero(t *testing.T) {
 	r := New("")
-	cur := time.Date(2026, 9, 17, 10, 0, 0, 0, time.Local)
+	cur := time.Date(2026, 9, 17, 10, 0, 0, 0, cst.Loc)
 	r.clock = func() time.Time { return cur }
 	for i := 0; i < 3; i++ {
 		r.Add("u1", 349)
@@ -588,7 +589,7 @@ func TestDailyZeroFlowIsZero(t *testing.T) {
 // 历史显示为「30 天前每天消耗 0」，数字看着正常，但**是错的**（数据被丢掉了）。
 // 这类"静默归零"比报错危险：没有异常、没有空值，只有错的 0。
 func TestRollupKeepsFlows(t *testing.T) {
-	base := time.Date(2026, 8, 1, 0, 0, 0, 0, time.Local)
+	base := time.Date(2026, 8, 1, 0, 0, 0, 0, cst.Loc)
 	r := New("")
 	// 同日 5 点：500 -> 480（跌 20）-> 600（涨 120）-> 600 -> 550（跌 50）
 	// 期望：consumed = 20 + 50 = 70，gained = 120
@@ -635,7 +636,7 @@ func TestRollupKeepsFlows(t *testing.T) {
 
 // TestRollupFlowsPerDayIndependent 折叠时按日分组，消耗/到账不得串天。
 func TestRollupFlowsPerDayIndependent(t *testing.T) {
-	base := time.Date(2026, 8, 1, 0, 0, 0, 0, time.Local)
+	base := time.Date(2026, 8, 1, 0, 0, 0, 0, cst.Loc)
 	r := New("")
 	r.points = []Point{
 		{TS: base.Unix(), UID: "u1", Credits: 1000},

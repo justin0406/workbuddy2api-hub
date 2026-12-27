@@ -1,32 +1,30 @@
 /* packages.js — 积分构成与余额趋势：套餐明细、过期分布、余额曲线
  *
- * 拆自 internal/panel/app.js。模块之间通过共享运行时命名空间（globalThis）协作，
- * 入口 app.js 按原文件顺序 import 本模块，保证初始化顺序与原单文件一致。
- * 共享状态声明写作 globalThis.X = ...（测试用的合并源码会还原为 let X = ...）。
+ * 拆自 internal/panel/app.js。模块之间用显式 import/export 协作（依赖来自 `./模块.js`）；
+ * 共享状态是各模块导出的 `export let`，入口 app.js 按顺序 import 各模块完成加载。
  */
+import { $, api, esc, restOpen } from './core.js';
+import { fmtTok } from './usage.js';
+import { remarkName, remarkText } from './remarks.js';
 /* ── 积分构成 ─────────────────────────────────────────────────────── */
 // 套餐标签（后端 pool.ClassifyPlan 判定，unknown 不显示）：一眼看出该指望哪个号。
-const PLAN_LABELS = { free: '免费版', trial: '体验版', activity: '活动号', standard: '标准版' };
-globalThis.PLAN_LABELS = PLAN_LABELS; /* wb-export */
+export const PLAN_LABELS = { free: '免费版', trial: '体验版', activity: '活动号', standard: '标准版' };
 /* 一个账号的余额是若干积分包之和。包按来源命名（「国内运营裂变包」「拉新权益包」
    「个人体验版」…），面额从 6 到 1500 不等，且**按次发放**。所以两个任务完成度
    完全一致的账号，余额可能差上千——差别只在包里。这里把逐包明细摊开，并给每个
    包名一个稳定配色，跨账号对比时同色即同类。 */
 
-const PK_COLORS = ['#4f8cff', '#25b08b', '#e8a33d', '#c96bd6', '#e2607a',
+export const PK_COLORS = ['#4f8cff', '#25b08b', '#e8a33d', '#c96bd6', '#e2607a',
                    '#5aa9e6', '#8fbf3f', '#b58b5a', '#7d8fa8', '#d4785c'];
-globalThis.PK_COLORS = PK_COLORS; /* wb-export */
-const PK_ACCOUNT_COLORS = ['#4f8cff', '#25b08b', '#e8a33d', '#c96bd6',
+export const PK_ACCOUNT_COLORS = ['#4f8cff', '#25b08b', '#e8a33d', '#c96bd6',
                            '#e2607a', '#20a4a4', '#8fbf3f', '#d4785c',
                            '#7c83db', '#c48a2f', '#b45f8c', '#5aa9e6'];
-globalThis.PK_ACCOUNT_COLORS = PK_ACCOUNT_COLORS; /* wb-export */
 
-function pkColor(i) { return PK_COLORS[i % PK_COLORS.length]; }
-globalThis.pkColor = pkColor; /* wb-export */
+export function pkColor(i) { return PK_COLORS[i % PK_COLORS.length]; }
 
 
 // pkAccountColorMap 按 UID 稳定分配颜色：排序后分配，账号刷新/重排不会换色。
-function pkAccountColorMap(list) {
+export function pkAccountColorMap(list) {
   const uids = (list || [])
     .filter(a => a && !a.error && a.uid)
     .map(a => String(a.uid))
@@ -35,11 +33,10 @@ function pkAccountColorMap(list) {
   uids.forEach((uid, i) => colors.set(uid, PK_ACCOUNT_COLORS[i % PK_ACCOUNT_COLORS.length]));
   return colors;
 }
-globalThis.pkAccountColorMap = pkAccountColorMap; /* wb-export */
 
 /* pkBySource 把包按名称归并，得到「来源 → 面额/余额/个数」。这是对比的关键视图：
    两个号的差异一定体现在某几个来源的面额上。 */
-function pkBySource(packs) {
+export function pkBySource(packs) {
   const m = new Map();
   for (const p of packs) {
     // 分组键用 code + name，而不是只 name：上游给「首登赠送」和普通活动包用了
@@ -63,27 +60,22 @@ function pkBySource(packs) {
   }
   return [...m.values()].sort((a, b) => b.size - a.size);
 }
-globalThis.pkBySource = pkBySource; /* wb-export */
 
-const PK_DAY_MS = 24 * 3600 * 1000;
-globalThis.PK_DAY_MS = PK_DAY_MS; /* wb-export */
+export const PK_DAY_MS = 24 * 3600 * 1000;
 
-const PK_DEFAULT_DETAIL_LIMIT = 5;
-globalThis.PK_DEFAULT_DETAIL_LIMIT = PK_DEFAULT_DETAIL_LIMIT; /* wb-export */
+export const PK_DEFAULT_DETAIL_LIMIT = 5;
 
-function pkDetailLimitValue(raw) {
+export function pkDetailLimitValue(raw) {
   const n = Number(raw);
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : PK_DEFAULT_DETAIL_LIMIT;
 }
-globalThis.pkDetailLimitValue = pkDetailLimitValue; /* wb-export */
 
-function pkDetailLimit(cfg) {
+export function pkDetailLimit(cfg) {
   return pkDetailLimitValue(cfg && cfg.panel && cfg.panel.package_detail_limit);
 }
-globalThis.pkDetailLimit = pkDetailLimit; /* wb-export */
 
 // pkExpiryMs 包到期毫秒时间戳：到期分布（#59）与明细排序（#61）共用这一份。
-function pkExpiryMs(p) {
+export function pkExpiryMs(p) {
   const raw = Number(p && p.expires_at);
   if (Number.isFinite(raw) && raw > 0) return raw;
   const text = String((p && p.end_time) || '').trim();
@@ -93,15 +85,13 @@ function pkExpiryMs(p) {
   const parsed = Date.parse(iso);
   return Number.isFinite(parsed) ? parsed : null;
 }
-globalThis.pkExpiryMs = pkExpiryMs; /* wb-export */
 
-function pkCreditOpacity(days) {
+export function pkCreditOpacity(days) {
   if (days == null || !Number.isFinite(Number(days))) return 1;
   return 0.25 + 0.75 * Math.max(0, Math.min(29, Number(days) - 1)) / 29;
 }
-globalThis.pkCreditOpacity = pkCreditOpacity; /* wb-export */
 
-function pkExpiryText(expiresAt) {
+export function pkExpiryText(expiresAt) {
   if (!expiresAt) return '无到期时间';
   const diff = expiresAt - Date.now();
   if (diff <= 0) return '已到期';
@@ -111,9 +101,8 @@ function pkExpiryText(expiresAt) {
   if (hours < 24) return '剩余 ' + hours + ' 小时';
   return '剩余 ' + Math.ceil(diff / PK_DAY_MS) + ' 天';
 }
-globalThis.pkExpiryText = pkExpiryText; /* wb-export */
 
-function pkExpiryDateTime(expiresAt) {
+export function pkExpiryDateTime(expiresAt) {
   if (!expiresAt) return '—';
   return new Date(expiresAt).toLocaleString('zh-CN', {
     timeZone: 'Asia/Shanghai', hour12: false,
@@ -121,9 +110,8 @@ function pkExpiryDateTime(expiresAt) {
     hour: '2-digit', minute: '2-digit', second: '2-digit',
   });
 }
-globalThis.pkExpiryDateTime = pkExpiryDateTime; /* wb-export */
 
-function pkAccountSegments(a, now) {
+export function pkAccountSegments(a, now) {
   let balance = Math.max(0, Number(a.remain || 0));
   const out = [];
   for (const p of a.packages || []) {
@@ -147,11 +135,10 @@ function pkAccountSegments(a, now) {
     return (x.expiresAt || 0) - (y.expiresAt || 0);
   });
 }
-globalThis.pkAccountSegments = pkAccountSegments; /* wb-export */
 
 // summarizeCreditDays 对齐 WorkDaddy：按精确剩余天数逐行聚合，无有效到期时间的余额
 // 不进入图表，也不猜测到期日。账号内先按总余额约束逐包金额，避免上游重复记录膨胀。
-function summarizeCreditDays(list, now) {
+export function summarizeCreditDays(list, now) {
   const buckets = new Map();
   let unavailable = 0;
   for (const a of list || []) {
@@ -179,9 +166,8 @@ function summarizeCreditDays(list, now) {
   }
   return { rows, accountCount: (list || []).length, unavailable };
 }
-globalThis.summarizeCreditDays = summarizeCreditDays; /* wb-export */
 
-function renderExpiryDistribution(list, now) {
+export function renderExpiryDistribution(list, now) {
   const summary = summarizeCreditDays(list, now);
   const colors = pkAccountColorMap(list);
   const rows = summary.rows.map(row => {
@@ -224,11 +210,10 @@ function renderExpiryDistribution(list, now) {
     (legend ? '<div class="pk-expiry-legend">' + legend + '</div>' : '') +
     '<div class="pk-expiry-foot">' + esc(foot) + '</div>';
 }
-globalThis.renderExpiryDistribution = renderExpiryDistribution; /* wb-export */
 
 // pkDetailGroups 只服务单账号逐包明细：正余额包先按到期时间挑选默认展示项，
 // 其余正余额包与已用完包分别折叠；同一到期时间按面额降序。
-function pkDetailCompare(a, b) {
+export function pkDetailCompare(a, b) {
   const sizeOf = p => {
     const n = Number(p && p.size);
     return Number.isFinite(n) ? n : 0;
@@ -239,9 +224,8 @@ function pkDetailCompare(a, b) {
   if (ea != null && eb != null && ea !== eb) return ea - eb;
   return sizeOf(b) - sizeOf(a);
 }
-globalThis.pkDetailCompare = pkDetailCompare; /* wb-export */
 
-function pkDetailGroups(packs, limit) {
+export function pkDetailGroups(packs, limit) {
   const active = [], used = [];
   let usedSize = 0, restSize = 0, restRemain = 0;
   for (const p of packs || []) {
@@ -266,9 +250,8 @@ function pkDetailGroups(packs, limit) {
   }
   return { visible, rest, used, restSize, restRemain, usedSize };
 }
-globalThis.pkDetailGroups = pkDetailGroups; /* wb-export */
 
-function renderPackages(d, detailLimit) {
+export function renderPackages(d, detailLimit) {
   const list = (d.accounts || []);
   const now = Date.now();
   renderExpiryDistribution(list, now);
@@ -378,7 +361,6 @@ function renderPackages(d, detailLimit) {
       '</tr></thead><tbody>' + rows + restSummary + usedSummary + '</tbody></table></div></div>';
   }).join('');
 }
-globalThis.renderPackages = renderPackages; /* wb-export */
 
 if ($('pkDetail')) $('pkDetail').addEventListener('click', ev => {
   const btn = ev.target.closest('button[data-pk-group]');
@@ -417,7 +399,7 @@ if ($('pkDetail')) $('pkDetail').addEventListener('click', ev => {
    日均需耗随之偏小）。默认只展开最近到期的 3 个账号，其余收纳。 */
 // expCSTDate 把时间戳格式化成 UTC+8 的自然日（YYYY-MM-DD）。上游到期字段与后端
 // credits_expiry_buckets.date 都是 +08 口径，前端不能拿浏览器本地时区去截日期。
-function expCSTDate(value) {
+export function expCSTDate(value) {
   const d = value instanceof Date ? value : new Date(value);
   if (isNaN(d.getTime())) return '';
   const parts = new Intl.DateTimeFormat('en-US', {
@@ -426,9 +408,8 @@ function expCSTDate(value) {
   const part = t => (parts.find(x => x.type === t) || {}).value || '';
   return part('year') + '-' + part('month') + '-' + part('day');
 }
-globalThis.expCSTDate = expCSTDate; /* wb-export */
 
-function expBucketList(a) {
+export function expBucketList(a) {
   const raw = Array.isArray(a && a.credits_expiry_buckets) ? a.credits_expiry_buckets : [];
   const out = [];
   for (const b of raw) {
@@ -448,19 +429,17 @@ function expBucketList(a) {
   }
   return [];
 }
-globalThis.expBucketList = expBucketList; /* wb-export */
 
 // expDayDiff 按 UTC+8 自然日算剩余天数：今天=0、明天=1。不拿精确时间戳 ceil——
 // 那会把明天/今天多算一天，日均需耗随之偏小（旧快照的口径问题）。
-function expDayDiff(dateStr) {
+export function expDayDiff(dateStr) {
   const ms = Date.parse(dateStr + 'T00:00:00+08:00');
   const base = Date.parse(expCSTDate(Date.now()) + 'T00:00:00+08:00');
   if (!Number.isFinite(ms) || !Number.isFinite(base)) return null;
   return Math.round((ms - base) / PK_DAY_MS);
 }
-globalThis.expDayDiff = expDayDiff; /* wb-export */
 
-function renderExpirySnapshot(d) {
+export function renderExpirySnapshot(d) {
   /* 三档：可用（顶部）/ 已暂停（中间）/ 已禁用（底部）。
      - 已禁用：不参与选号、积分无法消耗；余额后台刷新还会跳过它
        （schedule.include_disabled_in_tasks=false），数据停在最后一次成功刷新，日期一过又会被
@@ -621,20 +600,18 @@ function renderExpirySnapshot(d) {
     ? noteParts.join(' · ') + ' · ' + cadence + ' · 明细见「积分构成」'
     : '暂无未来到期批次';
 }
-globalThis.renderExpirySnapshot = renderExpirySnapshot; /* wb-export */
 
 /* 到期提醒三档的收起行文案：{n} 由按钮上的 data-exp-n 填。rest = 「其余账号」收纳，
    paused = 已暂停（中间一档），off = 已禁用（底部一档）。三档各存各的展开态，互不牵连。 */
-const EXP_GROUP_LABEL = {
+export const EXP_GROUP_LABEL = {
   rest: ['其余 {n} 个账号，展开', '收起其余 {n} 个账号'],
   paused: ['已暂停 {n} 个（不参与选号，仍计入合计），展开', '收起已暂停 {n} 个'],
   off: ['另有 {n} 个已禁用账号（不可消耗），展开', '收起 {n} 个已禁用账号'],
 };
-globalThis.EXP_GROUP_LABEL = EXP_GROUP_LABEL; /* wb-export */
 
 // 按 restOpen 把指定 tbody 的某个收纳分组落到「展开/收起」状态。渲染重建 innerHTML 后必须
 // 调用一次，否则用户上一次的展开选择会丢（5s 轮询每次都会重建）。
-function applyGroupToggle(body, key, expanded) {
+export function applyGroupToggle(body, key, expanded) {
   if (!body) return;
   const btn = body.querySelector('button[data-exp-' + key + ']');
   if (!btn) return;
@@ -645,12 +622,11 @@ function applyGroupToggle(body, key, expanded) {
   const lb = btn.querySelector('[data-exp-lb]');
   if (lb) lb.textContent = text; else btn.textContent = text;
 }
-globalThis.applyGroupToggle = applyGroupToggle; /* wb-export */
 
 // 收纳行展开/收起（与「积分构成」页 pkDetail 同款：查 data 行 + aria-expanded + 改按钮文案）。
 // 监听挂在 tbody 上（渲染替换 innerHTML 不会丢）；到期提醒用本函数。
 // 用户选择写进 restOpen[键]，渲染函数重建 tbody 后调 applyGroupToggle 恢复。
-function bindGroupToggle(id) {
+export function bindGroupToggle(id) {
   const body = $(id);
   if (!body) return;
   body.addEventListener('click', ev => {
@@ -663,5 +639,45 @@ function bindGroupToggle(id) {
     applyGroupToggle(body, key, next);
   });
 }
-globalThis.bindGroupToggle = bindGroupToggle; /* wb-export */
+
 bindGroupToggle('expBody');
+
+/* ── 积分构成缓存与按需拉取（原 vouchers.js；WB-C-20 收拢到 packages.js）────── */
+// 按需拉取（移植上游 8391a05）：packages 是**逐账号实时查上游**，切进本视图就打一次，
+// 账号一多既慢又压上游。有缓存先直接渲染（标注数据年龄），只有首次进入或显式刷新生效。
+export let lastPackages = null;
+export let lastPackagesAt = 0;
+export let lastPkLimit = 0;
+
+// invalidatePackages 账号/凭据/余额变更后作废积分构成与到期明细缓存。
+// 缓存没有 TTL，不加这一处会把旧 401 行一直顶到用户手点刷新——重新登录后
+// 「点检查还是 401」的观感就是这么来的。
+export function invalidatePackages() { lastPackages = null; lastPackagesAt = 0; }
+
+export async function loadPackages(force) {
+  if (!force && lastPackages) {
+    renderPackages(lastPackages, lastPkLimit);
+    const ageMin = Math.floor((Date.now() - lastPackagesAt) / 60000);
+    if (ageMin > 0) $('pkNote').textContent = lastPackages.accounts.length + ' 个账号 · ' + ageMin + ' 分钟前的数据，点「刷新」更新';
+    return;
+  }
+  $('pkSummary').innerHTML = '<div class="empty">查询中…（逐账号向上游实时查询）</div>';
+  $('pkDetail').innerHTML = '';
+  $('pkExpiry').innerHTML = '<div class="pk-expiry-empty">查询中…</div>';
+  try {
+    const [d, c] = await Promise.all([
+      api('packages'),
+      api('config').catch(() => null),
+    ]);
+    lastPackages = d;
+    lastPackagesAt = Date.now();
+    lastPkLimit = pkDetailLimit(c && c.config);
+    renderPackages(d, lastPkLimit);
+  } catch (e) {
+    $('pkSummary').innerHTML = '<div class="empty">读取失败：' + esc(e.message) + '</div>';
+    $('pkExpiry').innerHTML = '<div class="pk-expiry-empty">读取失败：' + esc(e.message) + '</div>';
+  }
+}
+
+// 「刷新」始终实时查：必须显式 force —— 直接 `onclick = loadPackages` 会把事件对象当真值传进去，恒等于强刷。
+if ($('btnPk')) $('btnPk').onclick = () => loadPackages(true);

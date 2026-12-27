@@ -1,11 +1,12 @@
 /* config.js — 配置页：加载/保存、字段映射、时效字段校验
  *
- * 拆自 internal/panel/app.js。模块之间通过共享运行时命名空间（globalThis）协作，
- * 入口 app.js 按原文件顺序 import 本模块，保证初始化顺序与原单文件一致。
- * 共享状态声明写作 globalThis.X = ...（测试用的合并源码会还原为 let X = ...）。
+ * 拆自 internal/panel/app.js。模块之间用显式 import/export 协作（依赖来自 `./模块.js`）；
+ * 共享状态是各模块导出的 `export let`，入口 app.js 按顺序 import 各模块完成加载。
  */
+import { $, LS_KEY, api, cfgLoaded, esc, mdAll, setCfgLoaded, toast } from './core.js';
+import { loadOverview } from './accounts.js';
 /* ── 配置 ─────────────────────────────────────────────────────────── */
-const CFG_MAP = {
+export const CFG_MAP = {
   listen: ['listen'], api_key: ['api_key'],
   package_detail_limit: ['panel', 'package_detail_limit'],
   update_auto_enabled: ['update', 'auto_enabled'], update_auto_time: ['update', 'auto_time'],
@@ -16,7 +17,6 @@ const CFG_MAP = {
   travel_hours: ['schedule', 'travel_hours'], travel_enabled: ['schedule', 'travel_enabled'],
   activity_hours: ['schedule', 'activity_hours'], activity_enabled: ['schedule', 'activity_enabled'],
   web_activity_enabled: ['schedule', 'web_activity_enabled'],
-  growth_hours: ['schedule', 'growth_hours'], growth_enabled: ['schedule', 'growth_enabled'],
   growth_concurrency: ['schedule', 'growth_concurrency'],
   include_disabled_in_tasks: ['schedule', 'include_disabled_in_tasks'],
   keepalive_hours: ['schedule', 'keepalive_hours'], keepalive_enabled: ['schedule', 'keepalive_enabled'],
@@ -90,7 +90,6 @@ const CFG_MAP = {
   cn_chat_base: ['cn', 'chat_base'], cn_billing_base: ['cn', 'billing_base'],
   global_chat_base: ['global', 'chat_base'], global_billing_base: ['global', 'billing_base'],
 };
-globalThis.CFG_MAP = CFG_MAP; /* wb-export */
 /* 「覆盖型」文本字段：空串本身是有意义的取值（= 回落到内置默认），必须照发。
  *
  * 其余文本字段保持「空 = 不下发」的既有语义——那是防误清空的保护，不是 bug：
@@ -104,22 +103,19 @@ globalThis.CFG_MAP = CFG_MAP; /* wb-export */
  *
  * update_proxy / update_mirror 也是覆盖型（后端空串 = 直连/不设代理，issue #399）。
  */
-const CLEARABLE_CFG = new Set(['user_agent', 'prompt_file', 'cn_chat_base', 'cn_billing_base', 'global_chat_base', 'global_billing_base', 'models_bare_realm', 'update_proxy', 'update_mirror']);
-globalThis.CLEARABLE_CFG = CLEARABLE_CFG; /* wb-export */
+export const CLEARABLE_CFG = new Set(['user_agent', 'prompt_file', 'cn_chat_base', 'cn_billing_base', 'global_chat_base', 'global_billing_base', 'models_bare_realm', 'update_proxy', 'update_mirror']);
 
-function dig(obj, path) { return path.reduce((o, k) => (o == null ? undefined : o[k]), obj); }
-globalThis.dig = dig; /* wb-export */
-function put(obj, path, val) {
+export function dig(obj, path) { return path.reduce((o, k) => (o == null ? undefined : o[k]), obj); }
+export function put(obj, path, val) {
   let o = obj;
   for (let i = 0; i < path.length - 1; i++) { if (typeof o[path[i]] !== 'object' || o[path[i]] === null) o[path[i]] = {}; o = o[path[i]]; }
   o[path[path.length - 1]] = val;
 }
-globalThis.put = put; /* wb-export */
 
-async function loadConfig() {
+export async function loadConfig() {
   try {
     const d = await api('config');
-    cfgLoaded = d.config;
+    setCfgLoaded(d.config);
     $('cfgPath').textContent = d.path || '';
     const f = $('cfgForm');
     const managed = d.environment_managed_fields || [];
@@ -150,11 +146,10 @@ async function loadConfig() {
     loadCacheStats(); // 配置页顺带刷新模型缓存时间统计（失败不影响配置回填）
   } catch (e) { toast('读取配置失败：' + e.message, 'err'); }
 }
-globalThis.loadConfig = loadConfig; /* wb-export */
 
 /* 模型缓存时间统计（/panel/api/cache_stats）：每模型样本数、最长命中/失效 P25、建议 TTL 与当前生效值。
    只读展示；自动应用开关与参数在配置表单里（保存即热生效）。 */
-function fmtDurMs(ms) {
+export function fmtDurMs(ms) {
   if (!ms || ms <= 0) return '—';
   const s = Math.round(ms / 1000);
   if (s < 60) return s + 's';
@@ -164,18 +159,15 @@ function fmtDurMs(ms) {
   if (h < 48) return (Math.round(h * 10) / 10) + 'h';
   return (Math.round(h / 24 * 10) / 10) + 'd';
 }
-globalThis.fmtDurMs = fmtDurMs; /* wb-export */
-const CACHE_STAT_SOURCE = { manual: '手动', auto: '自动', last_auto: '上一次生效', global: '全局' };
-globalThis.CACHE_STAT_SOURCE = CACHE_STAT_SOURCE; /* wb-export */
-function fmtIsoShort(s) {
+export const CACHE_STAT_SOURCE = { manual: '手动', auto: '自动', last_auto: '上一次生效', global: '全局' };
+export function fmtIsoShort(s) {
   if (!s) return '—';
   const t = new Date(s);
   if (isNaN(t.getTime())) return String(s);
   const p = n => String(n).padStart(2, '0');
   return p(t.getMonth() + 1) + '-' + p(t.getDate()) + ' ' + p(t.getHours()) + ':' + p(t.getMinutes());
 }
-globalThis.fmtIsoShort = fmtIsoShort; /* wb-export */
-async function loadCacheStats() {
+export async function loadCacheStats() {
   const box = $('cacheStatsBox');
   if (!box) return;
   try {
@@ -208,7 +200,6 @@ async function loadCacheStats() {
     box.innerHTML = '<div class="hint">统计不可用：' + esc(e.message) + '</div>';
   }
 }
-globalThis.loadCacheStats = loadCacheStats; /* wb-export */
 
 /* 默认网关档位不支持提示：选中档位若高于/低于某些模型的支持范围，网关会按
    「≤ 目标档的最高支持档，没有更低的正档则取最低正档」降级（off 不参与降级）。
@@ -217,7 +208,7 @@ globalThis.loadCacheStats = loadCacheStats; /* wb-export */
 
    只在「改了默认档」时才需要重算，但模型目录是异步拉的（可能比配置晚到），
    所以两处都调：配置回填后、模型列表加载后。目录为空时静默隐藏（不编造）。 */
-function refreshEffortDowngradeNote() {
+export function refreshEffortDowngradeNote() {
   const el = $('effortDowngradeNote');
   if (!el) return;
   const sel = $('cfgForm') && $('cfgForm').elements['thinking_default_effort'];
@@ -242,17 +233,15 @@ function refreshEffortDowngradeNote() {
   el.textContent = '⚠ 当前有 ' + downgraded.length + ' 个模型不支持 ' + want + '：' + parts.join('、') +
     '（逐个模型可在「模型与档位」页的「网关档位」列单独指定）';
 }
-globalThis.refreshEffortDowngradeNote = refreshEffortDowngradeNote; /* wb-export */
 // thinkingModeOf 由 thinking.client_priority + override_scope 推导三选一的选中项。
 // 缺省（未写客户端优先）= 客户端优先，与 config 默认值一致。
-function thinkingModeOf(t) {
+export function thinkingModeOf(t) {
   t = t || {};
   if (t.client_priority !== false) return 'client';
   return String(t.override_scope || '').toLowerCase() === 'all' ? 'all' : 'level';
 }
-globalThis.thinkingModeOf = thinkingModeOf; /* wb-export */
 
-function collectConfig() {
+export function collectConfig() {
   const f = $('cfgForm'), out = {};
   for (const [name, path] of Object.entries(CFG_MAP)) {
     const el = f.elements[name];
@@ -301,30 +290,25 @@ function collectConfig() {
   put(out, ['thinking', 'override_scope'], mode === 'all' ? 'all' : 'level');
   return out;
 }
-globalThis.collectConfig = collectConfig; /* wb-export */
 /* Go 时长字段即时校验：空 = 沿用现值（collectConfig 跳过发送）；非空必须是
    ParseDuration 语法（30m / 2h / 600s / 1h30m，可组合可带小数）。与后端
    config.go normalize() 的 time.ParseDuration 同口径，脏值在前端就地标红，
    不再等到保存被拒。 */
 /* 裸 "0" 是 time.ParseDuration 的合法写法（返回 0），出站节拍三个字段的默认值就是 "0"。 */
-const DURATION_RE = /^(0|(\d+(\.\d+)?(ns|us|µs|ms|s|m|h))+)$/;
-globalThis.DURATION_RE = DURATION_RE; /* wb-export */
-const DURATION_FIELDS = ['soft_rate', 'soft_rate_max', 'breaker_cooldown', 'breaker_cooldown_max',
+export const DURATION_RE = /^(0|(\d+(\.\d+)?(ns|us|µs|ms|s|m|h))+)$/;
+export const DURATION_FIELDS = ['soft_rate', 'soft_rate_max', 'breaker_cooldown', 'breaker_cooldown_max',
   'degrade_cooldown', 'degrade_cooldown_max', 'cost_explore_interval', 'balance_window', 'expiring_soon', 'ttl',
   'session_auto_apply_interval', 'session_sample_window',
   'session_eval_interval',
   'keepalive_refresh_window', 'min_dispatch_interval', 'min_dispatch_jitter', 'dispatch_max_wait'];
-globalThis.DURATION_FIELDS = DURATION_FIELDS; /* wb-export */
-const DURATION_TIP = '格式应为 Go 时长：30m / 2h / 600s / 1h30m';
-globalThis.DURATION_TIP = DURATION_TIP; /* wb-export */
-function durationBad(name) {
+export const DURATION_TIP = '格式应为 Go 时长：30m / 2h / 600s / 1h30m';
+export function durationBad(name) {
   const el = $('cfgForm').elements[name];
   if (!el) return false;
   const v = el.value.trim();
   return v !== '' && !DURATION_RE.test(v);
 }
-globalThis.durationBad = durationBad; /* wb-export */
-function markDurationFields() {
+export function markDurationFields() {
   for (const name of DURATION_FIELDS) {
     const el = $('cfgForm').elements[name];
     if (!el) continue;
@@ -333,7 +317,6 @@ function markDurationFields() {
     el.title = bad ? DURATION_TIP : '';
   }
 }
-globalThis.markDurationFields = markDurationFields; /* wb-export */
 $('cfgForm').addEventListener('input', ev => {
   if (DURATION_FIELDS.includes(ev.target.name)) markDurationFields();
 });
@@ -354,8 +337,8 @@ if ($('btnCacheStatsRefresh')) $('btnCacheStatsRefresh').onclick = loadCacheStat
 // （data-realm 标记）。共享配置（无 data-realm）始终显示。保存时仍回传整份配置，
 // 故切换仅控制可见性、不丢字段。域名 base 等各域独立配置由此分开关，与账号池
 // 已有的 accRealmTabs 同构。
-/* wb-state */ globalThis.cfgRealmFilter = 'all';
-function applyCfgRealmFilter() {
+export let cfgRealmFilter = 'all';
+export function applyCfgRealmFilter() {
   // tab 按钮自己也带 data-realm（记录它代表哪个域），必须跳过：否则同一段逻辑在
   // 选「国际版」时会把「全部」「国内版」两个按钮一起隐藏，tab 栏看起来就塌了。
   document.querySelectorAll('#cfgForm [data-realm]').forEach(el => {
@@ -366,7 +349,6 @@ function applyCfgRealmFilter() {
   const tabs = $('cfgRealmTabs');
   if (tabs) tabs.querySelectorAll('button[data-realm]').forEach(b => b.classList.toggle('on', b.dataset.realm === cfgRealmFilter));
 }
-globalThis.applyCfgRealmFilter = applyCfgRealmFilter; /* wb-export */
 if ($('cfgRealmTabs')) {
   $('cfgRealmTabs').addEventListener('click', ev => {
     const btn = ev.target.closest('button[data-realm]');

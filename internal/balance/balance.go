@@ -27,6 +27,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/justin0406/workbuddy2api-hub/internal/cst"
 	"github.com/justin0406/workbuddy2api-hub/internal/safefile"
 )
 
@@ -47,7 +48,7 @@ const (
 	// maxPoints 点数硬上限（所有账号合计）。超过时立即折叠，避免异常把文件撑爆。
 	maxPoints = 200_000
 
-	// dayLayout 日粒度键的格式（本地时区，与用户直觉一致）。
+	// dayLayout 日粒度键的格式（CST 固定时区，与调度/任务历史切日口径一致）。
 	dayLayout = "2006-01-02"
 
 	// expectedPerDay 判定"某日采样完整"所需的最少点数。
@@ -227,7 +228,7 @@ func (r *Recorder) rollupLocked(now time.Time) {
 			kept = append(kept, p)
 			continue
 		}
-		day := time.Unix(p.TS, 0).In(time.Local).Format(dayLayout)
+		day := time.Unix(p.TS, 0).In(cst.Loc).Format(dayLayout)
 		k := key{p.UID, day}
 		f, ok := folds[k]
 		if !ok {
@@ -277,7 +278,7 @@ func (r *Recorder) pruneDaysLocked(now time.Time) {
 			kept = append(kept, p)
 			continue
 		}
-		t, err := time.ParseInLocation(dayLayout, p.Day, time.Local)
+		t, err := time.ParseInLocation(dayLayout, p.Day, cst.Loc)
 		if err == nil && t.Before(cutoff) {
 			dropped++
 			continue
@@ -536,7 +537,7 @@ func dailyOf(pts []Point, now time.Time) []Daily {
 	m := map[string]*acc{}
 	var days []string
 	for _, p := range pts {
-		day := time.Unix(p.TS, 0).In(time.Local).Format(dayLayout)
+		day := time.Unix(p.TS, 0).In(cst.Loc).Format(dayLayout)
 		a, ok := m[day]
 		if !ok {
 			// 折叠点自带当日首值：它只剩末值一个水位，first 不能取自身，
@@ -588,7 +589,7 @@ func dailyOf(pts []Point, now time.Time) []Daily {
 		a.n++
 	}
 	sort.Strings(days)
-	today := now.In(time.Local).Format(dayLayout)
+	today := now.In(cst.Loc).Format(dayLayout)
 	out := make([]Daily, 0, len(days))
 	for _, day := range days {
 		a := m[day]

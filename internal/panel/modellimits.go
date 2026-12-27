@@ -7,7 +7,6 @@
 package panel
 
 import (
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -85,7 +84,7 @@ func (p *Panel) modelLimitsPolicy(w http.ResponseWriter, r *http.Request) {
 		Observe    bool                  `json:"observe"`
 		Policy     *ratelimit.Policy     `json:"policy"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(w, r, panelJSONBodyMax, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad json: "+err.Error())
 		return
 	}
@@ -151,7 +150,7 @@ func (p *Panel) modelLimitsPreview(w http.ResponseWriter, r *http.Request) {
 		Model string                `json:"model"`
 		Limit *ratelimit.ModelLimit `json:"limit"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+	if err := decodeJSONBody(w, r, panelJSONBodyMax, &req); err != nil && !errors.Is(err, io.EOF) {
 		writeErr(w, http.StatusBadRequest, "bad json: "+err.Error())
 		return
 	}
@@ -179,7 +178,7 @@ func (p *Panel) modelLimitsExport(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Format string `json:"format"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+	if err := decodeJSONBody(w, r, panelJSONBodyMax, &req); err != nil && !errors.Is(err, io.EOF) {
 		writeErr(w, http.StatusBadRequest, "bad json: "+err.Error())
 		return
 	}

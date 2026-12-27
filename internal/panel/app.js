@@ -5,8 +5,8 @@
  * models、logs、config、login、polling、tasks、usage、packages、qr、vouchers、charts、
  * events、proxies、modelrules、modellimits、bindings、quotascan、agentconfig。
  *
- * 模块执行顺序 = 下方 import 顺序 = 原单文件语句顺序。跨模块共享的名字（状态与函数）
- * 挂在 globalThis 上（模块在求值结束时导出进来），因此页面行为与原单文件一致。
+ * 模块之间用显式 import/export 协作；依赖图求值顺序由 ESM 决定，app.js 只负责
+ * 引入全部模块（含最后的 wire.js：注册路由钩子并启动轮询，营造原单文件的初始化时序）。
  * 资源由 index.go 嵌入并注入内容指纹（import 的模块 URL 也会带 ?v=sha256 前 8 字节）。
  * CSP 维持 script-src 'self'：模块脚本同源加载，无需内联脚本或 unsafe-inline。
  */
@@ -21,7 +21,9 @@ import './js/tasks.js';
 import './js/usage.js';
 import './js/packages.js';
 import './js/qr.js';
-import './js/vouchers.js';
+import './js/school.js';
+import './js/remarks.js';
+import './js/balance.js';
 import './js/charts.js';
 import './js/events.js';
 import './js/proxies.js';
@@ -30,3 +32,4 @@ import './js/modellimits.js';
 import './js/bindings.js';
 import './js/quotascan.js';
 import './js/agentconfig.js';
+import './js/wire.js';

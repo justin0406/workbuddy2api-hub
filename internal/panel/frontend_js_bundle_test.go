@@ -31,7 +31,64 @@ var (
 	panelJSExportRE = regexp.MustCompile(`^\s*globalThis\.([A-Za-z_$][\w$]*) = ([A-Za-z_$][\w$]*); /\* wb-export \*/(.*)$`)
 	panelJSStateRE  = regexp.MustCompile(`^(\s*)/\* wb-state \*/ globalThis\.([A-Za-z_$][\w$]*)(.*)$`)
 	panelJSHeaderRE = regexp.MustCompile(`(?s)\A/\* [^\n]* — [^\n]*\n(?: \*[^\n]*\n)* \*/\n`)
+
+	// 显式 ESM（import { a, b } from './x.js'; / export function ... / export let ...）：
+	// 合并源码时去掉模块 import 行与 export 关键字，还原成可直接拼接执行的单文件形态。
+	panelJSImportFromRE = regexp.MustCompile(`^\s*import\s+(?:[^'"]*?\s+from\s+)?['"]\./[^'"]+['"];?\s*(?://.*)?$`)
+	panelJSImportOpenRE = regexp.MustCompile(`^\s*import\s*\{?\s*$`)
+	panelJSImportEndRE  = regexp.MustCompile(`\s+from\s+['"]\./[^'"]+['"];?\s*(?://.*)?$`)
+	panelJSExportDeclRE = regexp.MustCompile(`^(\s*)export\s+((?:async\s+)?function\b|const\b|let\b|var\b|class\b)`)
+	panelJSExportListRE = regexp.MustCompile(`^\s*export\s*\{[^}]*\}\s*(?:from\s+['"][^'"]+['"])?;?\s*(?://.*)?$`)
 )
+
+// stripPanelJSModuleSyntax 把单个模块源码还原成「拼接用」形态：
+//   - 去掉显式 `import ... from './x.js';`（含跨行 import 块）；
+//   - 去掉 `export ` 声明前缀与 `export { ... };` 导出列表；
+//   - 兼容旧写法：`/* wb-state */ globalThis.X = ...` → `let X = ...`，
+//     `globalThis.X = X; /* wb-export */` 删除（其声明已在源码里）。
+func stripPanelJSModuleSyntax(src string) string {
+	lines := strings.Split(src, "\n")
+	var out strings.Builder
+	inImport := false
+	for _, line := range lines {
+		if m := panelJSExportRE.FindStringSubmatch(line); m != nil {
+			if rest := strings.TrimSpace(m[3]); rest != "" {
+				out.WriteString(rest)
+				out.WriteByte('\n')
+			}
+			continue
+		}
+		if m := panelJSStateRE.FindStringSubmatch(line); m != nil {
+			out.WriteString(m[1] + "let " + m[2] + m[3] + "\n")
+			continue
+		}
+		trimmed := strings.TrimSpace(line)
+		if inImport {
+			if strings.Contains(trimmed, "';") || strings.Contains(trimmed, `";`) || strings.HasSuffix(trimmed, ";") || panelJSImportEndRE.MatchString(line) {
+				inImport = false
+			}
+			continue
+		}
+		if panelJSImportFromRE.MatchString(line) {
+			continue
+		}
+		if panelJSImportOpenRE.MatchString(line) || (strings.HasPrefix(trimmed, "import {") && !strings.Contains(trimmed, "from")) {
+			inImport = true
+			continue
+		}
+		if panelJSExportListRE.MatchString(line) {
+			continue
+		}
+		if m := panelJSExportDeclRE.FindStringSubmatch(line); m != nil {
+			out.WriteString(m[1] + m[2] + line[len(m[0]):])
+			out.WriteByte('\n')
+			continue
+		}
+		out.WriteString(line)
+		out.WriteByte('\n')
+	}
+	return strings.TrimSuffix(out.String(), "\n")
+}
 
 // panelJSModuleNames 返回 app.js 入口 import 的模块顺序（= 原单文件的语句顺序）。
 func panelJSModuleNames() ([]string, error) {
@@ -73,22 +130,8 @@ func buildPanelJSBundle() (string, error) {
 			return "", err
 		}
 		src := panelJSHeaderRE.ReplaceAllString(string(b), "")
-		for _, line := range strings.Split(src, "\n") {
-			if m := panelJSExportRE.FindStringSubmatch(line); m != nil {
-				// 尾部注释（原声明行尾的 // 注释被拼到镜像行上）要留回去。
-				if rest := strings.TrimSpace(m[3]); rest != "" {
-					out.WriteString(rest)
-					out.WriteByte('\n')
-				}
-				continue
-			}
-			if m := panelJSStateRE.FindStringSubmatch(line); m != nil {
-				out.WriteString(m[1] + "let " + m[2] + m[3] + "\n")
-				continue
-			}
-			out.WriteString(line)
-			out.WriteByte('\n')
-		}
+		out.WriteString(stripPanelJSModuleSyntax(src))
+		out.WriteByte('\n')
 	}
 	return out.String(), nil
 }

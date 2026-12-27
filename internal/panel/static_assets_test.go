@@ -107,7 +107,7 @@ func TestStaticAssetsFingerprintImmutablePrecompressed(t *testing.T) {
 	if mod.Code != 200 || mod.Header().Get("Content-Encoding") != "br" || mod.Header().Get("Cache-Control") != immutableCacheControl {
 		t.Errorf("模块 %s 响应头异常: code=%d enc=%q cc=%q", names[0], mod.Code, mod.Header().Get("Content-Encoding"), mod.Header().Get("Cache-Control"))
 	}
-	if !bytes.Equal(decodeBody(t, mod, "br"), panelScripts[names[0]]) {
+	if !bytes.Equal(decodeBody(t, mod, "br"), panelModuleServed[names[0]]) {
 		t.Errorf("模块 %s br 解压内容不一致", names[0])
 	}
 

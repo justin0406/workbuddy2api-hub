@@ -20,6 +20,7 @@ package taskhist
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -386,7 +387,84 @@ func readLines(path string, max int) ([]string, error) {
 	return out, nil
 }
 
+// readTailChunk 反向块读的窗口大小。
+const readTailChunk = 64 * 1024
+
+// scanLinesBackward 从文件尾向前逐块读取，按「新→旧」逐行回调 fn（跳过空行）。
+// fn 返回 false 即停止。文件不存在视为空文件（返回 nil）。
+//
+// 为什么不用 readLines(path, 0)：日文件上限 5 万行，/panel/api/tasks 每次请求都
+// 全量读+逐行 Unmarshal+排序再截断到 limit（默认 200），文件越大越慢且完全没必要。
+func scanLinesBackward(path string, fn func(line string) bool) error {
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if st.Size() <= 0 {
+		return nil
+	}
+	pos := st.Size()
+	var carry []byte // 右侧已读但尚未遇到换行的半行，等下一块拼齐
+	chunk := make([]byte, readTailChunk)
+	for pos > 0 {
+		n := int64(len(chunk))
+		if pos < n {
+			n = pos
+		}
+		pos -= n
+		if _, err := f.ReadAt(chunk[:n], pos); err != nil && err != io.EOF {
+			return err
+		}
+		data := make([]byte, 0, int(n)+len(carry))
+		data = append(data, chunk[:n]...)
+		data = append(data, carry...)
+		start := 0
+		if pos > 0 {
+			// 第一段可能是被块边界切开的半行，留给下一块（更早的字节）拼齐。
+			i := bytes.IndexByte(data, '\n')
+			if i < 0 {
+				carry = append(carry[:0], data...)
+				continue
+			}
+			carry = append(carry[:0], data[:i]...)
+			start = i + 1
+		} else {
+			carry = carry[:0]
+		}
+		rest := data[start:]
+		// 从尾部往前逐行回调：最后一个换行之后是空（文件以 \n 结尾）或最后一行。
+		for len(rest) > 0 {
+			j := bytes.LastIndexByte(rest, '\n')
+			var line []byte
+			if j < 0 {
+				line, rest = rest, nil
+			} else {
+				line, rest = rest[j+1:], rest[:j]
+			}
+			if len(line) == 0 {
+				continue
+			}
+			if !fn(string(line)) {
+				return nil
+			}
+		}
+	}
+	if len(carry) > 0 {
+		fn(string(carry))
+	}
+	return nil
+}
+
 // Read 读取历史，按时间倒序返回。Day 为空取今天；Limit<=0 用 200（上限 1000）。
+// 从日文件尾反向读取，凑满 limit 条匹配即停（不再整文件解析+排序）。
 func (s *Store) Read(f Filter) ([]Entry, error) {
 	if s == nil {
 		return nil, nil
@@ -402,30 +480,35 @@ func (s *Store) Read(f Filter) ([]Entry, error) {
 	if limit > 1000 {
 		limit = 1000
 	}
-	lines, err := readLines(s.pathFor(day), 0)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]Entry, 0, len(lines))
-	for _, ln := range lines {
+	// 尾读到的是「新→旧」；先收集，最后再按 Time 倒序（与旧实现一致，容忍
+	// 手工编辑导致的时间乱序），limit 在排序后截断。
+	out := make([]Entry, 0, limit)
+	err := scanLinesBackward(s.pathFor(day), func(ln string) bool {
 		ln = strings.TrimSpace(ln)
 		if ln == "" {
-			continue
+			return true
 		}
 		var e Entry
 		// 坏行跳过：文件可能被手工编辑或由旧版本写入，一行坏不该让整个读取失败。
 		if err := json.Unmarshal([]byte(ln), &e); err != nil {
-			continue
+			return true
 		}
 		if f.UID != "" && e.UID != f.UID {
-			continue
+			return true
 		}
 		if f.Task != "" && e.Task != f.Task {
-			continue
+			return true
 		}
 		out = append(out, e)
+		return len(out) < limit
+	})
+	if err != nil {
+		return nil, err
 	}
-	// 文件是追加序（旧→新），面板要新的在上。
+	// 恢复文件追加序（旧→新）后再稳定排序：时间相同的行保持旧的先后关系。
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Time > out[j].Time })
 	if len(out) > limit {
 		out = out[:limit]

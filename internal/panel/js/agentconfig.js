@@ -1,15 +1,15 @@
 /* agentconfig.js — 客户端接入：配置生成与复制
  *
- * 拆自 internal/panel/app.js。模块之间通过共享运行时命名空间（globalThis）协作，
- * 入口 app.js 按原文件顺序 import 本模块，保证初始化顺序与原单文件一致。
- * 共享状态声明写作 globalThis.X = ...（测试用的合并源码会还原为 let X = ...）。
+ * 拆自 internal/panel/app.js。模块之间用显式 import/export 协作（依赖来自 `./模块.js`）；
+ * 共享状态是各模块导出的 `export let`，入口 app.js 按顺序 import 各模块完成加载。
  */
+import { $, api, esc, mdAll, setMdAll, toast } from './core.js';
 /* ── 客户端接入 ───────────────────────────────────────────────────── */
 /* 只向服务端要「路径 + 片段」，不写盘：面板可能在容器里，碰不到客户端机器。
    密钥由服务端从当前生效配置里取，这里不落 localStorage、不进 URL。 */
-/* wb-state */ globalThis.acClients = [];
+export let acClients = [];
 
-async function loadAgentConfig() {
+export async function loadAgentConfig() {
   const note = $('acNote');
   try {
     if (!acClients.length) {
@@ -27,9 +27,8 @@ async function loadAgentConfig() {
     if (note) note.textContent = '读取失败：' + (e.message || e);
   }
 }
-globalThis.loadAgentConfig = loadAgentConfig; /* wb-export */
 
-async function genAgentConfig() {
+export async function genAgentConfig() {
   const note = $('acNote');
   const sel = $('acClient');
   const client = sel ? sel.value : '';
@@ -41,7 +40,7 @@ async function genAgentConfig() {
   if (model) q += '&model=' + encodeURIComponent(model);
   // OpenCode 2.x 的自定义 provider 只能在 models 段列模型，不给就是空 provider（issue #417）。
   if (client === 'opencode') {
-    if (!mdAll.length) { try { const md = await api('models'); mdAll = md.models || []; } catch (e) { /* 拿不到就只列默认模型 */ } }
+    if (!mdAll.length) { try { const md = await api('models'); setMdAll(md.models || []); } catch (e) { /* 拿不到就只列默认模型 */ } }
     if (mdAll.length) q += '&models=' + encodeURIComponent(mdAll.map(m => m.id).filter(Boolean).join(','));
   }
   if (note) note.textContent = '生成中…';
@@ -53,9 +52,8 @@ async function genAgentConfig() {
     if (note) note.textContent = '生成失败：' + (e.message || e);
   }
 }
-globalThis.genAgentConfig = genAgentConfig; /* wb-export */
 
-function renderAgentConfig(res) {
+export function renderAgentConfig(res) {
   const out = $('acOut');
   if (!out) return;
   if (!res) { out.innerHTML = ''; return; }
@@ -84,9 +82,8 @@ function renderAgentConfig(res) {
     btn.onclick = () => copyAgentFile(btn.dataset.acCopy);
   });
 }
-globalThis.renderAgentConfig = renderAgentConfig; /* wb-export */
 
-async function copyAgentFile(i) {
+export async function copyAgentFile(i) {
   const pre = $('acPre' + i);
   if (!pre) return;
   try {
@@ -96,7 +93,6 @@ async function copyAgentFile(i) {
     toast('复制失败：' + (e.message || e), 'bad');
   }
 }
-globalThis.copyAgentFile = copyAgentFile; /* wb-export */
 
 if ($('btnAcGen')) $('btnAcGen').onclick = () => genAgentConfig();
 if ($('acClient')) $('acClient').onchange = () => genAgentConfig();

@@ -5,8 +5,6 @@
 package panel
 
 import (
-	"encoding/json"
-	"io"
 	"log"
 	"net/http"
 	"strings"
@@ -24,7 +22,7 @@ func (p *Panel) modelTest(w http.ResponseWriter, r *http.Request) {
 		UID   string `json:"uid"`
 		Model string `json:"model"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 8<<10)).Decode(&req); err != nil {
+	if err := decodeJSONBody(w, r, panelJSONBodyTiny, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求体不是合法 JSON")
 		return
 	}

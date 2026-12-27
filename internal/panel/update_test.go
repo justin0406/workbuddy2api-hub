@@ -82,7 +82,7 @@ const ctx = {
   open: (...args) => { opened = args; }
 };
 vm.createContext(ctx);
-vm.runInContext('let updateData = null, updateBusy = false;\n' +
+vm.runInContext('let updateData = null, updateBusy = false; function setUpdateData(v){ updateData = v; } function setUpdateBusy(v){ updateBusy = v; }\n' +
   src.slice(src.indexOf('function displayVersion('), src.indexOf('async function loadOverview(')), ctx);
 (async () => {
   assert.equal(ctx.displayVersion('dev'), 'dev');

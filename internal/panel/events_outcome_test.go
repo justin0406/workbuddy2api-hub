@@ -30,6 +30,7 @@ const ctx = {
   esc: x => String(x == null ? '' : x),
   remarkLabel: x => x,
   formatEventNum: n => String(n),
+  outcomeLabel: o => ({ success: '成功', http_error: 'HTTP 错误', stream_error: '流错误', interrupted: '中断' })[o] || '',
   deriveEventExecutor: () => 'X',
   eventEffortPill: () => '',
   rawEventsData: [

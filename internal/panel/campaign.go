@@ -8,7 +8,6 @@ package panel
 
 import (
 	"context"
-	"encoding/json"
 	"log"
 	"math/rand/v2"
 	"net/http"
@@ -257,7 +256,7 @@ func (p *Panel) campaignClaim(w http.ResponseWriter, r *http.Request) {
 		UIDs   []string `json:"uids"`
 		DryRun *bool    `json:"dry_run"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(w, r, panelJSONBodyMax, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad json: "+err.Error())
 		return
 	}
