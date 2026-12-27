@@ -745,13 +745,32 @@ func (p *Pool) Acquire(uid string) bool {
 // token 回来才把窗口顶满。预扣让在途请求也占额度；响应后 noteTPM 用真实值校正
 // （多退少补），失败请求的预扣随 60s 窗口自然滑出。estimate<=0 等价于 Acquire。
 func (p *Pool) AcquireWithEstimate(uid string, estimate int64) bool {
-	if !p.Acquire(uid) {
+	if estimate <= 0 {
+		return p.Acquire(uid)
+	}
+	// WB-08：在途名额 + TPM 预扣合并在同一次 p.mu 写锁内完成（旧实现 Acquire 取
+	// RLock 后再 reserveTPM 取 Lock，一次出站两次进出同一把锁）。
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byUID[uid]
+	if !ok {
 		return false
 	}
-	if estimate <= 0 {
-		return true
+	limit := p.inFlightLimit(e)
+	if limit <= 0 {
+		e.inFlight.Add(1)
+	} else {
+		for {
+			cur := e.inFlight.Load()
+			if cur >= int64(limit) {
+				return false
+			}
+			if e.inFlight.CompareAndSwap(cur, cur+1) {
+				break
+			}
+		}
 	}
-	p.reserveTPM(uid, estimate)
+	p.reserveTPMLocked(e, estimate)
 	return true
 }
 
@@ -759,21 +778,25 @@ func (p *Pool) AcquireWithEstimate(uid string, estimate int64) bool {
 func (p *Pool) reserveTPM(uid string, estimate int64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	e, ok := p.byUID[uid]
-	if !ok {
+	p.reserveTPMLocked(p.byUID[uid], estimate)
+}
+
+// reserveTPMLocked 是 reserveTPM 的锁内实现（调用方已持 p.mu 写锁）。
+func (p *Pool) reserveTPMLocked(e *entry, estimate int64) {
+	if e == nil || estimate <= 0 {
 		return
 	}
 	limit := p.tpmLimit(e)
 	if limit <= 0 {
 		return
 	}
-	c := p.tpm[uid]
+	c := p.tpm[e.a.UID]
 	if c == nil {
 		if p.tpm == nil {
 			p.tpm = map[string]*tpmCounter{}
 		}
 		c = &tpmCounter{}
-		p.tpm[uid] = c
+		p.tpm[e.a.UID] = c
 	}
 	c.reserve(limit, estimate, time.Now())
 }

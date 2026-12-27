@@ -2195,11 +2195,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				delta.TokensPerSecond = tps
 			}
 		}
-		h.cfg.Pool.RecordTokenUsage(uid, delta)
-		// 延迟感知路由（20261127）：把流式首字节耗时喂给账号级 EWMA，供选号降权慢号。
-		// ttfb<=0 时 NoteLatency 内部直接返回 —— 非流式天然没有首帧观测，
+		// WB-08：用量/延迟合并为一次加锁。延迟感知路由把流式首字节耗时喂给账号级
+		// EWMA，供选号降权慢号；ttfb<=0 时内部跳过延迟项 —— 非流式天然没有首帧观测，
 		// 其"TTFB"是全部生成耗时，量纲不同不能混进同一信号。
-		h.cfg.Pool.NoteLatency(uid, ttfb.Milliseconds())
+		h.cfg.Pool.ApplyAttemptAccounting(uid, pool.AttemptAccounting{
+			RecordUsage: true,
+			Delta:       delta,
+			TTFBMs:      ttfb.Milliseconds(),
+		})
 
 		// 用量时序记录。ok 以「上游是否给了 usage」判定：空 delta 意味着这次尝试
 		// 没拿到任何 token 统计（传输错误 / >=400 / 解析失败），计为失败尝试。
@@ -3218,10 +3221,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 200 响应头不等于成功：首帧否决（upstream.HeadVetoError）会换号重试，那时
 		// 清零已经把本次要记的失败抹掉，反复发生就让 401 计数永远到不了禁用阈值。
 		noteSuccess := func() {
-			h.cfg.Pool.NoteSuccess(acct.UID)
-			// 11102 负缓存清命：该账号该模型实测成功，立即解除避让（不必等 TTL 到期）。
-			// BlockModelClear 按 "11102" reason 前缀识别，只清 11102 条目、不碰 6004 独立冷却。
-			h.cfg.Pool.BlockModelClear(acct.UID, curModel)
+			// WB-08：NoteSuccess + BlockModelClear 合并为一次加锁；BlockModelClear 按
+			// "11102" reason 前缀识别，只清 11102/11158 条目、不碰 6004 独立冷却。
+			h.cfg.Pool.ApplyAttemptAccounting(acct.UID, pool.AttemptAccounting{
+				Success:    true,
+				ClearModel: curModel,
+			})
 			// 粘性跟随最终成功号：本轮成功的账号成为该会话的粘性绑定（覆盖旧绑定）。
 			// 若 sticky 号失败、轮换到别的号成功，这里把会话重绑到新号，多轮对话下一跳不再随机抽。
 			// 到期硬路由绕过粘性解析期间也照常记录（不影响硬路由选号；今日桶烧完后粘性可
@@ -3520,9 +3525,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 			recordAttempt(acct.UID, bill, credit, hasCredit, attemptStarted, stats.TTFB())
 			// 上游把「该模型 24h 窗口已用百分比」放在末帧 usage.quota 里（#305）：
-			// 达到配置阈值就让 pool 提前停车，不必先撞一次 6004。
+			// 达到配置阈值就让 pool 提前停车，不必先撞一次 6004。WB-08：与下方成本
+			// 记账合并成一次 ApplyAttemptAccounting（同一次加锁），这里先记下字段。
+			var quotaPct int
+			var quotaReset time.Time
+			quotaOK := false
 			if _, pct, resetAt, ok := stats.Quota(); ok {
-				h.cfg.Pool.NoteModelQuota(acct.UID, curModel, pct, resetAt)
+				quotaPct, quotaReset, quotaOK = pct, resetAt, true
 			}
 			if n, ok := stats.Thinking(); ok {
 				st.think = n
@@ -3607,10 +3616,18 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				})
 			}
 			// 成本账本：末帧 usage 带 credit 与 token 总数时记录实测单价，
-			// 供下次选号把免费/便宜的号排在前面。
-			if hasCredit {
-				st.credit, st.hasCredit = credit, true
-				h.cfg.Pool.NoteModelCost(acct.UID, served, credit, total)
+			// 供下次选号把免费/便宜的号排在前面；与 quota 停车合并为一次加锁。
+			if hasCredit || quotaOK {
+				if hasCredit {
+					st.credit, st.hasCredit = credit, true
+				}
+				acc := pool.AttemptAccounting{
+					CostModel: served, HasCredit: hasCredit, Credit: credit, Tokens: total,
+				}
+				if quotaOK {
+					acc.QuotaModel, acc.QuotaPercent, acc.QuotaReset = curModel, quotaPct, quotaReset
+				}
+				h.cfg.Pool.ApplyAttemptAccounting(acct.UID, acc)
 			}
 			rc.Close()
 			return
@@ -3618,6 +3635,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 伪流式：先聚合、成功后再合成 SSE。断流/空完成发生在客户端零内容阶段，
 		// 因此可以按账号轮转换号；聚合期间只写 SSE 注释帧保活。
 		var pseudoResp map[string]any
+		var pseudoQuotaPct int
+		var pseudoQuotaReset time.Time
+		pseudoQuotaOK := false
 		if peek.Stream {
 			st.status = http.StatusOK
 			cont := newContinueReaderWithFloor(r.Context(), h.cfg.Upstream, acct, body, clientIP, chatMeta.ForAccount(acct.UID), rc,
@@ -3732,9 +3752,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				}
 				continue
 			}
-			// 聚合期间 stats 看到的 usage.quota / thinking 与流式路径同口径。
+			// 聚合期间 stats 看到的 usage.quota / thinking 与流式路径同口径；
+			// quota 停车与下方成本记账合并为一次加锁（WB-08）。
 			if _, pct, resetAt, ok := stats.Quota(); ok {
-				h.cfg.Pool.NoteModelQuota(acct.UID, curModel, pct, resetAt)
+				pseudoQuotaPct, pseudoQuotaReset, pseudoQuotaOK = pct, resetAt, true
 			}
 			if n, ok := stats.Thinking(); ok {
 				st.think = n
@@ -3996,10 +4017,19 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				Prompt: st.promptTokens, Hit: int64(st.cacheHit), Miss: int64(st.cacheMiss),
 			})
 		}
-		// 成本账本（非流式）：从聚合响应的 usage 取 credit 与 token 总数。
-		if hasCredit {
-			st.credit, st.hasCredit = credit, true
-			h.cfg.Pool.NoteModelCost(acct.UID, served, credit, total)
+		// 成本账本（非流式）：从聚合响应的 usage 取 credit 与 token 总数；与
+		// 伪流式的 quota 停车合并为一次加锁（WB-08）。
+		if hasCredit || pseudoQuotaOK {
+			if hasCredit {
+				st.credit, st.hasCredit = credit, true
+			}
+			acc := pool.AttemptAccounting{
+				CostModel: served, HasCredit: hasCredit, Credit: credit, Tokens: total,
+			}
+			if pseudoQuotaOK {
+				acc.QuotaModel, acc.QuotaPercent, acc.QuotaReset = curModel, pseudoQuotaPct, pseudoQuotaReset
+			}
+			h.cfg.Pool.ApplyAttemptAccounting(acct.UID, acc)
 		}
 		return
 	}
