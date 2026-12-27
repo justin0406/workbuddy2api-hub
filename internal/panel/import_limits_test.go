@@ -25,8 +25,8 @@ func TestImportCockpitRejectsOversizedBody(t *testing.T) {
 	if code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("status = %d want 413（body=%s）", code, out)
 	}
-	if e.upstreamHits != 0 {
-		t.Fatalf("超限请求不该触发上游调用，实际 %d 次", e.upstreamHits)
+	if e.upstreamHits.Load() != 0 {
+		t.Fatalf("超限请求不该触发上游调用，实际 %d 次", e.upstreamHits.Load())
 	}
 }
 

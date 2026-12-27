@@ -123,7 +123,8 @@ func TestRunCatchesUpMissedSlots(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go s.Run(ctx)
+	done := make(chan struct{})
+	go func() { s.Run(ctx); close(done) }()
 
 	// 补跑在 Run 进入主循环之前派发；命中即退出，不等固定时长。
 	deadline := time.Now().Add(10 * time.Second)
@@ -133,6 +134,12 @@ func TestRunCatchesUpMissedSlots(t *testing.T) {
 	cancel()
 	if n := f.checkinCalls.Load(); n == 0 {
 		t.Fatal("启动补跑未触发签到（今天的时点已过，应补一轮）")
+	}
+	// 等 Run 真正退出再返回：否则它可能在下一个用例改 time.Local 时还在算下次唤醒（-race 竞态）。
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run 未随 ctx 取消退出")
 	}
 }
 
