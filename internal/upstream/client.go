@@ -1396,6 +1396,12 @@ func (c *Client) prepareBody(body []byte, realm, uid, conversationID, convReqID,
 // 由调用方按 c.globalOn(a) 判定）。兜底 system 注入并入 prepareBodyOpt 已经持有的 map，
 // 不再在 prepared body 上二次 Unmarshal/Marshal（issue：整树往返两遍）。
 func (c *Client) prepareBodyConsole(body []byte, realm, uid, conversationID, convReqID, traceID string, consoleSystem bool) ([]byte, string, string) {
+	return c.prepareBodyConsolePrompt(body, realm, uid, conversationID, convReqID, traceID, consoleSystem, nil)
+}
+
+// prepareBodyConsolePrompt 同 prepareBodyConsole，额外把出站系统提示词改写钩子
+// （meta.PromptTransform）并入 prepareBody 的同一次 map 解析（WB-03）。
+func (c *Client) prepareBodyConsolePrompt(body []byte, realm, uid, conversationID, convReqID, traceID string, consoleSystem bool, promptTransform func(map[string]any)) ([]byte, string, string) {
 	body = prepareKimiTools(body, realm)
 	efforts, defs := c.effortsSnapshot(realm), c.defaultEffortsSnapshot(realm)
 	maxOut := c.modelMaxOutSnapshot(realm)
@@ -1413,7 +1419,7 @@ func (c *Client) prepareBodyConsole(body []byte, realm, uid, conversationID, con
 	// 让同一客户端对同一账号的连续请求命中上游前缀缓存。与 body 归一化共用
 	// prepareBodyOpt 的同一次 map 解析，不再二次 Unmarshal/Marshal。
 	// cliVersion 供 extra_vars.harnessMetadata.harnessVersion 用（与出站 UA 的 CLI/ 段同源）。
-	return prepareBodyOptConsole(body, c.SanitizeFingerprints.Load(), c.brandScopeGlobal(), efforts, defs, maxOut, realm, c.EffortPolicy(), uid, conversationID, true, int(c.KeepRecentRounds.Load()), convReqID, traceID, c.cliVersionForRealm(realm), consoleSystem)
+	return prepareBodyOptConsole(body, c.SanitizeFingerprints.Load(), c.brandScopeGlobal(), efforts, defs, maxOut, realm, c.EffortPolicy(), uid, conversationID, true, int(c.KeepRecentRounds.Load()), convReqID, traceID, c.cliVersionForRealm(realm), consoleSystem, promptTransform)
 }
 
 // effortsSnapshot 返回 effort 能力缓存副本；nil 表示未知（透传不降级）。
@@ -1933,7 +1939,11 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 	prepStart := time.Now()
 	// 兜底 system 注入并入 prepareBody 的同一次 map 解析（consoleSystem=c.globalOn(a)），
 	// 与旧实现在 prepared body 上再跑一遍 ensureConsoleSystem 逐字节等价。
-	prepared, requested, effort := c.prepareBodyConsole(body, a.Realm(), a.UID, cacheKeySource(meta), meta.ConversationRequestID, effectiveTraceID(a.UID, meta), c.globalOn(a))
+	var promptTransform func(map[string]any)
+	if meta.PromptTransform != nil {
+		promptTransform = *meta.PromptTransform
+	}
+	prepared, requested, effort := c.prepareBodyConsolePrompt(body, a.Realm(), a.UID, cacheKeySource(meta), meta.ConversationRequestID, effectiveTraceID(a.UID, meta), c.globalOn(a), promptTransform)
 	if timing != nil {
 		// Zero means unmeasured; coarse clocks can report zero for completed work.
 		timing.Prep += max(time.Since(prepStart), time.Nanosecond)

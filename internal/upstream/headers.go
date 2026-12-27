@@ -586,7 +586,15 @@ type ChatMeta struct {
 	// 对话的模型调用（面板自动任务、夜猫子、工具侧摘要）填 auxiliary。真机另有
 	// compaction / subagent / team 三档，网关没有对应路径，故不预留假值。
 	AgentType string
+	// PromptTransform 出站前在 prepareBody 唯一一次 map 解析里就地对 obj 做系统
+	// 提示词改写（WB-03）：nil = 不改写。server 注入 prompt.ApplyOutboundObj 的闭包，
+	// upstream 不反向依赖 prompt 包；按值复制随 ForAccount 原样传递。
+	// 用指针保持 ChatMeta 可比较（头族测试有 struct==struct 断言）。
+	PromptTransform *PromptTransform
 }
+
+// PromptTransform 出站系统提示词改写的 obj 级钩子（见 ChatMeta.PromptTransform）。
+type PromptTransform func(obj map[string]any)
 
 // ChatHeaders 在 common 之上加 chat 专属的账号头。
 // 缺省字段用 X-No-* 约定（与 CodeBuddy 官方 CLI 一致）。

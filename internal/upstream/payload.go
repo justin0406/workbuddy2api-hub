@@ -130,7 +130,7 @@ func PrepareBodyOptWithEffortPolicy(src []byte, sanitize bool, efforts map[strin
 //     「客户端到底发没发、发的哪一档」（issue #43/#18 的判别依据）；
 //   - effective 是降级后的出站档位，未携带/未知模型/未知档位 → ""。
 func prepareBodyOpt(src []byte, sanitize, brandGlobal bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64, realm string, policy *EffortPolicy, cacheUID, cacheConversation string, injectCache bool, keepRounds int, convReqID, traceID, cliVersion string) ([]byte, string, string) {
-	return prepareBodyOptConsole(src, sanitize, brandGlobal, efforts, defaultEfforts, maxOut, realm, policy, cacheUID, cacheConversation, injectCache, keepRounds, convReqID, traceID, cliVersion, false)
+	return prepareBodyOptConsole(src, sanitize, brandGlobal, efforts, defaultEfforts, maxOut, realm, policy, cacheUID, cacheConversation, injectCache, keepRounds, convReqID, traceID, cliVersion, false, nil)
 }
 
 // prepareBodyOptConsole 同 prepareBodyOpt，末尾多一个 consoleSystem 开关：true 时在
@@ -139,7 +139,7 @@ func prepareBodyOpt(src []byte, sanitize, brandGlobal bool, efforts map[string][
 // 注入位置（messages[0]）、注入条件（首条非 system）、正文（consoleSystemFallback）
 // 全部不变，只是省掉了整树的一次往返。注入仍排在所有既有改写**之后**（trimHistory、
 // tool 配对、sanitize 之后），因此它看到的 messages 与旧实现完全一致。
-func prepareBodyOptConsole(src []byte, sanitize, brandGlobal bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64, realm string, policy *EffortPolicy, cacheUID, cacheConversation string, injectCache bool, keepRounds int, convReqID, traceID, cliVersion string, consoleSystem bool) ([]byte, string, string) {
+func prepareBodyOptConsole(src []byte, sanitize, brandGlobal bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64, realm string, policy *EffortPolicy, cacheUID, cacheConversation string, injectCache bool, keepRounds int, convReqID, traceID, cliVersion string, consoleSystem bool, promptTransform func(map[string]any)) ([]byte, string, string) {
 	if len(src) == 0 {
 		return src, "", ""
 	}
@@ -147,6 +147,12 @@ func prepareBodyOptConsole(src []byte, sanitize, brandGlobal bool, efforts map[s
 	var obj map[string]any
 	if err := json.Unmarshal(src, &obj); err != nil {
 		return src, "", ""
+	}
+	// 系统提示词改写（WB-03）：custom/append/首条非 system 兜底并入本次唯一一次
+	// map 解析，排在所有既有归一化之前——与旧实现「handler 先改写整树、prepareBody
+	// 再整树解析」的先后顺序一致，出站语义等价。nil = 不改写（续写/测试默认）。
+	if promptTransform != nil {
+		promptTransform(obj)
 	}
 	// 先剥 realm 前缀：后续 injectCatalogMaxTokens / clampGPTMinMaxTokens /
 	// injectThinking / normalizeReasoningEffort 都按裸模型名查表，晚一步就会查空。

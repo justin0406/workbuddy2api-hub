@@ -2262,16 +2262,26 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 轮转前的 model 改写（auto 兜底 / 别名）先落到 body：后面的提示词改写要在
 	// 已改写的 body 上做，且它们的产物会让缓存失效——先落一次只 marshal 一遍。
 	flushBodyModel()
-	if h.cfg.PromptMode == "custom" && h.cfg.PromptText != "" {
-		body = prompt.Rewrite(body, h.cfg.PromptText)
-	} else if h.cfg.PromptMode == "append" && h.cfg.PromptText != "" {
-		body = prompt.Append(body, h.cfg.PromptText)
+	// WB-03：prompt 改写并入出站 prepareBody 的同一次 map 解析（chatMeta.PromptTransform），
+	// 这里不再整树往返一次。rescue 记忆表非空、或请求中途触发 rescue 阶梯时需要在
+	// body 字节上改写，先 materialize 提示词改写再走旧路径（顺序与旧实现一致）。
+	applyPromptBody := func(b []byte) []byte {
+		if h.cfg.PromptMode == "custom" && h.cfg.PromptText != "" {
+			b = prompt.Rewrite(b, h.cfg.PromptText)
+		} else if h.cfg.PromptMode == "append" && h.cfg.PromptText != "" {
+			b = prompt.Append(b, h.cfg.PromptText)
+		}
+		// 渠道校验兜底：上游要求 messages[0] 必须是 system（首条 user 直接 400「first message
+		// is not system prompt」，首条 developer 报 unapproved channel）——2026-10-20 真机实测
+		// 三条对照。custom/append 天然以 system 开头，passthrough 透传客户端消息时可能首条就是
+		// user，故这里统一兜一次。只补首条缺失这一种情况，其余消息逐字不动。
+		return prompt.EnsureSystemFirst(b, h.cfg.PromptText)
 	}
-	// 渠道校验兜底：上游要求 messages[0] 必须是 system（首条 user 直接 400「first message
-	// is not system prompt」，首条 developer 报 unapproved channel）——2026-10-20 真机实测
-	// 三条对照。custom/append 天然以 system 开头，passthrough 透传客户端消息时可能首条就是
-	// user，故这里统一兜一次。只补首条缺失这一种情况，其余消息逐字不动。
-	body = prompt.EnsureSystemFirst(body, h.cfg.PromptText)
+	promptDeferred := h.rescue.empty()
+	var materializePrompt func()
+	if !promptDeferred {
+		body = applyPromptBody(body)
+	}
 	// 命中记忆条目：按记录的步骤序列**原序**重放（先拆后搬 ≠ 直接搬原文，顺序不能换）。
 	if !h.rescue.empty() {
 		for _, step := range h.rescue.lookup(rescueKeyOf(), time.Now()) {
@@ -2299,6 +2309,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	//   ③ Rewrite(Degraded)：中性提示词整体替换，保证不再命中。
 	// 记忆命中的形态若也被拦，说明缓存已失效：丢弃并从头走阶梯。
 	rescueBlocked := func() bool {
+		if materializePrompt != nil {
+			materializePrompt()
+		}
 		if rescueRemembered {
 			h.rescue.forget(rescueKeyOf())
 			rescueInvalidated = true
@@ -2361,6 +2374,24 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 否则留空（injectConversationHeaders 回落轮级值，头不丢）。
 	if sessKey != "" {
 		chatMeta.RootRequestID = session.RequestIDForKey("root:" + sessKey)
+	}
+	// WB-03：未走 body 级提示词改写时，把改写钩子挂到 ChatMeta，由出站 prepareBody
+	// 在同一次 map 解析里应用（续写段与普通尝试同口径，均基于未改写的 body 派生）。
+	if promptDeferred {
+		pt := upstream.PromptTransform(func(obj map[string]any) {
+			prompt.ApplyOutboundObj(obj, h.cfg.PromptMode, h.cfg.PromptText)
+		})
+		chatMeta.PromptTransform = &pt
+		materializePrompt = func() {
+			if !promptDeferred {
+				return
+			}
+			body = applyPromptBody(body)
+			promptDeferred = false
+			chatMeta.PromptTransform = nil
+		}
+	} else {
+		materializePrompt = func() {}
 	}
 
 	tryPoolQuotaFallback := func(to string) bool {
