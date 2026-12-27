@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
 )
 
@@ -55,6 +56,11 @@ type rotateState struct {
 	rotateStarted time.Time
 	// rotateStep 退避阶梯序号：独立于 for 的 i（i 被 i-- 退档时退避仍要递增）。
 	rotateStep int
+
+	// extraUpstreamTries 续写/救援换段 goroutine 回报的上游调用数（WB-17 纳入
+	// 上游调用预算计数）：与主协程写的 upstreamTries 分开用原子变量累计，避免跨
+	// goroutine 数据竞争。
+	extraUpstreamTries atomic.Int64
 }
 
 // newRotateState 构造一次请求的轮转状态。maxRotate 取 h.cfg.MaxRotate，上游尝试
@@ -161,10 +167,18 @@ func (s *rotateState) resetAccountTries() {
 // bumpUpstreamTry 记一次真实上游调用（chatStreamTry 的计数点）。
 func (s *rotateState) bumpUpstreamTry() { s.upstreamTries++ }
 
+// bumpUpstreamTryAsync 记一次异步换段（续写/救援）上游调用：可跨 goroutine 调用。
+func (s *rotateState) bumpUpstreamTryAsync() { s.extraUpstreamTries.Add(1) }
+
+// totalUpstreamTries 本请求真实发出的上游调用总数（主协程 + 续写换段）。
+func (s *rotateState) totalUpstreamTries() int {
+	return s.upstreamTries + int(s.extraUpstreamTries.Load())
+}
+
 // hardGateTripped 报告与 for 下标无关的轮转硬闸是否到点：上游尝试总数达到上限，
 // 或墙钟预算耗尽。任一成立调用方都应立即 break 走末端错误。
 func (s *rotateState) hardGateTripped(now time.Time) bool {
-	return s.upstreamTries >= s.maxUpstreamTries || now.Sub(s.rotateStarted) >= rotateWallBudget
+	return s.totalUpstreamTries() >= s.maxUpstreamTries || now.Sub(s.rotateStarted) >= rotateWallBudget
 }
 
 // nextBackoff 推进退避阶梯：第 n 次调用使用 rotateBackoff(n)，序号独立于 for 的 i。

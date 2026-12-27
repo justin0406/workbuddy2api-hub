@@ -2378,6 +2378,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if sessKey != "" {
 		chatMeta.RootRequestID = session.RequestIDForKey("root:" + sessKey)
 	}
+	// WB-17：请求级出站体 memo（同账号同 body 的重试/重开复用 prepareBody+gzip）。
+	chatMeta.Memo = &upstream.PreparedBodyMemo{}
 	// WB-03：未走 body 级提示词改写时，把改写钩子挂到 ChatMeta，由出站 prepareBody
 	// 在同一次 map 解析里应用（续写段与普通尝试同口径，均基于未改写的 body 派生）。
 	if promptDeferred {
@@ -3249,6 +3251,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// max_tokens 补回可用值（与出站抬额度同一口径、按目录封顶，见 upstream.OutputBudgetFloor）。
 			cont := newContinueReaderWithFloor(r.Context(), h.cfg.Upstream, acct, body, clientIP, chatMeta.ForAccount(acct.UID), rc,
 				h.cfg.Upstream.OutputBudgetFloor(acct.Realm(), curModel, hopTiming.Effort))
+			cont.setUpstreamCallHook(rot.bumpUpstreamTryAsync)
 			// 立刻挂到关闭闸上：下面 StreamHint panic 时也不会漏掉这条上游 body。
 			openCont = cont
 			live := h.loadLive()
@@ -3299,6 +3302,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					st.effort, st.effortReq = hopTiming.Effort, hopTiming.RequestedEffort
 					cont = newContinueReaderWithFloor(r.Context(), h.cfg.Upstream, acct, body, clientIP, chatMeta.ForAccount(acct.UID), rc,
 						h.cfg.Upstream.OutputBudgetFloor(acct.Realm(), curModel, hopTiming.Effort))
+					cont.setUpstreamCallHook(rot.bumpUpstreamTryAsync)
 					openCont = cont // 旧的那条上面已显式 Close；关闭闸跟到新的这条
 					live := h.loadLive()
 					cont.narrationOff = live.NarrationOff
@@ -3642,6 +3646,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			st.status = http.StatusOK
 			cont := newContinueReaderWithFloor(r.Context(), h.cfg.Upstream, acct, body, clientIP, chatMeta.ForAccount(acct.UID), rc,
 				h.cfg.Upstream.OutputBudgetFloor(acct.Realm(), curModel, hopTiming.Effort))
+			cont.setUpstreamCallHook(rot.bumpUpstreamTryAsync)
 			live := h.loadLive()
 			cont.narrationOff = live.NarrationOff
 			cont.toolOnlyOff = live.ToolOnlyOff

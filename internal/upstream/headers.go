@@ -591,6 +591,9 @@ type ChatMeta struct {
 	// upstream 不反向依赖 prompt 包；按值复制随 ForAccount 原样传递。
 	// 用指针保持 ChatMeta 可比较（头族测试有 struct==struct 断言）。
 	PromptTransform *PromptTransform
+	// Memo 请求级出站体 memo（WB-17）：同账号同 body 的重试/重开复用 prepareBody
+	// 与 gzip 结果。nil = 不缓存；见 PreparedBodyMemo 的并发说明。
+	Memo *PreparedBodyMemo
 }
 
 // PromptTransform 出站系统提示词改写的 obj 级钩子（见 ChatMeta.PromptTransform）。

@@ -1943,7 +1943,31 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 	if meta.PromptTransform != nil {
 		promptTransform = *meta.PromptTransform
 	}
-	prepared, requested, effort := c.prepareBodyConsolePrompt(body, a.Realm(), a.UID, cacheKeySource(meta), meta.ConversationRequestID, effectiveTraceID(a.UID, meta), c.globalOn(a), promptTransform)
+	// WB-17：同账号同 body 的重试/重开直接命中请求级 memo（prepareBody + gzip 都复用）。
+	realm := a.Realm()
+	convID := cacheKeySource(meta)
+	convReqID := meta.ConversationRequestID
+	traceID := effectiveTraceID(a.UID, meta)
+	consoleSystem := c.globalOn(a)
+	memo := meta.Memo
+	var prepared []byte
+	var preparedGzip []byte
+	var preparedHasGzip bool
+	var requested, effort string
+	if memo != nil && memo.hit(a.UID, realm, convID, convReqID, traceID, consoleSystem, body) {
+		prepared, preparedGzip, preparedHasGzip = memo.prepared, memo.gzipped, memo.hasGzip
+		requested, effort = memo.requested, memo.effort
+	} else {
+		prepared, requested, effort = c.prepareBodyConsolePrompt(body, realm, a.UID, convID, convReqID, traceID, consoleSystem, promptTransform)
+		if len(prepared) >= gzipMinChatBody {
+			if z, zerr := gzipBody(prepared); zerr == nil {
+				preparedGzip, preparedHasGzip = z, true
+			}
+		}
+		if memo != nil {
+			memo.store(a.UID, realm, convID, convReqID, traceID, consoleSystem, body, prepared, preparedGzip, preparedHasGzip, requested, effort)
+		}
+	}
 	if timing != nil {
 		// Zero means unmeasured; coarse clocks can report zero for completed work.
 		timing.Prep += max(time.Since(prepStart), time.Nanosecond)
@@ -1960,11 +1984,9 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 		// 旧实现发明文 JSON，body 字节与编码头两处都与客户端不同。小 body 不压
 		// （压缩收益为负且客户端亦非一律压），阈值取 gzipMinChatBody。
 		outBody := prepared
-		gzipped := false
-		if len(outBody) >= gzipMinChatBody {
-			if z, zerr := gzipBody(outBody); zerr == nil {
-				outBody, gzipped = z, true
-			}
+		gzipped := preparedHasGzip
+		if gzipped {
+			outBody = preparedGzip
 		}
 		req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(outBody))
 		if err != nil {
