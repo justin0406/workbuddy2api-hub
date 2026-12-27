@@ -18,6 +18,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"log"
@@ -118,6 +119,34 @@ func (h *Handler) releaseBody(n int64, tr *bodyTracker) {
 	h.inflightBody.Add(-n)
 	if tr != nil {
 		tr.n.Add(-n)
+	}
+}
+
+// releaseTrackedBytes 立即归还本请求当前占用的部分 body 预算（WB-05）：协议转换入口
+// （/v1/responses、/v1/messages）读完原始 body 并转成 chat body 后，原始 body 不再
+// 被引用，先归还它的额度，避免原始 body + 转换后 chat body 双计在途预算。只扣减
+// tracker 里尚存的额度（不会减成负数/多还）；无 tracker（测试直调 readBody）直接返回。
+func (h *Handler) releaseTrackedBytes(ctx context.Context, n int64) {
+	if n <= 0 {
+		return
+	}
+	tr, _ := ctx.Value(bodyTrackerKey{}).(*bodyTracker)
+	if tr == nil {
+		return
+	}
+	for {
+		cur := tr.n.Load()
+		if cur <= 0 {
+			return
+		}
+		d := n
+		if d > cur {
+			d = cur
+		}
+		if tr.n.CompareAndSwap(cur, cur-d) {
+			h.inflightBody.Add(-d)
+			return
+		}
 	}
 }
 

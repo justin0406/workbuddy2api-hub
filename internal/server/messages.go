@@ -76,11 +76,15 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request) {
 		h.writeBodyError(w, berr, true)
 		return
 	}
-	chat, srv, err := messagesToChat(body)
+	origBodyLen := len(body)
+	chat, srv, stream, err := messagesToChatStream(body)
 	if err != nil {
 		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
+	// WB-05：原始 body 转成 chat 后不再引用，先归还它在途预算（内核读 chat 时不再
+	// 与原始 body 双计）；stream 直接由转换器给出，不再对 chat 二次 Unmarshal。
+	h.releaseTrackedBytes(r.Context(), int64(origBodyLen))
 	// 客户端声明了 web_search 服务端工具 → 网关侧执行（探测→检索→结果注入）；
 	// 注入失败不改语义：searchAugment 返回 nil body 时按普通对话继续。
 	var prelude []any
@@ -89,14 +93,10 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request) {
 			chat, prelude = augmented, blocks
 		}
 	}
-	var peek struct {
-		Stream bool `json:"stream"`
-	}
-	_ = json.Unmarshal(chat, &peek)
 	r2 := r.Clone(r.Context())
 	r2.Body = io.NopCloser(bytes.NewReader(chat))
 	r2.ContentLength = int64(len(chat))
-	rw := &messagesWriter{ResponseWriter: w, stream: peek.Stream, prelude: prelude}
+	rw := &messagesWriter{ResponseWriter: w, stream: stream, prelude: prelude}
 	defer rw.finish()
 	h.chatCompletions(rw, r2)
 }
@@ -195,10 +195,18 @@ func responseFormatFromMessages(obj map[string]any) map[string]any {
 }
 
 func messagesToChat(src []byte) ([]byte, []serverSearchTool, error) {
+	chat, srv, _, err := messagesToChatStream(src)
+	return chat, srv, err
+}
+
+// messagesToChatStream 同 messagesToChat，额外返回 stream 标志（WB-05：入口不必
+// 对转换后的 chat body 再整树 Unmarshal 一次只为读一个布尔）。
+func messagesToChatStream(src []byte) ([]byte, []serverSearchTool, bool, error) {
 	var obj map[string]any
 	if err := json.Unmarshal(src, &obj); err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
+	stream, _ := obj["stream"].(bool)
 	out := map[string]any{}
 	for _, k := range []string{"model", "stream", "temperature", "top_p", "max_tokens"} {
 		if v, ok := obj[k]; ok {
@@ -252,9 +260,9 @@ func messagesToChat(src []byte) ([]byte, []serverSearchTool, error) {
 	out["messages"] = msgs
 	b, err := json.Marshal(out)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
-	return b, srv, nil
+	return b, srv, stream, nil
 }
 
 // effortFromMessages 把 Messages 的思考档收成上游已有的 reasoning_effort。

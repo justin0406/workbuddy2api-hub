@@ -60,18 +60,18 @@ func (h *Handler) responses(w http.ResponseWriter, r *http.Request) {
 		}
 		body = expanded
 	}
+	origBodyLen := len(body)
 	chat, meta, srv, err := responsesToChat(body)
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	// WB-05：原始 body 转成 chat 后不再引用，先归还它在途预算（内核读 chat 时不再
+	// 双计）；stream 由转换器从源 obj 直接带出，不再对 chat 二次 Unmarshal。
+	h.releaseTrackedBytes(r.Context(), int64(origBodyLen))
 	// stream 标志在增强前后不变（增强只追加 messages），先建回程写入器：下面的积分闸
 	// 要和 chatCompletions 里的拒绝走同一条回程（流式请求的拒绝也折成 response.failed）。
-	var peek struct {
-		Stream bool `json:"stream"`
-	}
-	_ = json.Unmarshal(chat, &peek)
-	rw := &responsesWriter{ResponseWriter: w, stream: peek.Stream, meta: meta, state: st, store: h.respStore,
+	rw := &responsesWriter{ResponseWriter: w, stream: meta.stream, meta: meta, state: st, store: h.respStore,
 		allowReasoningOnly: bodyDeclaresUserDeliveryTool(chat)}
 	defer rw.finish()
 	ctx := r.Context()
@@ -136,6 +136,7 @@ func responsesToChat(src []byte) ([]byte, *responsesMeta, []serverSearchTool, er
 	}
 	out := map[string]any{}
 	meta := &responsesMeta{}
+	meta.stream, _ = obj["stream"].(bool)
 	for _, k := range []string{
 		"model", "stream", "tool_choice", "max_tokens", "max_output_tokens",
 		"max_completion_tokens", "temperature", "top_p", "user", "n", "stop",
@@ -233,6 +234,8 @@ func splitHostedTools(tools []any) ([]any, []serverSearchTool, bool) {
 //   - nsMap：扁平工具名 -> namespace（新版 Codex App 用 namespace 声明 MCP/插件工具组）。
 //     客户端是按 (name, namespace) 二元组派发执行器的，回程必须补回 namespace。
 type responsesMeta struct {
+	// stream 源请求的 stream 布尔（WB-05：转换器直接带出，入口免一次整树解析）。
+	stream      bool
 	customTools map[string]bool
 	nsMap       map[string]string
 	// imageTool 客户端声明了托管 image_generation：回程要补 image_generation_call 输出项。
