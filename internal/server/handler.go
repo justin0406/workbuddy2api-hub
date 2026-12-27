@@ -1542,15 +1542,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		h.writeBodyError(w, berr, false)
 		return
 	}
-	// 入站必须是 JSON。上游对畸形体只回「invalid character 'P' looking for beginning of
-	// value」+ code 11101——从这句话看不出是谁把 body 发坏的，而网关此前会原样转发
-	// （2026-11-27 真机实测：body 以 "POST " 开头也照转）。这里提前拦住，并把开头片段
-	// 回给客户端：报的人一眼就能看到自己的客户端到底发了什么，不用等服务端抓包。
-	if trimmed := bytes.TrimSpace(bytes.TrimPrefix(body, []byte("\xef\xbb\xbf"))); !json.Valid(trimmed) {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_request",
-			fmt.Sprintf("request body is not valid JSON; it starts with %q", logfmt.Truncate(string(trimmed), 48)))
-		return
-	}
 	// 大请求体图片整形（默认关闭，见 shape.go）：客户端每轮重发全部 base64 图时，
 	// 去重/限量/按字节预算丢最旧的图，避免这段会话每轮都撞上游请求体上限。
 	// 图丢光仍超预算才回 413——那是真该由人开新会话，网关不再硬塞。
@@ -1573,11 +1564,23 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		Stream bool   `json:"stream"`
 		Model  string `json:"model"`
 	}
+	// 入站必须是 JSON。上游对畸形体只回「invalid character 'P' looking for beginning of
+	// value」+ code 11101——从这句话看不出是谁把 body 发坏的，而网关此前会原样转发
+	// （2026-11-27 真机实测：body 以 "POST " 开头也照转）。这里提前拦住，并把开头片段
+	// 回给客户端：报的人一眼就能看到自己的客户端到底发了什么，不用等服务端抓包。
+	//
 	// 快路径：只读 stream/model 两个顶层字段，不整树解析（body 常 100~500KB）。
-	// 扫描器拿不准时回落整树解析，语义不变。
+	// ChatPeek 内部已做一次整包 json.Valid；它 ok=false 时既可能是「形态歧义但合法」
+	// 也可能是「坏 JSON」——只有后者才 400，前者回落整树解析。不再在外层先扫一遍
+	// json.Valid（否则 300KB body 仅校验就被扫 2–4 遍）。
 	if stream, model, ok := jsonscan.ChatPeek(body); ok {
 		peek.Stream, peek.Model = stream, model
 	} else {
+		if trimmed := bytes.TrimSpace(bytes.TrimPrefix(body, []byte("\xef\xbb\xbf"))); !json.Valid(trimmed) {
+			writeOpenAIError(w, http.StatusBadRequest, "invalid_request",
+				fmt.Sprintf("request body is not valid JSON; it starts with %q", logfmt.Truncate(string(trimmed), 48)))
+			return
+		}
 		_ = json.Unmarshal(body, &peek)
 	}
 	// 顶层 model 改写收敛成「解析一次 obj → 改 → 最后 marshal 一次」：auto 兜底 /
@@ -1648,7 +1651,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 「会话历史里出现过的工具名」两个来源——实测 tools 声明会在中转环节丢失，
 	// 只认前者会让修复层在最需要它的场景下失效。
 	// 在提示词/模型名改写之前取（那些改写不动 tools / messages[].tool_calls 子树）。
-	declaredTools := toolNamesIfPresent(body)
+	declaredTools := toolNamesIfPresentValidated(body)
 
 	// realm 前缀解析（D6）：model 名可能带 "[realm:]" 前缀。剥出 realm + bareModel，
 	// bareModel 用于选号/粘性/出站 body 重写（前缀是网关侧路由协议，上游只认裸名）。
@@ -2082,7 +2085,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	// gateway_hint 判定所需的请求形态（image_url part）：在改写前取（与 turnKey
 	// 同理）。11133「模型不支持图片」指向的前提。
-	reqHasImage := imagePartIfPresent(body)
+	reqHasImage := imagePartIfPresentValidated(body)
 
 	// 在途租约：成功选中即占名额；函数出口（含成功 return 与 panic）统一释放。
 	var heldUID string
@@ -4992,11 +4995,32 @@ func toolNamesIfPresent(body []byte) map[string]bool {
 	return upstream.ToolNameAllowlist(body)
 }
 
+// toolNamesIfPresentValidated 同 toolNamesIfPresent，但要求 body 已确认是合法 JSON
+// （本请求入口已通过 ChatPeek/json.Valid），跳过整包 json.Valid 的重复扫描。
+func toolNamesIfPresentValidated(body []byte) map[string]bool {
+	if !bytes.Contains(body, []byte(`"tool`)) && !bytes.Contains(body, []byte(`"function`)) {
+		return nil
+	}
+	return upstream.ToolNameAllowlistValidated(body)
+}
+
 // imagePartIfPresent 是 hasImagePart 的前置闸门：hasImagePart 只认 content
 // part 的 type == "image_url"，它必然以 "image_url" 子串出现；没有该子串时
 // 跳过整段解析。
 func imagePartIfPresent(body []byte) bool {
 	return bytes.Contains(body, []byte(`"image_url"`)) && hasImagePart(body)
+}
+
+// imagePartIfPresentValidated 同 imagePartIfPresent，但要求 body 已确认是合法 JSON，
+// 跳过 jsonscan 内的整包 json.Valid。
+func imagePartIfPresentValidated(body []byte) bool {
+	if !bytes.Contains(body, []byte(`"image_url"`)) {
+		return false
+	}
+	if has, ok := jsonscan.HasImagePartValidated(body); ok {
+		return has
+	}
+	return hasImagePartTree(body)
 }
 
 // estimatePromptTokens 粗估一次请求的 prompt token 数（字节/4），只用于 TPM 预扣。
@@ -5012,6 +5036,11 @@ func hasImagePart(body []byte) bool {
 	if has, ok := jsonscan.HasImagePart(body); ok {
 		return has
 	}
+	return hasImagePartTree(body)
+}
+
+// hasImagePartTree 是 hasImagePart 的整树解析回落路径（扫描器拿不准时调用）。
+func hasImagePartTree(body []byte) bool {
 	var peek struct {
 		Messages []struct {
 			Content json.RawMessage `json:"content"`

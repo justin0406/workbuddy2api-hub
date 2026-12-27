@@ -156,6 +156,13 @@ func HasImagePart(body []byte) (bool, bool) {
 	if !json.Valid(body) {
 		return false, false
 	}
+	return HasImagePartValidated(body)
+}
+
+// HasImagePartValidated 是已校验入口：调用方必须已确认 body 是合法 JSON（刚通过
+// json.Valid 或 ChatPeek），省掉整包 json.Valid 的重复扫描。输出与 HasImagePart
+// 在合法 JSON 上逐字节一致；对非法 body 返回 ok=false（不会误判带图）。
+func HasImagePartValidated(body []byte) (bool, bool) {
 	i := skipSpace(body, 0)
 	if i >= len(body) || body[i] != '{' {
 		return false, false
@@ -271,6 +278,13 @@ func ToolNames(body []byte) (map[string]bool, bool) {
 	if !json.Valid(body) {
 		return nil, false
 	}
+	return ToolNamesValidated(body)
+}
+
+// ToolNamesValidated 是已校验入口：调用方必须已确认 body 是合法 JSON（刚通过
+// json.Valid 或 ChatPeek），省掉整包 json.Valid 的重复扫描。输出与 ToolNames
+// 在合法 JSON 上一致；对非法 body 返回 ok=false（由调用方回落整树解析）。
+func ToolNamesValidated(body []byte) (map[string]bool, bool) {
 	i := skipSpace(body, 0)
 	if i >= len(body) || body[i] != '{' {
 		return nil, false

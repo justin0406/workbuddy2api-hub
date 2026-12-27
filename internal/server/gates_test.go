@@ -48,5 +48,28 @@ func TestImagePartGateEquivalence(t *testing.T) {
 		if got != want {
 			t.Errorf("gate mismatch for %s: got=%v want=%v", body, got, want)
 		}
+		wantValidated := hasImagePart([]byte(body))
+		if got := imagePartIfPresentValidated([]byte(body)); got != wantValidated {
+			t.Errorf("validated gate mismatch for %s: got=%v want=%v", body, got, wantValidated)
+		}
+	}
+}
+
+// 已校验闸门只在入口刚过 ChatPeek/json.Valid 后使用：合法 JSON 上与普通闸门同口径。
+func TestValidatedGatesOnValidBodies(t *testing.T) {
+	bodies := []string{
+		`{"model":"m","messages":[]}`,
+		`{"model":"m","tools":[{"type":"function","function":{"name":"read_file"}}]}`,
+		`{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://x/1.png"}}]}]}`,
+	}
+	for _, body := range bodies {
+		wantTools := toolNamesIfPresent([]byte(body))
+		if got := toolNamesIfPresentValidated([]byte(body)); !reflect.DeepEqual(got, wantTools) {
+			t.Errorf("validated tool gate mismatch for %s: got=%v want=%v", body, got, wantTools)
+		}
+		wantImg := imagePartIfPresent([]byte(body))
+		if got := imagePartIfPresentValidated([]byte(body)); got != wantImg {
+			t.Errorf("validated image gate mismatch for %s: got=%v want=%v", body, got, wantImg)
+		}
 	}
 }

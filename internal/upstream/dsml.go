@@ -481,6 +481,21 @@ func ToolNameAllowlist(body []byte) map[string]bool {
 	if names, ok := jsonscan.ToolNames(body); ok {
 		return names
 	}
+	return toolNameAllowlistTree(body)
+}
+
+// ToolNameAllowlistValidated 是 ToolNameAllowlist 的已校验入口：调用方必须已确认
+// body 是合法 JSON（例如 ChatPeek/json.Valid 刚通过），跳过 jsonscan 内的整包
+// json.Valid 重复扫描。语义与 ToolNameAllowlist 在合法 JSON 上一致；非法 body 会
+// 在扫描拿不准时回落整树解析返回 nil（调用方仍应只传已校验 body）。
+func ToolNameAllowlistValidated(body []byte) map[string]bool {
+	if names, ok := jsonscan.ToolNamesValidated(body); ok {
+		return names
+	}
+	return toolNameAllowlistTree(body)
+}
+
+func toolNameAllowlistTree(body []byte) map[string]bool {
 	var req struct {
 		Tools []struct {
 			Name     string `json:"name"`

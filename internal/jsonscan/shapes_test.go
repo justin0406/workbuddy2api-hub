@@ -257,3 +257,42 @@ func TestStrictShapesTakeFastPath(t *testing.T) {
 		t.Fatalf("无工具名时应返回 (nil,true)，got (%v,%v)", names, ok)
 	}
 }
+
+// 已校验入口在合法 JSON 上必须与普通入口逐项一致；跳过 json.Valid 不得改变显式
+// 报错的形态（歧义/截断仍 ok=false 交回落），否则会从「回落整树」变成「误判」。
+func TestValidatedEntriesMatchStrict(t *testing.T) {
+	bodies := []string{
+		`{"model":"m","stream":true,"messages":[{"role":"user","content":[]}]}`,
+		`{}`,
+		`{"messages":[{"content":[{"type":"image_url"}]}]}`,
+		`{"messages":[{"content":[{"type":"image_url"}]},{"content":"plain"}]}`,
+		`{"model":"m","tools":[{"type":"function","function":{"name":"read_file"}}]}`,
+		`{"tools":[{"name":"bare"}],"functions":[{"name":"legacy"}],"messages":[{"tool_calls":[{"function":{"name":"hist"}}]}]}`,
+		// 歧义形态：两个入口都应 ok=false（已校验入口也不猜）
+		`{"Messages":[{"content":[{"type":"image_url"}]}]}`,
+		`{"messages":[{"content":[{"type":"image_url"}]}],"messages":[]}`,
+		`{"tools":[{"Function":{"name":"x"}}]}`,
+		`{"tools":[{"name":"a","name":"b"}]}`,
+		// 截断/语法错误（根对象未闭合）：两者都不得 ok=true
+		`{"messages":[{"content":[{"type":"image_url"}]}]`,
+		`{"tools":[{"name":"a"}]`,
+		`not-json`,
+		``,
+	}
+	// 注意：Validated 入口不做 json.Valid（契约要求调用方先确认合法 JSON），像
+	// `{"a":1x}` 这种「整包不合法但恰好能跳过根对象」的输入它不负责识别——这种
+	// 输入必须走普通入口（json.Valid→ok=false）。
+	for _, body := range bodies {
+		b := []byte(body)
+		wantHas, wantHasOK := HasImagePart(b)
+		gotHas, gotHasOK := HasImagePartValidated(b)
+		if gotHas != wantHas || gotHasOK != wantHasOK {
+			t.Errorf("HasImagePartValidated(%s) = (%v,%v), HasImagePart = (%v,%v)", body, gotHas, gotHasOK, wantHas, wantHasOK)
+		}
+		wantNames, wantNamesOK := ToolNames(b)
+		gotNames, gotNamesOK := ToolNamesValidated(b)
+		if !reflect.DeepEqual(gotNames, wantNames) || gotNamesOK != wantNamesOK {
+			t.Errorf("ToolNamesValidated(%s) = (%v,%v), ToolNames = (%v,%v)", body, gotNames, gotNamesOK, wantNames, wantNamesOK)
+		}
+	}
+}
