@@ -915,6 +915,9 @@ func main() {
 	gw.SetBudgetState(stateSibling(cfg.StateFile, "budget.json"))
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	if pn != nil {
+		pn.SetBaseContext(ctx)
+	}
 	defer stop()
 	// 模型限流映射 tracker 的后台刷新（重算额度快照、落盘策略）挂在服务生命周期上：
 	// ctx 一取消就停，不留孤儿 goroutine。
