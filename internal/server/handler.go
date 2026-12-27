@@ -647,6 +647,10 @@ func (h *Handler) serveWithRecover(w http.ResponseWriter, r *http.Request, obs *
 			writeOpenAIError(w, http.StatusInternalServerError, "internal_error", "internal server error")
 			return
 		}
+		// 已知限制：已提交后的兜底帧固定是 OpenAI chat 形状，不感知 /v1/responses
+		// （response.failed 事件）与 /v1/messages（Anthropic error 事件）的协议形态，
+		// 也不会清理 responsesWriter 在途档案；协议适配器层自己的 recover 待后续统一。
+		// 当前 /v1/responses、/v1/messages 的写超时已由各自 emit 与 Unwrap 双保险覆盖。
 		_, _ = io.WriteString(w, "data: {\"error\":{\"message\":\"internal server error\",\"type\":\"server_error\"}}\n\ndata: [DONE]\n\n")
 		if f, ok := w.(http.Flusher); ok {
 			f.Flush()

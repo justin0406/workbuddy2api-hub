@@ -1431,6 +1431,11 @@ func (w *responsesWriter) Header() http.Header { return w.ResponseWriter.Header(
 
 func (w *responsesWriter) WriteHeader(code int) { w.status = code }
 
+// Unwrap 让 http.NewResponseController 穿过本适配层拿到底层 ResponseWriter（写截止
+// 时间等）：没有它时 upstream.TouchWriteDeadline(responsesWriter) 静默 no-op，只能靠
+// emit 自己补设一次（隐式耦合）。与 responseObserver/sseCommitWriter 同口径。
+func (w *responsesWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 func (w *responsesWriter) Flush() {
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
