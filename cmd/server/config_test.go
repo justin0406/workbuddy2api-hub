@@ -104,7 +104,7 @@ func TestLoggingDefaults(t *testing.T) {
 	if err := c.normalize(); err != nil {
 		t.Fatal(err)
 	}
-	if !c.Logging.RequestArchiveEnabled || c.Logging.RequestRetentionDays != 7 || c.Logging.RequestArchiveMaxMB != 100 {
+	if !c.Logging.RequestArchiveEnabled || c.Logging.RequestRetentionDays != 7 || c.Logging.RequestArchiveMaxMB != 30 {
 		t.Fatalf("logging defaults = %+v", c.Logging)
 	}
 	// 来源记录（IP/UA）缺省开启：键缺席时必须保持 true，只有显式 false 才关闭。
@@ -129,7 +129,7 @@ func TestLoggingDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fallback.Logging.RequestRetentionDays != 7 || fallback.Logging.RequestArchiveMaxMB != 100 {
+	if fallback.Logging.RequestRetentionDays != 7 || fallback.Logging.RequestArchiveMaxMB != 30 {
 		t.Fatalf("logging fallback = %+v", fallback.Logging)
 	}
 }
@@ -148,7 +148,7 @@ func TestPanelLogSettingsIndependentOfRequestArchive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !fallback.Logging.PanelLogEnabled || fallback.Logging.PanelLogRetentionDays != 7 || fallback.Logging.PanelLogMaxMB != 50 {
+	if !fallback.Logging.PanelLogEnabled || fallback.Logging.PanelLogRetentionDays != 7 || fallback.Logging.PanelLogMaxMB != 20 {
 		t.Fatalf("panel log 回落: %+v", fallback.Logging)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -85,7 +86,19 @@ type cockpitAccount struct {
 // overwrites, entries, limits[, backup_id]}。预览与提交共用同一份响应形状，前端按
 // entries[].index 回传 selectedIndexes。
 func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
-	if err := r.ParseMultipartForm(32 << 20); err != nil {
+	if !p.requirePanelPassword(w, r) {
+		return
+	}
+	// 总 body 上限：文件总限额 4 MiB + multipart 边界/普通字段余量。
+	// 先 MaxBytesReader 再 ParseMultipartForm，避免无界内存/临时文件已被写入后才在
+	// readTransferFiles 里逐文件判限。
+	r.Body = http.MaxBytesReader(w, r.Body, wbTransferInputBytes+64<<10)
+	if err := r.ParseMultipartForm(wbTransferInputBytes); err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) || strings.Contains(err.Error(), "request body too large") {
+			writeErr(w, http.StatusRequestEntityTooLarge, "导入请求体超过 4 MiB 上限，请分批导入")
+			return
+		}
 		writeErr(w, http.StatusBadRequest, "parse form: "+err.Error())
 		return
 	}
@@ -411,10 +424,9 @@ func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 上游动作（签到/激活/查余额）放在落盘之后统一做：它们每号几次往返，
-	// 不能夹在求证与落盘之间拖慢已轮换令牌的提交。
-	for _, ia := range committed {
-		p.importFollowUp(ia)
-	}
+	// 不能夹在求证与落盘之间拖慢已轮换令牌的提交。有界并发（3）：128 号串行
+	// 会拖几分钟直到反代超时；无界并发又会瞬时压上游。
+	importFollowUps(p, committed)
 
 	if dryRun {
 		log.Printf("panel: cockpit import preview total=%d selected=%d would_import=%d skipped=%d creates=%d overwrites=%d",
@@ -531,6 +543,34 @@ loop:
 	}
 	for ; k < len(list); k++ {
 		done(k, upstream.VerifyInconclusive, false)
+	}
+	wg.Wait()
+}
+
+// importFollowUpConcurrency 导入后 follow-up 的有界并发数。
+const importFollowUpConcurrency = 3
+
+// importFollowUps 并发执行 follow-up（每账号内部仍按原顺序串行），等待全部完成。
+func importFollowUps(p *Panel, committed []importAcct) {
+	if len(committed) == 0 {
+		return
+	}
+	if len(committed) == 1 || importFollowUpConcurrency <= 1 {
+		for _, ia := range committed {
+			p.importFollowUp(ia)
+		}
+		return
+	}
+	sem := make(chan struct{}, importFollowUpConcurrency)
+	var wg sync.WaitGroup
+	for _, ia := range committed {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(ia importAcct) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			p.importFollowUp(ia)
+		}(ia)
 	}
 	wg.Wait()
 }
@@ -1355,6 +1395,9 @@ func (p *Panel) transferBackups(w http.ResponseWriter, r *http.Request) {
 // 已知边界：暂停/禁用/分组/备注还原，冷却剩余时间与熔断计数不还原（那些是时间衰减量，
 // 按「回滚那一刻」重新起算不会比原来更差）；同一批次重复回滚返回 409。
 func (p *Panel) transferRollback(w http.ResponseWriter, r *http.Request) {
+	if !p.requirePanelPassword(w, r) {
+		return
+	}
 	var req struct {
 		BackupID string `json:"backup_id"`
 	}

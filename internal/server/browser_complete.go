@@ -147,7 +147,7 @@ func (r *continueReader) tryBrowserCompleteRescue() bool {
 	noteRescue("browser_complete")
 	return r.openSegmentAsync(switchBrowserComplete, body, func(rc io.ReadCloser) {
 		r.seg++
-		r.cur, r.br = rc, bufio.NewReaderSize(rc, 64*1024)
+		r.cur, r.br = rc, bufio.NewReaderSize(rc, sseReadBufSize)
 		r.finish, r.tail = "", nil
 		r.segCompletion, r.segThink = 0, 0
 		r.browserIncomplete = false

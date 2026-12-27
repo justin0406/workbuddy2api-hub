@@ -92,6 +92,28 @@ func TestServeWithRecoverPassesAbortHandler(t *testing.T) {
 	h.serveWithRecover(httptest.NewRecorder(), httptest.NewRequest("GET", "/__abort", nil), nil)
 }
 
+// 全局在途请求上限：业务流量打满时面板（在线恢复入口）/metrics/healthz 与 IP 黑名单
+// 豁免同口径，不被一起 503；普通业务路径照旧 503 + Retry-After。
+func TestInFlightRequestCapExemptsOpsEndpoints(t *testing.T) {
+	h := NewHandler(Config{MaxConcurrentRequests: 1})
+	if !h.admitRequest(httptest.NewRecorder(), httptest.NewRequest("GET", "/__hold", nil)) {
+		t.Fatal("首个请求应占住唯一名额")
+	}
+	for _, path := range []string{"/panel/", "/panel/api/status", "/metrics", "/healthz", "/healthz/ready"} {
+		if !h.admitRequest(httptest.NewRecorder(), httptest.NewRequest("GET", path, nil)) {
+			t.Errorf("%s 应豁免在途上限（运维恢复/监控入口不能被业务流量锁死）", path)
+		}
+	}
+	rec := httptest.NewRecorder()
+	if h.admitRequest(rec, httptest.NewRequest("GET", "/v1/models", nil)) {
+		t.Error("普通业务路径超过上限应被拒")
+	}
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != "1" {
+		t.Errorf("超限应回 503 + Retry-After: 1，得到 %d / %q", rec.Code, rec.Header().Get("Retry-After"))
+	}
+	h.inflightReq.Add(-1)
+}
+
 // 全局在途请求上限：超限回 503；/healthz 豁免（探活不能被业务流量挤掉）。
 func TestInFlightRequestCapReturns503(t *testing.T) {
 	h := NewHandler(Config{MaxConcurrentRequests: 1})

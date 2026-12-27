@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/justin0406/workbuddy2api-hub/internal/auth"
 	"github.com/justin0406/workbuddy2api-hub/internal/pool"
@@ -1374,6 +1375,48 @@ func TestResponsesBeginRejectsOversizedInput(t *testing.T) {
 	}
 	if _, _, ok := s.history("resp_small"); !ok {
 		t.Fatal("已登记的 id 应查得到历史")
+	}
+}
+
+// 成品对象在 complete 锁外序列化缓存 raw：body() 直接返回同一份只读字节；过期清理按
+// 间隔节流，不随每次 begin/body 全表扫。
+func TestResponsesStoreCachesRawAndThrottlesGC(t *testing.T) {
+	now := time.Now()
+	s := newResponsesStore()
+	s.now = func() time.Time { return now }
+	input := normalizeInputItems([]any{map[string]any{"type": "message", "role": "user", "content": "hi"}})
+	if !s.begin(&storedResponse{id: "resp_raw", model: "m", input: input}) {
+		t.Fatal("begin 应登记成功")
+	}
+	s.complete("resp_raw", map[string]any{"id": "resp_raw", "object": "response", "status": "completed", "output": []any{}}, "completed")
+	b1, ok := s.body("resp_raw")
+	if !ok || len(b1) == 0 {
+		t.Fatal("complete 之后 body() 必须命中")
+	}
+	b2, ok := s.body("resp_raw")
+	if !ok || &b1[0] != &b2[0] {
+		t.Fatal("body() 应直接返回 complete 缓存的 raw（不重复 Marshal）")
+	}
+	// 过期后：节流窗口内不扫（记录仍在）；过了间隔才清掉。
+	s.mu.Lock()
+	s.byID["resp_raw"].expires = now.Add(-time.Second)
+	s.mu.Unlock()
+	_, _ = s.body("resp_raw")
+	s.mu.Lock()
+	n := len(s.byID)
+	s.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("GC 节流窗口内不应清过期档案，got %d", n)
+	}
+	now = now.Add(responsesStoreGCInterval + time.Second)
+	if _, ok := s.body("resp_raw"); ok {
+		t.Fatal("过期后 body() 应 miss")
+	}
+	s.mu.Lock()
+	n = len(s.byID)
+	s.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("GC 应清掉过期档案，got %d", n)
 	}
 }
 

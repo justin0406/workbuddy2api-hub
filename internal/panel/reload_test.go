@@ -377,3 +377,64 @@ func TestReloadSerialisesWithPanelMutations(t *testing.T) {
 		t.Fatalf("并发结束后池应与目录一致，实际 %v", got)
 	}
 }
+
+// TestReloadPollSkipsContentReadWhenDirSignatureUnchanged 轮询先比目录集合指纹
+// （ReadDir+stat），相同就不读文件内容；仅 mtime 变化但语义未变时读一次后缓存新指纹。
+//
+// 变异判据：reloadIfChanged 退回「每 tick 直接算 dirContentFingerprint」，无变化 tick
+// 的读文件次数 > 0，本用例红。
+func TestReloadPollSkipsContentReadWhenDirSignatureUnchanged(t *testing.T) {
+	e := newReloadEnv(t)
+	now := time.Now().Add(24 * time.Hour).Unix()
+	path := e.writeAuth("u1", "at1", now)
+	res, err := e.panel.reloadIfChanged("poll")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Added != 1 {
+		t.Fatalf("首轮 added=%d want 1", res.Added)
+	}
+
+	orig := reloadContentReadFile
+	reads := 0
+	reloadContentReadFile = func(p string) ([]byte, error) { reads++; return orig(p) }
+	defer func() { reloadContentReadFile = orig }()
+
+	// 目录集合指纹没变的 tick：一次文件内容都不该读。
+	for i := 0; i < 3; i++ {
+		res, err := e.panel.reloadIfChanged("poll")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !res.Skipped || res.Reason != "目录未变化" {
+			t.Fatalf("第 %d 轮无变化 tick 应跳过：%+v", i+1, res)
+		}
+	}
+	if reads != 0 {
+		t.Fatalf("目录集合指纹未变时不应读文件内容，实际读 %d 次", reads)
+	}
+
+	// 只动 mtime（语义未变）：需要解析一次确认内容指纹不变，但本轮仍跳过。
+	future := time.Now().Add(2 * time.Hour)
+	if err := os.Chtimes(path, future, future); err != nil {
+		t.Fatal(err)
+	}
+	res, err = e.panel.reloadIfChanged("poll")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Skipped || res.Added != 0 {
+		t.Fatalf("仅 mtime 变化且语义未变时应跳过：%+v", res)
+	}
+	if reads == 0 {
+		t.Fatal("mtime 变化后应通过内容指纹确认语义未变（至少读一次）")
+	}
+	// 新集合指纹已记住：后续 tick 又回到零读。
+	reads = 0
+	if _, err := e.panel.reloadIfChanged("poll"); err != nil {
+		t.Fatal(err)
+	}
+	if reads != 0 {
+		t.Fatalf("记住新目录指纹后不应再读文件内容，实际读 %d 次", reads)
+	}
+}

@@ -506,7 +506,7 @@ func (r *continueReader) tryNarrationRetry() bool {
 	// 异步换段：等待期内客户端只会收到 keepalive（见 openSegmentAsync）。
 	return r.openSegmentAsync(switchNarration, body, func(rc io.ReadCloser) {
 		r.seg++
-		r.cur, r.br = rc, bufio.NewReaderSize(rc, 64*1024)
+		r.cur, r.br = rc, bufio.NewReaderSize(rc, sseReadBufSize)
 		r.finish, r.tail = "", nil
 		// 本段 usage 快照归零：下一段的思考/正文构成单独计量。
 		r.segCompletion, r.segThink = 0, 0

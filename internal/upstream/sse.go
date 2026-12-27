@@ -50,6 +50,10 @@ var ErrStreamCut = errors.New("upstream stream cut without terminal")
 // 给足 30s），又能让卡死的写按「客户端断开」处理。0 = 关闭（与不设一致）。
 var sseWriteTimeout = 30 * time.Second
 
+// sseReadBufSize SSE 读缓冲：帧通常 100–500B，64KB 对三层 reader（continue/stats/
+// StreamHint）是 16–64 倍浪费；ReadString 对超长行会自动聚合分片，不设上限语义不变。
+const sseReadBufSize = 16 << 10
+
 // TouchWriteDeadline 把连接的写截止时间推到 now+sseWriteTimeout（写客户端之前调用）。
 // HTTP/1.1 有效；不支持（HTTP/2 / httptest.Recorder 等）时静默忽略。
 func TouchWriteDeadline(w http.ResponseWriter) {
@@ -57,6 +61,19 @@ func TouchWriteDeadline(w http.ResponseWriter) {
 		return
 	}
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(sseWriteTimeout))
+}
+
+// writeSSEFrame 分段写出一帧 `data: ` + payload + "\n\n"：原先整帧拼接每次都要再
+// 复制一份 payload；net/http 自身有响应缓冲，三段写仍是内存拷贝、不增加系统调用。
+func writeSSEFrame(w io.Writer, payload string) error {
+	if _, err := io.WriteString(w, "data: "); err != nil {
+		return err
+	}
+	if _, err := io.WriteString(w, payload); err != nil {
+		return err
+	}
+	_, err := io.WriteString(w, "\n\n")
+	return err
 }
 
 // setSSEHeaders 设置三种出口（StreamHint / SynthesizeStream / PseudoKeepalive）共用的 SSE 头。
@@ -194,7 +211,7 @@ const StreamInterruptedPayload = `{"error":{"message":"Upstream SSE stream faile
 // 分片/半行由 bufio.Reader.ReadString 处理；遇到 "data: [DONE]" 结束。
 // tool_calls 以流式 delta 到达（按 index 合并：首片带 id/type/name，后续只带 arguments 片段）。
 func Aggregate(r io.Reader) (map[string]any, error) {
-	br := bufio.NewReaderSize(r, 64*1024)
+	br := bufio.NewReaderSize(r, sseReadBufSize)
 	var (
 		id, model     string
 		created       float64
@@ -1011,22 +1028,40 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 	// 帧后的分隔空行不算「下一帧」：每帧写出时缓冲里通常正好剩它（"\n"），下一轮只是吞掉
 	// 这个空行，接着就阻塞在 socket 上。把它当成完整一行而跳过 flush，每一帧都要等到下一帧
 	// 到达才推给客户端（整条流慢一拍）。所以先跳过开头的空行字节，再看剩下的有没有完整一行。
+	// touchDL 节流设置写截止时间：每帧写前重置 30s 期限，但 5s 内连续帧不必每帧
+	// 都去改 net/http 的定时器（剩余期限仍 ≥ 5/6 timeout，慢客户端照旧会被掐）。
+	// 窗口取 timeout/4 且封顶 5s，测试把 sseWriteTimeout 调小时节奏跟着缩短。
+	touchGap := sseWriteTimeout / 4
+	if touchGap > 5*time.Second {
+		touchGap = 5 * time.Second
+	}
+	var lastTouch time.Time
+	touchDL := func() {
+		if sseWriteTimeout <= 0 {
+			return
+		}
+		now := time.Now()
+		if !lastTouch.IsZero() && now.Sub(lastTouch) < touchGap {
+			return
+		}
+		lastTouch = now
+		TouchWriteDeadline(w)
+	}
 	flushIfDrained := func() {
 		if fl == nil || br == nil {
 			return
 		}
-		switch n := br.Buffered(); {
-		case n == 0:
-			TouchWriteDeadline(w)
-			fl.Flush()
-		case n < 8192:
-			// 帧很小（~200B），缓冲还有 8KB 以上时必然含完整帧，不必扫。
+		if n := br.Buffered(); n > 0 {
+			// 统一 Peek + 找换行，不再按「缓冲 ≥8KB 必含完整行」估算：上游把一条长行
+			// 分多次写（>8KB 的大 tool_call 参数增量帧）时缓冲里可能只有半行、没有
+			// 换行，此时不 flush 会让已写出的上一帧停在本进程/内核缓冲里等上游停顿。
 			p, _ := br.Peek(n)
-			if bytes.IndexByte(bytes.TrimLeft(p, "\r\n"), '\n') < 0 {
-				TouchWriteDeadline(w)
-				fl.Flush()
+			if bytes.IndexByte(bytes.TrimLeft(p, "\r\n"), '\n') >= 0 {
+				return // 本地缓冲里已有完整下一帧，紧接着就会继续写
 			}
 		}
+		// 调用方在写本帧前刚调用过 touchDL，写截止时间仍有效，这里不重复设置。
+		fl.Flush()
 	}
 
 	// toolCallState 跨帧记录 delta.tool_calls 的身份字段（按 choice + tool index），
@@ -1066,8 +1101,8 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 
 	// writeSSE 原样写出一帧并 flush。
 	writeSSE := func(payload string) error {
-		TouchWriteDeadline(w)
-		if _, werr := io.WriteString(w, "data: "+payload+"\n\n"); werr != nil {
+		touchDL()
+		if werr := writeSSEFrame(w, payload); werr != nil {
 			return werr
 		}
 		flushIfDrained()
@@ -1231,8 +1266,8 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 		if hint := frameGatewayHint(hintFn, payload); hint != "" {
 			payload = attachHintToErrorFrame(payload, hint)
 		}
-		TouchWriteDeadline(w)
-		if _, werr := io.WriteString(w, "data: "+payload+"\n\n"); werr != nil {
+		touchDL()
+		if werr := writeSSEFrame(w, payload); werr != nil {
 			return werr
 		}
 		flushIfDrained()
@@ -1306,7 +1341,7 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 		return 1, nil
 	}
 
-	br = bufio.NewReaderSize(r, 64*1024)
+	br = bufio.NewReaderSize(r, sseReadBufSize)
 	validFrames := 0
 	// headOpen 首帧否决窗口：尚未向客户端写出任何字节。窗口内遇到上游 error 帧
 	// （或整个流零有效帧）就返回 HeadVetoError 而不写字节——上层据此换号重试，
@@ -1357,14 +1392,13 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 		if hbDead {
 			return
 		}
-		TouchWriteDeadline(w)
+		touchDL()
 		if _, werr := io.WriteString(w, ": keepalive\n\n"); werr != nil {
 			hbDead = true
 			return
 		}
 		// 只能直接 Flush：辅助协程此刻可能正在读 br，flushIfDrained 会去碰 br。
 		if fl != nil {
-			TouchWriteDeadline(w)
 			fl.Flush()
 		}
 	}
@@ -1462,11 +1496,10 @@ readLoop:
 			if werr := flushPending(); werr != nil {
 				return werr
 			}
-			TouchWriteDeadline(w)
+			touchDL()
 			if _, werr := io.WriteString(w, line); werr != nil {
 				return werr
 			}
-			TouchWriteDeadline(w)
 			if _, werr := io.WriteString(w, "\n"); werr != nil {
 				return werr
 			}
@@ -1585,12 +1618,11 @@ readLoop:
 		_ = writeRaw(orphanMarkupErrorFrame)
 	}
 	// 保证恰好写一个 [DONE]（上游漏发时兜底补上）。
-	TouchWriteDeadline(w)
+	touchDL()
 	if _, err := io.WriteString(w, "data: [DONE]\n\n"); err != nil {
 		return err
 	}
 	if fl != nil {
-		TouchWriteDeadline(w)
 		fl.Flush()
 	}
 	if orphanOnly {

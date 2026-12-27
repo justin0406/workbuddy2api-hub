@@ -9,11 +9,13 @@ package server
 import (
 	"encoding/json"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/justin0406/workbuddy2api-hub/internal/auth"
+	"github.com/justin0406/workbuddy2api-hub/internal/upstream"
 )
 
 // TestReadBodyOversizeKnownLength Content-Length 声明超限：直接判 413，limit 如实回报。
@@ -204,5 +206,64 @@ func TestChatValidJSONStillForwarded(t *testing.T) {
 	}
 	if !called {
 		t.Error("合法 JSON 应照旧转发上游")
+	}
+}
+
+// TestReadBodyStripsUTF8BOM readBody 返回前剥掉 UTF-8 BOM：后续所有解析/扫描都吃
+// 同一份已剥 BOM 的 body，不再出现「外层校验特判通过、下游全体解析失败」。
+func TestReadBodyStripsUTF8BOM(t *testing.T) {
+	h := NewHandler(Config{})
+	req := httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader("\xef\xbb\xbf{\"model\":\"m\"}"))
+	got, berr := h.readBody(httptest.NewRecorder(), req)
+	if berr != nil {
+		t.Fatalf("readBody: %v", berr)
+	}
+	if string(got) != `{"model":"m"}` {
+		t.Fatalf("BOM 未剥净: %q", got)
+	}
+}
+
+// TestChatBOMBodyRunsFullPipeline Windows PowerShell 写出的 BOM 请求体必须走完整
+// 链路：ChatPeek 读出 model、realm 前缀被剥、prepareBody 生效，而不是原样转发带
+// BOM 的原文让上游回 11101。
+func TestChatBOMBodyRunsFullPipeline(t *testing.T) {
+	var got string
+	up := &upstream.Client{
+		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			raw, _ := io.ReadAll(r.Body)
+			got = string(raw)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(sseOK)),
+			}, nil
+		})},
+		ChatBaseCN:    "https://fake.example",
+		BillingBaseCN: "https://fake.example",
+	}
+	h := NewHandler(Config{
+		Pool:       testPoolWith(&auth.Auth{UID: "bom1", AccessToken: "at-bom1", ExpiresAt: 9999999999}),
+		Upstream:   up,
+		PromptMode: "passthrough",
+	})
+	body := "\xef\xbb\xbf{\"model\":\"cn:glm-5.2\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body)))
+	if rec.Code != 200 {
+		t.Fatalf("code=%d want 200, body=%s", rec.Code, rec.Body)
+	}
+	if strings.HasPrefix(got, "\xef\xbb\xbf") {
+		t.Fatalf("出站 body 仍带 BOM: %q", got)
+	}
+	var sent map[string]any
+	if err := json.Unmarshal([]byte(got), &sent); err != nil {
+		t.Fatalf("出站 body 不是合法 JSON: %v (%q)", err, got)
+	}
+	if sent["model"] != "glm-5.2" {
+		t.Fatalf("出站 model=%v，want 前缀已剥的 glm-5.2（BOM 导致链路静默失效）", sent["model"])
+	}
+	if sent["stream"] != true {
+		t.Fatalf("出站 stream=%v，want true（prepareBody 应已生效）", sent["stream"])
 	}
 }

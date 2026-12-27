@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -90,5 +91,36 @@ func TestArchiveContextPromptAndJunk(t *testing.T) {
 		if raw := archiveContext([]byte(junk)); raw != nil {
 			t.Errorf("%q 不该产出上下文，得到 %s", junk, raw)
 		}
+	}
+}
+
+// 同时带 system 与长会话：丢最旧后保留 system 与最新消息，总量不超上限、输出合法。
+func TestArchiveContextKeepsNewestWithinBudgetWithSystem(t *testing.T) {
+	var msgs []string
+	for i := 0; i < 30; i++ {
+		msgs = append(msgs, fmt.Sprintf(`{"role":"user","content":"msg-%02d-%s"}`, i, strings.Repeat("x", 1024)))
+	}
+	system := strings.Repeat("s", 2048)
+	raw := archiveContext([]byte(`{"system":"` + system + `","messages":[` + strings.Join(msgs, ",") + `]}`))
+	if len(raw) > contextMaxBytes {
+		t.Fatalf("超出上限 %d: %d", contextMaxBytes, len(raw))
+	}
+	var got struct {
+		System   string `json:"system"`
+		Messages []struct {
+			Content string `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("输出必须是合法 JSON: %v", err)
+	}
+	if got.System != system {
+		t.Fatalf("system 丢了或被改动，len=%d", len(got.System))
+	}
+	if len(got.Messages) == 0 {
+		t.Fatal("应保留最近若干条消息")
+	}
+	if !strings.HasPrefix(got.Messages[len(got.Messages)-1].Content, "msg-29-") {
+		t.Fatalf("保留的必须是最新消息，最后一条=%q", got.Messages[len(got.Messages)-1].Content[:min(16, len(got.Messages[len(got.Messages)-1].Content))])
 	}
 }

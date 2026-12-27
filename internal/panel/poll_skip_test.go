@@ -50,9 +50,17 @@ vm.runInContext(src.slice(s, e), ctx);
   await ctx.loadOverview(true);
   await ctx.loadOverview(true);
   assert.strictEqual(calls.accounts, 1, '同载荷重复轮询不该重建账号表，实际 ' + calls.accounts + ' 次');
+  // 倒计时字段（cool_remaining_sec）每秒递减：变了也不能触发整表重绘（WB-C-08）。
+  const cooling = Object.assign({}, base, { accounts: [{ uid: 'u1', credits: 5, cooling: true, cool_remaining_sec: 100, until: '2026-12-27T12:00:00Z' }] });
+  store.payload = cooling;
+  await ctx.loadOverview(true);
+  assert.strictEqual(calls.accounts, 2, '冷却状态首次出现应重渲染');
+  store.payload = Object.assign({}, cooling, { accounts: [{ uid: 'u1', credits: 5, cooling: true, cool_remaining_sec: 95, until: '2026-12-27T12:00:00Z' }] });
+  await ctx.loadOverview(true);
+  assert.strictEqual(calls.accounts, 2, '仅 cool_remaining_sec 变化不该重渲染账号表');
   store.payload = Object.assign({}, base, { accounts: [{ uid: 'u1', credits: 6 }] });
   await ctx.loadOverview(true);
-  assert.strictEqual(calls.accounts, 2, '载荷变化后必须重渲染');
+  assert.strictEqual(calls.accounts, 3, '载荷变化后必须重渲染');
   console.log(JSON.stringify({ accounts: calls.accounts, locks: calls.locks }));
 })().catch(err => { console.error(err); process.exit(1); });`
 
@@ -69,7 +77,7 @@ vm.runInContext(src.slice(s, e), ctx);
 	if err != nil {
 		t.Fatalf("node failed: %v\n%s", err, out)
 	}
-	if !strings.Contains(string(out), `"accounts":2`) {
+	if !strings.Contains(string(out), `"accounts":3`) {
 		t.Fatalf("unexpected output: %s", out)
 	}
 }

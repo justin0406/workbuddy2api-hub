@@ -12,6 +12,11 @@
 /* wb-state */ globalThis.logRows = [];
 /* wb-state */ globalThis.logSeq = 0;
 /* wb-state */ globalThis.logCursorAt = null;
+// 轮询世代号：每次请求领一个号，响应回来只有仍是最新请求才允许改状态/重建 DOM。
+/* wb-state */ globalThis.logLoadSeq = 0;
+/* wb-state */ globalThis.sysLogSeq = 0;
+/* wb-state */ globalThis.errLoadSeq = 0;
+/* wb-state */ globalThis.creditHistSeq = 0;
 const LOG_ROWS_MAX = 500;
 globalThis.LOG_ROWS_MAX = LOG_ROWS_MAX; /* wb-export */
 // 增量游标最长有效期：超过则改全量拉（服务端环形缓冲只有 500 行，久了会淘汰
@@ -57,20 +62,23 @@ function logLevel(text) {
 globalThis.logLevel = logLevel; /* wb-export */
 
 async function loadLogs() {
+  const gen = ++logLoadSeq;
   try {
     if (logTab === 'events') {
       await Promise.all([
-        api('request_metrics?recent=0').then(renderRequestMetrics).catch(() => renderRequestMetrics({})),
+        api('request_metrics?recent=0')
+          .then(d => { if (gen === logLoadSeq) renderRequestMetrics(d); })
+          .catch(() => { if (gen === logLoadSeq) renderRequestMetrics({}); }),
         loadEvents(),
       ]);
       return;
     }
     if (logTab === 'errors') {
-      await loadErrorSummary();
+      if (gen === logLoadSeq) await loadErrorSummary();
       return;
     }
-    await loadSysLogs();
-    if ($('creditHistDetails')?.open) await loadCreditHistory();
+    if (gen === logLoadSeq) await loadSysLogs();
+    if (gen === logLoadSeq && $('creditHistDetails')?.open) await loadCreditHistory();
   } catch (e) { /* 概览已提示 */ }
 }
 globalThis.loadLogs = loadLogs; /* wb-export */
@@ -78,6 +86,7 @@ globalThis.loadLogs = loadLogs; /* wb-export */
 async function loadSysLogs() {
   const box = $('logBox');
   if (!box) return;
+  const gen = ++sysLogSeq;
   const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 24;
   // 运行日志：常态只传**新增行**（?since=），不再每 5 秒重拉 500 行。
   // logRows 是本地累积的窗口（上限 LOG_ROWS_MAX）；首次加载/手动重载时全量拉
@@ -91,6 +100,7 @@ async function loadSysLogs() {
   }
   const lq = logSeq ? '?since_seq=' + logSeq : '';
   const d = await api('logs' + lq);
+  if (gen !== sysLogSeq) return;
   // 增量合并到本地窗口（增量拉到的行 append；全量拉到的行 replace）。
   const incoming = d.entries || [];
   if (logSeq) {
@@ -138,7 +148,9 @@ try {
 } catch (e) { /* 隐私模式 */ }
 
 async function loadErrorSummary() {
+  const gen = ++errLoadSeq;
   const d = await api('error_summary?window=' + encodeURIComponent(errWindow)).catch(() => null);
+  if (gen !== errLoadSeq) return;
   renderErrorSummary(d);
 }
 
@@ -252,19 +264,19 @@ function renderErrTable() {
     return g.sev !== 'info'; // 全部 = bad+warn；info 在下方独立区块
   }).filter(g => errMatch(g, rows));
   const infoGroups = errLevel === 'all' ? groups.filter(g => g.sev === 'info').filter(g => errMatch(g, rows)) : [];
-  $('errBody').innerHTML = mainGroups.length
+  setHTML($('errBody'), mainGroups.length
     ? mainGroups.map(g => errGroupHTML(g, rows)).join('')
     : '<tr><td colspan="12" class="err-empty">' +
-      (groups.length ? '当前筛选下没有匹配项' : errEmptyText(d)) + '</td></tr>';
+      (groups.length ? '当前筛选下没有匹配项' : errEmptyText(d)) + '</td></tr>');
   const infoWrap = $('errInfoWrap');
   if (infoWrap) {
     infoWrap.hidden = !infoGroups.length;
     if (infoGroups.length) {
       $('errInfoSummary').textContent = '提示 / 正常事件（' + infoGroups.length + ' 类 · ' +
         infoGroups.reduce((a, g) => a + (g.count || 0), 0) + ' 次）';
-      $('errInfoBody').innerHTML = infoGroups.map(g => errInfoHTML(g, rows)).join('');
+      setHTML($('errInfoBody'), infoGroups.map(g => errInfoHTML(g, rows)).join(''));
     } else {
-      $('errInfoBody').innerHTML = '';
+      setHTML($('errInfoBody'), '');
     }
   }
 }
@@ -272,8 +284,8 @@ function renderErrorSummary(d) {
   errData = d;
   const tabBadge = $('errTabBadge');
   if (!d) {
-    if ($('errOverview')) $('errOverview').innerHTML = '';
-    if ($('errBody')) $('errBody').innerHTML = '<tr><td colspan="12" class="err-empty">加载失败</td></tr>';
+    if ($('errOverview')) setHTML($('errOverview'), '');
+    if ($('errBody')) setHTML($('errBody'), '<tr><td colspan="12" class="err-empty">加载失败</td></tr>');
     return;
   }
   const t = d.totals || {};
@@ -281,13 +293,13 @@ function renderErrorSummary(d) {
     tabBadge.textContent = String(t.unacked || 0);
     tabBadge.hidden = !(t.unacked > 0);
   }
-  if ($('errOverview')) $('errOverview').innerHTML =
+  if ($('errOverview')) setHTML($('errOverview'),
     '<span class="err-stat bad"><b>' + (t.bad || 0) + '</b>严重</span>' +
     '<span class="err-stat warn"><b>' + (t.warn || 0) + '</b>警告</span>' +
     '<span class="err-stat"><b>' + (t.info || 0) + '</b>提示</span>' +
     '<span class="err-stat bad"><b>' + (t.active || 0) + '</b>活跃中</span>' +
     '<span class="err-stat ok"><b>' + (t.unacked || 0) + '</b>未确认</span>' +
-    '<span class="err-stat"><b>' + (t.rows || 0) + '</b>明细行</span>';
+    '<span class="err-stat"><b>' + (t.rows || 0) + '</b>明细行</span>');
   document.querySelectorAll('#errWindows button[data-win]').forEach(b =>
     b.classList.toggle('on', b.dataset.win === errWindow));
   let note = '窗口 ' + (d.from_at || '—') + ' ~ ' + (d.to_at || '—') +
@@ -414,8 +426,10 @@ function creditLimitValue() {
 }
 globalThis.creditLimitValue = creditLimitValue; /* wb-export */
 async function loadCreditHistory() {
+  const gen = ++creditHistSeq;
   let d = null;
   try { d = await api('credit_history?limit=' + creditLimitValue()); } catch (e) { d = null; }
+  if (gen !== creditHistSeq) return;
   renderCreditHistory(d);
 }
 globalThis.loadCreditHistory = loadCreditHistory; /* wb-export */
@@ -602,26 +616,36 @@ function fmtBytes(bytes) {
 }
 globalThis.fmtBytes = fmtBytes; /* wb-export */
 /* 运行日志导出：落盘文件按区间打包成 ZIP。
- * 用 location.href 直接触发下载而不是 fetch+blob——落盘包可能几十 MB，
- * blob 会把整包读进内存再复制一份；href 让浏览器原生流式落盘。
- * 失败（落盘未启用 / 区间无数据）时后端回 JSON 错误，浏览器会把它当文件下载，
- * 所以先 HEAD 一次拿状态码，非 2xx 就读回错误文案弹出来。 */
+ * 走 fetch+Bearer→blob 而不是 location.href——启用鉴权后顶层导航带不上
+ * Authorization 头，只会拿到 401（与账号导出同款处理，见 accounts.js）。
+ * 失败（落盘未启用 / 区间无数据）时后端回 JSON 错误，按 JSON 取错误文案。 */
 $('btnLogExport').onclick = async () => {
+  const btn = $('btnLogExport');
   const days = $('logExportDays').value || '3';
   const url = 'api/logs/export?days=' + encodeURIComponent(days);
+  btn.disabled = true;
   try {
-    const resp = await fetch(url, {method: 'HEAD'});
+    const h = {};
+    const k = localStorage.getItem(LS_KEY);
+    if (k) h['Authorization'] = 'Bearer ' + k;
+    const resp = await fetch(url, { headers: h });
     if (!resp.ok) {
-      // HEAD 不带 body，再 GET 一次拿文案（数据量很小：只有一个错误 JSON）。
-      const detail = await fetch(url).then(r => r.text()).catch(() => '');
-      let msg = 'HTTP ' + resp.status;
-      try { msg = JSON.parse(detail).error || msg; } catch (e) { }
-      alert('导出失败：' + msg);
+      const d = await resp.json().catch(() => ({}));
+      alert('导出失败：' + (d.error || ('HTTP ' + resp.status)));
       return;
     }
-    location.href = url;
+    const cd = resp.headers.get('Content-Disposition') || '';
+    const m = /filename="([^"]+)"/.exec(cd);
+    const blobUrl = URL.createObjectURL(await resp.blob());
+    const a = document.createElement('a');
+    a.href = blobUrl;
+    a.download = m ? m[1] : ('panel-logs-' + days + 'd.zip');
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
   } catch (e) {
     alert('导出失败：' + e);
+  } finally {
+    btn.disabled = false;
   }
 };
 

@@ -1510,7 +1510,7 @@ func TestAppJSAccountProxyHiddenWhenEmpty(t *testing.T) {
 	script := `const fs = require('fs'), vm = require('vm'), assert = require('assert');
 const src = fs.readFileSync(process.argv[2], 'utf8');
 const s = src.indexOf('const PROXY_STATES');
-const e = src.indexOf('function populateProxySelect(');
+const e = src.indexOf('async function populateProxySelect(');
 assert.ok(s >= 0 && e > s, 'accountProxyHTML block not found');
 const ctx = { Array, esc: x => String(x == null ? '' : x), proxyData: null };
 vm.createContext(ctx);
@@ -1521,6 +1521,17 @@ ctx.proxyData = { proxies: [], bindings: { u1: { mode: 'direct' } } };
 assert.ok(ctx.accountProxyHTML('u1').includes('<select'), 'explicit direct binding stays visible');
 ctx.proxyData = { proxies: [{ id: 'p1', name: 'P1', status: 'healthy' }], bindings: {} };
 assert.ok(ctx.accountProxyHTML('u1').includes('<select'), 'non-empty proxies renders dropdown');
+// 紧凑 account_proxy：全量 proxyData 未拉取时也能渲染当前绑定。
+ctx.proxyData = null;
+ctx.accountProxyMeta = {};
+assert.equal(ctx.accountProxyHTML('u1'), '', 'random/unbound account hidden without proxies');
+ctx.accountProxyMeta = { u1: { mode: 'direct', label: '直连' } };
+assert.ok(ctx.accountProxyHTML('u1').includes('value="direct" selected'), 'compact direct binding renders');
+ctx.accountProxyMeta = { u1: { mode: 'fixed', proxy_id: 'p1', label: 'Office' } };
+const compactFixed = ctx.accountProxyHTML('u1');
+assert.ok(compactFixed.includes('<select') && compactFixed.includes('Office'), 'compact fixed binding renders label');
+ctx.accountProxyMeta = { u1: { mode: 'region', region: 'CN|广东', region_label: '中国 广东' } };
+assert.ok(ctx.accountProxyHTML('u1').includes('固定地区 · 中国 广东'), 'compact region binding renders label');
 console.log('OK');`
 	f, err := os.CreateTemp(t.TempDir(), "accproxy-*.cjs")
 	if err != nil {

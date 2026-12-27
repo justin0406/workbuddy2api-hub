@@ -301,16 +301,30 @@ const relooadEndpointPath = "POST /panel/api/accounts/reload"
 // 计数表里还有待确认的账号时，走一次只做 stat 的轻量确认：不重解析目录、不刷审计
 // 日志，代价是池大小量级的 stat。
 func (p *Panel) reloadIfChanged(reason string) (ReloadResult, error) {
-	fp := dirContentFingerprint(p.cfg.AuthDir)
+	// 先比便宜的目录集合指纹（ReadDir+stat，不读文件内容）；相同直接跳过。
+	sig := dirSignature(p.cfg.AuthDir)
 	p.reloadMu.Lock()
-	last := p.reloadFingerprint
+	lastSig := p.reloadDirSig
+	lastFP := p.reloadFingerprint
 	pending := len(p.reloadMissing) > 0
 	p.reloadMu.Unlock()
-	if fp != "" && fp == last {
+	if sig != "" && sig == lastSig {
 		if pending {
 			return p.confirmMissing(reason)
 		}
 		return ReloadResult{Skipped: true, Reason: "目录未变化"}, nil
+	}
+	// 集合指纹变了才解析内容做语义指纹（防 LoadDirReport 空 realm 回填自激）。
+	fp := dirContentFingerprint(p.cfg.AuthDir)
+	if fp != "" && fp == lastFP {
+		// 文件被动过但账号语义没变：记住新的集合指纹，后续 tick 直接走廉价路径。
+		p.reloadMu.Lock()
+		p.reloadDirSig = sig
+		p.reloadMu.Unlock()
+		if pending {
+			return p.confirmMissing(reason)
+		}
+		return ReloadResult{Skipped: true, Reason: "目录内容未变化"}, nil
 	}
 	res, err := p.ReloadAccountsReason(reason)
 	if err != nil {
@@ -319,6 +333,8 @@ func (p *Panel) reloadIfChanged(reason string) (ReloadResult, error) {
 	if !res.Skipped {
 		p.reloadMu.Lock()
 		p.reloadFingerprint = fp
+		// 重载过程可能自己写盘（空 realm 回填等），以结束后的集合指纹为准。
+		p.reloadDirSig = dirSignature(p.cfg.AuthDir)
 		p.reloadMu.Unlock()
 	}
 	return res, nil
@@ -371,6 +387,9 @@ func dirSignature(dir string) string {
 	return hex.EncodeToString(sum[:8])
 }
 
+// reloadContentReadFile dirContentFingerprint 读文件入口（测试可替换以计数）。
+var reloadContentReadFile = os.ReadFile
+
 // dirContentFingerprint 目录「内容指纹」：uid|expiresAt|realm 的有序哈希。
 //
 // 比 dirSignature 贵（要解析每个文件），但只在 dirSignature 可能变化时才算——
@@ -387,7 +406,7 @@ func dirContentFingerprint(dir string) string {
 			continue
 		}
 		path := filepath.Join(dir, e.Name())
-		raw, rerr := os.ReadFile(path)
+		raw, rerr := reloadContentReadFile(path)
 		if rerr != nil {
 			lines = append(lines, e.Name()+"|unreadable")
 			continue

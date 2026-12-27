@@ -49,7 +49,7 @@ type Config struct {
 		// PasswordHash 面板口令的 PBKDF2 信封（pbkdf2_sha256$rounds$salt$hash）。
 		// **不存明文**；只经 `-set-panel-password` 交互写入。空 = 面板沿用 api_key
 		// 鉴权（旧行为）。配置了口令后面板不再接受 api_key（两把钥匙分开：客户端
-		// 泄露 key 不等于面板失守，反之亦然）。改口令后需重启生效。
+		// 泄露 key 不等于面板失守，反之亦然）。改口令热生效（清已验证 token 缓存）。
 		PasswordHash string `json:"password_hash"`
 	} `json:"panel"`
 
@@ -105,7 +105,7 @@ type Config struct {
 		// 请求事件，面板「请求事件日志」点行展开即可看当轮发出去的内容。缺省 false。
 		//
 		// 为什么默认关：这是**用户提示词**，比 IP 敏感一个量级——开了等于把每次对话的
-		// 原文落到 state 目录的归档文件里（保留 7 天、上限 100MiB）。排查「上游为什么
+		// 原文落到 state 目录的归档文件里（保留 7 天、上限 30MiB）。排查「上游为什么
 		// 拒这条请求」时它是唯一能对上的证据，但那该是运维主动开的临时手段，
 		// 不是默认行为。热生效，无需重启。
 		RequestArchiveContext bool `json:"request_archive_context"`
@@ -117,7 +117,7 @@ type Config struct {
 		PanelLogEnabled bool `json:"panel_log_enabled"`
 		// PanelLogRetentionDays 面板日志保留天数，缺省 7；<=0 回落默认。
 		PanelLogRetentionDays int `json:"panel_log_retention_days"`
-		// PanelLogMaxMB 面板日志总量上限（MiB，按天文件，单文件超限轮转），缺省 50。
+		// PanelLogMaxMB 面板日志目录总量上限（MiB，跨文件最旧优先淘汰），缺省 20。
 		PanelLogMaxMB int `json:"panel_log_max_mb"`
 	} `json:"logging"`
 
@@ -911,6 +911,12 @@ type Config struct {
 }
 
 // Default 默认配置。
+// 日志容量默认值：与 config.example.json 及文档同口径（小机器友好档位）。
+const (
+	defaultRequestArchiveMaxMB = 30
+	defaultPanelLogMaxMB       = 20
+)
+
 func Default() *Config {
 	c := &Config{
 		// 默认只绑回环：网关 + 面板 + 空/弱 api_key 同时暴露在公网是这份配置最危险的
@@ -935,10 +941,10 @@ func Default() *Config {
 	c.Accounts.ReloadDeleteConfirm = 2
 	c.Logging.RequestArchiveEnabled = true
 	c.Logging.RequestRetentionDays = 7
-	c.Logging.RequestArchiveMaxMB = 100
+	c.Logging.RequestArchiveMaxMB = defaultRequestArchiveMaxMB
 	c.Logging.PanelLogEnabled = true
 	c.Logging.PanelLogRetentionDays = 7
-	c.Logging.PanelLogMaxMB = 50
+	c.Logging.PanelLogMaxMB = defaultPanelLogMaxMB
 	// 缺省 true 靠显式赋值实现（同 Schedule 开关）：JSON 里键缺席时字段保留此值，
 	// 只有显式 false 才关闭来源记录。
 	c.Logging.RequestClientInfo = true
@@ -1646,7 +1652,7 @@ func (c *Config) normalize() error {
 		c.Logging.RequestRetentionDays = 7
 	}
 	if c.Logging.RequestArchiveMaxMB <= 0 {
-		c.Logging.RequestArchiveMaxMB = 100
+		c.Logging.RequestArchiveMaxMB = defaultRequestArchiveMaxMB
 	}
 	// 面板日志的回落与请求归档各管各的：request_archive_max_mb<=0 不能顺手把
 	// panel_log_enabled 的显式 false 改回 true（false 是合法取值，不回落）。
@@ -1654,7 +1660,7 @@ func (c *Config) normalize() error {
 		c.Logging.PanelLogRetentionDays = 7
 	}
 	if c.Logging.PanelLogMaxMB <= 0 {
-		c.Logging.PanelLogMaxMB = 50
+		c.Logging.PanelLogMaxMB = defaultPanelLogMaxMB
 	}
 	// 入站读取上限（issue #100）：空值回落默认 300s；"0" 合法（不限制）；
 	// 负值无语义，fail fast（静默钳 0 会把保护悄悄关掉）。

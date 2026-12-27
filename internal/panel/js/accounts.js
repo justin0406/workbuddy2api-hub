@@ -134,11 +134,13 @@ function renderAccounts(list) {
   // 否则中间会空出一条无意义的缝。判定式与行内 cool 同源（只看是否 > 0）。
   const nowF = Date.now();
   const anyFrozen = filtered.some(s => s.disabled || Math.max(s.cool_remaining_sec || 0,
+    (new Date(s.until || 0) - nowF) / 1000,
     (new Date(s.breaker_until || 0) - nowF) / 1000, (new Date(s.degrade_until || 0) - nowF) / 1000) > 0);
   setHTML(tb, filtered.map(s => {
+    const ul = (new Date(s.until || 0) - Date.now()) / 1000;
     const bl = (new Date(s.breaker_until || 0) - Date.now()) / 1000;
     const dg = (new Date(s.degrade_until || 0) - Date.now()) / 1000;
-    const cool = Math.max(s.cool_remaining_sec || 0, bl > 0 ? bl : 0, dg > 0 ? dg : 0);
+    const cool = Math.max(s.cool_remaining_sec || 0, ul > 0 ? ul : 0, bl > 0 ? bl : 0, dg > 0 ? dg : 0);
     let cls = '', tag;
     // 标签直接取服务端 auth_state（issue #338）：/healthz 的 reauth_required 与面板 tag
     // 必须同源。此前前端自己判 session_dead_fails>0 打「待重登」，而真正被禁的 reauth 号
@@ -156,7 +158,7 @@ function renderAccounts(list) {
       // 恒为 false，于是「只有熔断」永远显示成「限流冷却」（issue #290）。
       // state.go 已经算出谁截止更晚并写进 cool_kind，前端直接照抄即可。
       const kind = s.cool_kind === 'breaker' ? '熔断'
-        : (dg > (s.cool_remaining_sec || 0) ? '连败降权' : (s.cool_kind === 'hard_credit' ? '积分冷却' : '限流冷却'));
+        : (dg > Math.max(ul, s.cool_remaining_sec || 0) ? '连败降权' : (s.cool_kind === 'hard_credit' ? '积分冷却' : '限流冷却'));
       tag = '<span class="tag warn">' + kind + ' · ' + dur(cool) + '</span>';
     }
     // 保留积分分两档：软线（只停新会话，粘性续轮照跑）/ 硬线（彻底停牌）。
@@ -533,15 +535,20 @@ if ($('navUpdate')) $('navUpdate').onclick = () => {
 // overviewSig 上一次渲染用的账号+锁池快照（JSON 文本）。轮询每 5 秒一次，内容没变时
 // 跳过表格重渲染：重建 innerHTML 会丢掉行内焦点与悬停，29 个号就是每 5 秒抖一次。
 /* wb-state */ globalThis.overviewSig = '';
+// overviewSeq 世代号：慢响应/后台标签恢复时只认最新一次请求的结果，旧响应丢弃。
+/* wb-state */ globalThis.overviewSeq = 0;
 
 async function loadOverview(quiet) {
+  const gen = ++overviewSeq;
   try {
     const d = await api('overview');
+    if (gen !== overviewSeq) return;
     overviewData = d;
     // 本机旧备注自动上云（只跑一次；不 await，别拖慢首屏渲染）。
     // typeof 守卫：前端用例会把 loadOverview 单独切出来在 vm 里跑，那时这个函数不在作用域内。
     if (typeof autoMigrateRemarks === 'function') autoMigrateRemarks();
-    if (d.proxy_pool) proxyData = d.proxy_pool;
+    // overview 只带紧凑绑定摘要；全量代理快照由代理页/添加账号按需拉取。
+    if (d.account_proxy !== undefined && typeof accountProxyMeta !== 'undefined') accountProxyMeta = d.account_proxy || {};
     // 应用服务端透出的自动刷新间隔（首轮 overview 之后即生效；后续不变则不重建表）。
     if (d.poll_interval_sec !== undefined && d.poll_interval_sec !== null) {
       const sec = Number(d.poll_interval_sec);
@@ -597,8 +604,16 @@ async function loadOverview(quiet) {
     $('accNote').textContent = d.in_flight_full ? d.in_flight_full + ' 个账号在途占满' : '';
     const up = Math.floor(d.uptime_sec);
     $('subMeta').textContent = '运行 ' + (up >= 86400 ? Math.floor(up / 86400) + ' 天 ' : '') + Math.floor(up % 86400 / 3600) + ' 时 ' + Math.floor(up % 3600 / 60) + ' 分';
-    // 只在载荷真变了才重建两张表（见 overviewSig 注释）。
-    const sig = JSON.stringify([d.accounts || [], d.model_locks || []]);
+    // 只在载荷真变了才重建两张表（见 overviewSig 注释）。cool_remaining_sec 是
+    // 服务端按秒递减的倒计时——带进签名会让冷却态下每 5s 必重绘整表；倒计时改由
+    // 前端用稳定的 until/breaker_until/degrade_until 本地算。
+    const sigAccounts = (d.accounts || []).map(a => {
+      if (!a || !a.cool_remaining_sec) return a;
+      const c = Object.assign({}, a);
+      delete c.cool_remaining_sec;
+      return c;
+    });
+    const sig = JSON.stringify([sigAccounts, d.model_locks || []]);
     if (sig !== overviewSig) {
       overviewSig = sig;
       renderAccounts(d.accounts || []);
@@ -607,6 +622,7 @@ async function loadOverview(quiet) {
     // 到期提醒随首页统计一起刷新：只用响应里已有的最早到期快照，零上游请求。
     renderExpirySnapshot(d);
   } catch (e) {
+    if (gen !== overviewSeq) return;
     // 轮询（quiet）时也留痕：渲染异常被静默吞掉的表现就是「统计正常、表格空白」
     console.error('[panel] 首页刷新失败', e);
     if (!quiet) toast(e.message, 'err');

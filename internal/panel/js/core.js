@@ -29,6 +29,7 @@ function prefSet(k, v) {
 globalThis.prefSet = prefSet; /* wb-export */
 /* wb-state */ globalThis.remarksCache = null;
 /* wb-state */ globalThis.proxyData = null;
+/* wb-state */ globalThis.accountProxyMeta = {};
 /* wb-state */ globalThis.proxyPage = 1;
 /* wb-state */ globalThis.proxyLoading = false;
 /* wb-state */ globalThis.proxyEditID = null;

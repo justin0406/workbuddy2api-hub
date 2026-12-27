@@ -866,6 +866,10 @@ func (w *messagesWriter) Header() http.Header { return w.ResponseWriter.Header()
 
 func (w *messagesWriter) WriteHeader(code int) { w.status = code }
 
+// Unwrap 让 http.NewResponseController 穿过本适配层拿到底层 ResponseWriter（写截止
+// 时间等），与 responsesWriter/responseObserver 同口径。
+func (w *messagesWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 func (w *messagesWriter) Flush() {
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
@@ -1354,7 +1358,7 @@ func (w *messagesWriter) emit(event string, payload map[string]any) error {
 		w.status = http.StatusOK
 	}
 	upstream.TouchWriteDeadline(w.ResponseWriter)
-	if _, err := io.WriteString(w.ResponseWriter, "event: "+event+"\ndata: "+string(raw)+"\n\n"); err != nil {
+	if err := writeEventSSEFrame(w.ResponseWriter, event, raw); err != nil {
 		return err
 	}
 	w.Flush()
