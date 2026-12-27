@@ -2,6 +2,7 @@ package usage
 
 import (
 	"encoding/json"
+	"github.com/justin0406/workbuddy2api-hub/internal/cst"
 	"os"
 	"path/filepath"
 	"testing"
@@ -93,7 +94,7 @@ func TestRollupIdempotent(t *testing.T) {
 func TestFlushLoadRoundtrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "usage.json")
 	r1 := New(path)
-	at := time.Now()
+	at := time.Now().In(cst.Loc)
 	r1.Add(at, "cn", "u1", "glm-5.2", Delta{PromptTokens: 42, HasPromptTokens: true, TotalTokens: 42, HasTotal: true}, true)
 	r1.Save()
 
@@ -331,7 +332,7 @@ func TestLifecycleFlush(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "usage.json")
 	r := New(path)
 	r.Start()
-	at := time.Now()
+	at := time.Now().In(cst.Loc)
 	r.Add(at, "cn", "u", "m", Delta{PromptTokens: 9, HasPromptTokens: true}, true)
 	r.Stop()
 	if _, err := os.Stat(shardPathFor(path, at.Format(dayLayout))); err != nil {

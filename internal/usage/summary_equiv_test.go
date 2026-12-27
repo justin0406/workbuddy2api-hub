@@ -278,7 +278,7 @@ func assertSnapshotsEqual(t *testing.T, name string, got, want Snapshot) {
 func TestIncrementalSummaryMatchesFullScan(t *testing.T) {
 	r := New("")
 	rng := rand.New(rand.NewSource(20261223))
-	base := time.Now().Local().Truncate(time.Hour)
+	base := time.Now().In(cst.Loc).Truncate(time.Hour)
 	// 一个 uid 固定属于一个 realm：旧实现在「同一 uid 跨 realm」时按 map 遍历
 	// 首个桶定展示域，本身就不确定；等价性测试不制造这种歧义输入。
 	uids := []string{"u1", "u2", "u3"}

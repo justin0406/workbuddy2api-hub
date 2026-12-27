@@ -3,6 +3,7 @@ package usage
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/justin0406/workbuddy2api-hub/internal/cst"
 	"os"
 	"path/filepath"
 	"testing"
@@ -32,7 +33,7 @@ func TestSaveWritesOnlyDirtyShard(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "usage.json")
 	r := New(path)
-	now := time.Now().Local()
+	now := time.Now().In(cst.Loc)
 	oldDay := now.AddDate(0, 0, -30)
 
 	// 三天窗口内桶 + 一天窗口外历史（写冷存）。
@@ -81,7 +82,7 @@ func TestSaveWritesOnlyDirtyShard(t *testing.T) {
 func TestByDayIndexConsistent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "usage.json")
 	r := New(path)
-	now := time.Now().Local()
+	now := time.Now().In(cst.Loc)
 	oldHour := now.Add(-80 * time.Hour) // 超 hourlyKeep，Rollup 折成日桶
 	r.Add(oldHour, "cn", "u1", "m1", Delta{TotalTokens: 7, HasTotal: true}, true)
 	r.Add(oldHour.Add(2*time.Hour), "cn", "u1", "m1", Delta{TotalTokens: 8, HasTotal: true}, true)
@@ -124,7 +125,7 @@ func BenchmarkFlush20k(b *testing.B) {
 	const total = 20000
 	dir := b.TempDir()
 	r := New(filepath.Join(dir, "usage.json"))
-	now := time.Now().Local()
+	now := time.Now().In(cst.Loc)
 	today := "h:" + now.Format(hourLayout)
 	r.mu.Lock()
 	for i := 0; i < total; i++ {

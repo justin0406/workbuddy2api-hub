@@ -54,7 +54,7 @@ func TestShardFilesPerLocalDay(t *testing.T) {
 	path := filepath.Join(dir, "usage.json")
 	r := New(path)
 
-	at := time.Now().Local()
+	at := time.Now().In(cst.Loc)
 	prev := at.AddDate(0, 0, -1)
 	r.Add(at, "cn", "u1", "m1", Delta{TotalTokens: 11, HasTotal: true}, true)
 	r.Add(prev, "cn", "u1", "m1", Delta{TotalTokens: 7, HasTotal: true}, true)
@@ -107,7 +107,7 @@ func TestShardRetentionCleanup(t *testing.T) {
 	path := filepath.Join(dir, "usage.json")
 	r := New(path)
 
-	now := time.Now().Local()
+	now := time.Now().In(cst.Loc)
 	oldAt := now.AddDate(0, 0, -6) // 6 天前：超过 hourlyKeep(72h)，Rollup 会折成日桶
 	r.Add(oldAt, "cn", "u1", "m1", Delta{TotalTokens: 5, HasTotal: true}, true)
 	r.Add(now, "cn", "u1", "m1", Delta{TotalTokens: 3, HasTotal: true}, true)
@@ -160,7 +160,7 @@ func TestLegacyUsageFileLoadCompat(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "usage.json")
 
-	now := time.Now().Local()
+	now := time.Now().In(cst.Loc)
 	oldDay := now.AddDate(0, 0, -100).Format(dayLayout)
 	legacy := file{
 		Version: 4,
@@ -225,7 +225,7 @@ func containsString(s, sub string) bool {
 func TestLoadPrefersNewerSourcePerDay(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "usage.json")
-	now := time.Now().Local()
+	now := time.Now().In(cst.Loc)
 
 	r := New(path)
 	r.Add(now, "cn", "u1", "m1", Delta{TotalTokens: 5, HasTotal: true}, true)
