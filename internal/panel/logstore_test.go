@@ -7,6 +7,7 @@ package panel
 import (
 	"archive/zip"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -59,43 +60,102 @@ func TestLogStoreWritesPerDayFiles(t *testing.T) {
 	}
 }
 
-// TestLogStoreRotatesOnMaxBytes 单文件超上限时换序号文件续写，而不是覆盖。
+// TestLogStoreTotalCapEvictsOldest max_mb 是**目录总量**上限：连续写入超过上限后，
+// 按最旧文件优先删除，目录总字节不超过上限，且最新写入仍然可读。
 //
-// 反向代价：若实现改成覆盖，当天日志只剩最后几行——而这恰恰是流量暴增、
-// 最需要看全天日志的那一天。
-func TestLogStoreRotatesOnMaxBytes(t *testing.T) {
+// 反向代价：若退回「单文件上限 + 无限序号文件」，磁盘无界增长；若删最新文件，
+// 事故现场（刚发生的那几行）就丢了。
+func TestLogStoreTotalCapEvictsOldest(t *testing.T) {
 	dir := t.TempDir()
-	// 上限 1MiB 太大测不出来，直接用小值：NewLogStore 的 maxMB 是 MiB 单位，
-	// 这里绕过构造函数手工给一个小上限。
-	s := &LogStore{dir: dir, retentionDays: 7, maxBytes: 200}
+	const maxBytes = 400
+	// NewLogStore 的 maxMB 是 MiB 单位，这里绕过构造函数手工给一个小上限。
+	s := &LogStore{dir: dir, retentionDays: 7, maxBytes: maxBytes}
 	s.cleanup()
-	ts := dayTS(dayAgo(1), 12)
-	for i := 0; i < 20; i++ {
-		s.Append(LogEntry{TS: ts, Ch: ChSys, Text: "0123456789012345678901234567890123456789"})
+	// 跨多天写入：每天多行，总字节远超上限。
+	for d := 4; d >= 0; d-- {
+		ts := dayTS(dayAgo(d), 12)
+		for i := 0; i < 6; i++ {
+			s.Append(LogEntry{TS: ts.Add(time.Duration(i) * time.Second), Ch: ChSys,
+				Text: fmt.Sprintf("day-%d-line-%02d-0123456789012345678901234567890123456789", d, i)})
+		}
 	}
 	s.Close()
 
-	day := dayAgo(1)
-	first := filepath.Join(dir, "panel-"+day+".jsonl")
-	second := filepath.Join(dir, "panel-"+day+".2.jsonl")
-	if _, err := os.Stat(first); err != nil {
-		t.Fatalf("首个文件缺失: %v", err)
+	var total int64
+	for _, path := range s.files() {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		total += info.Size()
+		if info.Size() > maxBytes {
+			t.Fatalf("单个文件 %s 大小 %d 超过总量上限 %d", filepath.Base(path), info.Size(), maxBytes)
+		}
 	}
-	if _, err := os.Stat(second); err != nil {
-		t.Fatalf("超限后未轮转到 .2 文件: %v", err)
+	if total > maxBytes {
+		t.Fatalf("目录总字节 = %d 超过上限 %d", total, maxBytes)
 	}
-	// 上限是 200 字节（约 2 行），20 条会摊到多个序号文件里——统计**全部**匹配
-	// 文件，断言一条都没丢。丢日志等于丢事故现场，这是这条用例唯一的重点。
-	all, err := filepath.Glob(filepath.Join(dir, "panel-"+day+"*.jsonl"))
-	if err != nil {
-		t.Fatal(err)
+	// 最旧几天必须已被淘汰，最新一天的内容仍在。
+	if _, err := os.Stat(filepath.Join(dir, "panel-"+dayAgo(4)+".jsonl")); !os.IsNotExist(err) {
+		t.Fatalf("最旧一天的文件应已淘汰: %v", err)
 	}
-	total := 0
-	for _, path := range all {
-		total += len(readLogFile(path))
+	foundLatest := false
+	for _, path := range s.files() {
+		for _, e := range readLogFile(path) {
+			if strings.Contains(e.Text, "day-0-line-05-") {
+				foundLatest = true
+			}
+		}
 	}
-	if total != 20 {
-		t.Fatalf("轮转后总条数 = %d want 20（共 %d 个文件；丢日志 = 丢事故现场）", total, len(all))
+	if !foundLatest {
+		t.Fatal("最新写入的行应保留（最旧优先删，不能删最新）")
+	}
+}
+
+// TestLogStoreCleanupEnforcesTotalCap 启动清理也要把历史遗留的超额目录压回上限。
+func TestLogStoreCleanupEnforcesTotalCap(t *testing.T) {
+	dir := t.TempDir()
+	s := &LogStore{dir: dir, retentionDays: 7, maxBytes: 300}
+	s.cleanup()
+	// 模拟旧配置留下的多天超额文件。
+	for d := 3; d >= 1; d-- {
+		path := filepath.Join(dir, "panel-"+dayAgo(d)+".jsonl")
+		if err := os.WriteFile(path, []byte(strings.Repeat("x", 200)+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.cleanup()
+	var total int64
+	for _, f := range s.scanFiles() {
+		total += f.size
+	}
+	if total > 300 {
+		t.Fatalf("cleanup 后目录总字节 = %d 超过上限 300", total)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "panel-"+dayAgo(3)+".jsonl")); !os.IsNotExist(err) {
+		t.Fatalf("最旧文件应在 cleanup 中被淘汰: %v", err)
+	}
+}
+
+// TestScanRangeCappedTruncates ScanRange 的行数护栏：超限截断并返回 truncated，
+// 避免 7d 错误汇总在日志爆发时把整段历史拼进内存。
+func TestScanRangeCappedTruncates(t *testing.T) {
+	dir := t.TempDir()
+	s := NewLogStore(dir, 7, 0)
+	defer s.Close()
+	now := cst.Now()
+	for i := 0; i < 10; i++ {
+		s.Append(LogEntry{TS: now.Add(-time.Duration(i) * time.Second), Ch: ChSys, Text: fmt.Sprintf("WARN: row %d", i)})
+	}
+	got := 0
+	n, truncated := s.ScanRangeCapped(now.Add(-time.Hour), now.Add(time.Minute), 3, func(e LogEntry) { got++ })
+	if n != 3 || got != 3 || !truncated {
+		t.Fatalf("n=%d got=%d truncated=%v want 3/3/true", n, got, truncated)
+	}
+	// 不超过护栏时不应标记截断。
+	n, truncated = s.ScanRangeCapped(now.Add(-time.Hour), now.Add(time.Minute), 100, func(e LogEntry) {})
+	if n != 10 || truncated {
+		t.Fatalf("n=%d truncated=%v want 10/false", n, truncated)
 	}
 }
 

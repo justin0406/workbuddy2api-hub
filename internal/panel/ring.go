@@ -331,16 +331,16 @@ func (r *Ring) Snapshot() []LogEntry {
 // （零值 = 没有任何数据）与交给 fn 的行数。
 //
 // 错误汇总按时间窗口聚合时用：只有落盘存储能覆盖 24h/7d 这种窗口，内存环只是兜底。
-func (r *Ring) ScanRange(from, to time.Time, fn func(LogEntry)) (source string, coveredFrom time.Time, scanned int) {
+func (r *Ring) ScanRange(from, to time.Time, fn func(LogEntry)) (source string, coveredFrom time.Time, scanned int, truncated bool) {
 	r.mu.Lock()
 	store := r.store
 	r.mu.Unlock()
 	if store != nil {
-		scanned = store.ScanRange(from, to, fn)
+		scanned, truncated = store.ScanRangeCapped(from, to, 0, fn)
 		if d, ok := store.OldestDay(); ok {
 			coveredFrom = d
 		}
-		return "logstore", coveredFrom, scanned
+		return "logstore", coveredFrom, scanned, truncated
 	}
 	entries := r.Snapshot()
 	for _, e := range entries {
@@ -358,5 +358,5 @@ func (r *Ring) ScanRange(from, to time.Time, fn func(LogEntry)) (source string, 
 		fn(e)
 		scanned++
 	}
-	return "ring", coveredFrom, scanned
+	return "ring", coveredFrom, scanned, false
 }

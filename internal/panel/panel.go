@@ -992,11 +992,11 @@ func (p *Panel) errSummaryCached(label string, win time.Duration) *errSummaryCac
 	from, to := now.Add(-win), now
 	prevFrom, prevTo := from.Add(-win), from
 	var lines []LogLine
-	source, covered, scanned := p.logs.ScanRange(prevFrom, to, func(e LogEntry) {
+	source, covered, scanned, truncated := p.logs.ScanRange(prevFrom, to, func(e LogEntry) {
 		lines = append(lines, LogLine{Text: e.Text, TS: e.TS})
 	})
-	prevOK := !covered.IsZero() && !covered.After(prevFrom)
-	clamped := !covered.IsZero() && covered.After(from)
+	prevOK := !covered.IsZero() && !covered.After(prevFrom) && !truncated
+	clamped := (!covered.IsZero() && covered.After(from)) || truncated
 	rng := ErrRange{From: from, To: to}
 	if prevOK {
 		rng.PrevFrom, rng.PrevTo = prevFrom, prevTo
