@@ -1,12 +1,13 @@
 /* proxies.js — 代理池：代理列表与编辑、账号行代理选择
  *
- * 拆自 internal/panel/app.js。模块之间通过共享运行时命名空间（globalThis）协作，
- * 入口 app.js 按原文件顺序 import 本模块，保证初始化顺序与原单文件一致。
- * 共享状态声明写作 globalThis.X = ...（测试用的合并源码会还原为 let X = ...）。
+ * 拆自 internal/panel/app.js。模块之间用显式 import/export 协作（依赖来自 `./模块.js`）；
+ * 共享状态是各模块导出的 `export let`，入口 app.js 按顺序 import 各模块完成加载。
  */
-const PROXY_STATES = { pending: ['warn', '待检测'], healthy: ['ok', '可用'], unhealthy: ['bad', '自动禁用'], disabled: ['bad', '手动禁用'] };
+import { $, accountProxyMeta, api, esc, fmtLocalDateTime, proxyData, proxyEditID, proxyLoading, proxyPage, proxyRegion, proxySettingsDirty, setHTML, setProxyData, setProxyEditID, setProxyLoading, setProxyPage, setProxyRegion, setProxySettingsDirty, toast } from './core.js';
+import { loadOverview } from './accounts.js';
+export const PROXY_STATES = { pending: ['warn', '待检测'], healthy: ['ok', '可用'], unhealthy: ['bad', '自动禁用'], disabled: ['bad', '手动禁用'] };
 // proxyExitText 出口画像的一行描述（IP · 国家 地区 城市 住宅/机房 · ISP）。空画像返回空串。
-function proxyExitText(p) {
+export function proxyExitText(p) {
   const e = p && p.exit;
   if (!e || !e.ip) return '';
   const kind = ({ residential: '住宅', datacenter: '机房' })[e.ip_type] || '';
@@ -14,15 +15,15 @@ function proxyExitText(p) {
   return ['出口 ' + e.ip, [where, kind].filter(Boolean).join(' '), e.isp || ''].filter(Boolean).join(' · ');
 }
 // 出口画像推导的地区分组键/显示名（后端 View 的 region_key/region_label）。
-function proxyRegionKey(p) { return (p && p.region_key) || ''; }
-function proxyRegionLabel(p) { return (p && p.region_label) || '未知地区'; }
-function proxyPerProxyCap() {
+export function proxyRegionKey(p) { return (p && p.region_key) || ''; }
+export function proxyRegionLabel(p) { return (p && p.region_label) || '未知地区'; }
+export function proxyPerProxyCap() {
   const n = Number(proxyData?.health?.max_bindings_per_proxy || 0);
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
 // 可用于自动分配的节点：启用且未被判不健康（待检测也算，刚导入/重启时还没探测完）。
-function proxyUsable(p) { return !!p && p.enabled && p.status !== 'unhealthy'; }
-function proxyGroups(list) {
+export function proxyUsable(p) { return !!p && p.enabled && p.status !== 'unhealthy'; }
+export function proxyGroups(list) {
   const map = new Map();
   for (const p of (list || [])) {
     const key = proxyRegionKey(p);
@@ -35,12 +36,12 @@ function proxyGroups(list) {
     return a.label.localeCompare(b.label, 'zh-Hans-CN');
   });
 }
-function proxyGroupFreeCount(g, cap) {
+export function proxyGroupFreeCount(g, cap) {
   return g.proxies.filter(p => proxyUsable(p) && (!cap || Number(p.bound_count || 0) < cap)).length;
 }
 // proxyChoiceOptionsHtml 按地区分组的 <optgroup> 选项；regionAuto=false 时不生成
 // 「固定地区」（realm 默认出口只支持随机/直连/指定节点）。
-function proxyChoiceOptionsHtml(list, regionAuto = true) {
+export function proxyChoiceOptionsHtml(list, regionAuto = true) {
   const groups = proxyGroups(list), cap = proxyPerProxyCap();
   const auto = regionAuto ? groups.filter(g => g.key && proxyGroupFreeCount(g, cap) > 0).map(g =>
     '<option value="region:' + esc(g.key) + '">固定地区 · ' + esc(g.label + '（' + proxyGroupFreeCount(g, cap) + ' 个可分配）') + '</option>').join('') : '';
@@ -49,7 +50,7 @@ function proxyChoiceOptionsHtml(list, regionAuto = true) {
       g.proxies.map(p => '<option value="' + esc(p.id) + '">' + esc(proxyChoiceLabel(p)) + '</option>').join('') + '</optgroup>').join('');
 }
 // proxyChoiceLabel 下拉选项文案：名称 · 状态 · 出口信息（有画像时带上 IP，方便按出口选）。
-function proxyChoiceLabel(p) {
+export function proxyChoiceLabel(p) {
   const st = PROXY_STATES[p.status]?.[1] || p.status;
   const ex = proxyExitText(p);
   const region = p.region_key ? p.region_label : '';
@@ -57,7 +58,7 @@ function proxyChoiceLabel(p) {
 }
 // fillAddProxyOptions 填充「添加账号」弹窗的出口下拉。只列启用中的节点；
 // 缺省保留「自动选择」，手动选直连/节点后登录与落盘后的固定绑定都走同一条出口。
-function fillAddProxyOptions() {
+export function fillAddProxyOptions() {
   const sel = $('addProxy');
   if (!sel) return;
   const cur = sel.value || 'auto';
@@ -66,7 +67,7 @@ function fillAddProxyOptions() {
     proxyChoiceOptionsHtml(list);
   sel.value = [...sel.options].some(o => o.value === cur) ? cur : 'auto';
 }
-function accountProxyHTML(uid) {
+export function accountProxyHTML(uid) {
   // overview 的紧凑 account_proxy 是绑定状态的最新来源（全量 proxyData 可能已过期）。
   const meta = (typeof accountProxyMeta !== 'undefined' && accountProxyMeta && accountProxyMeta[uid]) || null;
   if (!proxyData) {
@@ -105,9 +106,9 @@ function accountProxyHTML(uid) {
     '</div>';
 }
 
-async function populateProxySelect(select) {
+export async function populateProxySelect(select) {
   if (!proxyData) {
-    try { proxyData = await api('proxies'); } catch (e) { return; }
+    try { setProxyData(await api('proxies')); } catch (e) { return; }
     if (!proxyData) return;
   }
   const current = select.value;
@@ -123,19 +124,6 @@ async function populateProxySelect(select) {
   }
   select.value = [...select.options].some(o => o.value === current) ? current : 'random';
 }
-globalThis.PROXY_STATES = PROXY_STATES; /* wb-export */
-globalThis.proxyExitText = proxyExitText; /* wb-export */
-globalThis.proxyRegionKey = proxyRegionKey; /* wb-export */
-globalThis.proxyRegionLabel = proxyRegionLabel; /* wb-export */
-globalThis.proxyPerProxyCap = proxyPerProxyCap; /* wb-export */
-globalThis.proxyUsable = proxyUsable; /* wb-export */
-globalThis.proxyGroups = proxyGroups; /* wb-export */
-globalThis.proxyGroupFreeCount = proxyGroupFreeCount; /* wb-export */
-globalThis.proxyChoiceOptionsHtml = proxyChoiceOptionsHtml; /* wb-export */
-globalThis.proxyChoiceLabel = proxyChoiceLabel; /* wb-export */
-globalThis.fillAddProxyOptions = fillAddProxyOptions; /* wb-export */
-globalThis.accountProxyHTML = accountProxyHTML; /* wb-export */
-globalThis.populateProxySelect = populateProxySelect; /* wb-export */
 $('accBody').addEventListener('focusin', ev => {
   if (ev.target.matches('[data-proxy-uid]')) populateProxySelect(ev.target);
 });
@@ -163,7 +151,7 @@ $('accBody').addEventListener('change', async ev => {
   }
 });
 
-function proxyIcon(name) {
+export function proxyIcon(name) {
   const paths = {
     check: '<path d="M22 12h-4l-3 9L9 3l-3 9H2"/>',
     edit: '<path d="m16 3 5 5M4 20l4-1L21 6a2.1 2.1 0 0 0-3-3L5 16z"/>',
@@ -171,8 +159,7 @@ function proxyIcon(name) {
   };
   return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">' + paths[name] + '</svg>';
 }
-globalThis.proxyIcon = proxyIcon; /* wb-export */
-function renderProxies() {
+export function renderProxies() {
   if (!proxyData) return;
   const list = proxyData.proxies || [];
   const groups = proxyGroups(list);
@@ -181,13 +168,13 @@ function renderProxies() {
   if (filter) {
     filter.innerHTML = '<option value="">全部地区</option>' + groups.map(g =>
       '<option value="' + esc(g.key || '__unknown__') + '">' + esc(g.label + '（' + g.proxies.length + '）') + '</option>').join('');
-    if (![...filter.options].some(o => o.value === proxyRegion)) proxyRegion = '';
+    if (![...filter.options].some(o => o.value === proxyRegion)) setProxyRegion('');
     filter.value = proxyRegion;
   }
   const ordered = groups.flatMap(g => g.proxies);
   const visible = proxyRegion ? ordered.filter(p => proxyRegion === '__unknown__' ? !proxyRegionKey(p) : proxyRegionKey(p) === proxyRegion) : ordered;
   const pages = Math.max(1, Math.ceil(visible.length / 25));
-  proxyPage = Math.max(1, Math.min(proxyPage, pages));
+  setProxyPage(Math.max(1, Math.min(proxyPage, pages)));
   const healthy = list.filter(p => p.status === 'healthy').length;
   $('proxySummary').textContent = list.length + ' 个代理 · ' + groups.length + ' 个地区 · ' + healthy + ' 个可用';
   $('proxyPage').textContent = proxyPage + ' / ' + pages;
@@ -251,30 +238,28 @@ function renderProxies() {
     $('proxyRebindMinutes').value = s.rebind_minutes || 0;
   }
 }
-globalThis.renderProxies = renderProxies; /* wb-export */
-async function loadProxies(quiet = false) {
+export async function loadProxies(quiet = false) {
   if (proxyLoading) return;
-  proxyLoading = true;
+  setProxyLoading(true);
   try {
-    proxyData = await api('proxies');
+    setProxyData(await api('proxies'));
     renderProxies();
   } catch (e) {
     $('proxySummary').textContent = '读取失败：' + e.message;
     if (!quiet) toast(e.message, 'err');
-  } finally { proxyLoading = false; }
+  } finally { setProxyLoading(false); }
 }
-globalThis.loadProxies = loadProxies; /* wb-export */
 $('proxyAdd').onclick = () => {
   $('proxyImportPanel').open = true;
   $('proxyLines').focus();
 };
 if ($('proxyRegionFilter')) $('proxyRegionFilter').onchange = ev => {
-  proxyRegion = ev.target.value;
-  proxyPage = 1;
+  setProxyRegion(ev.target.value);
+  setProxyPage(1);
   renderProxies();
 };
-$('proxyPrev').onclick = () => { proxyPage--; renderProxies(); };
-$('proxyNext').onclick = () => { proxyPage++; renderProxies(); };
+$('proxyPrev').onclick = () => { setProxyPage(proxyPage - 1); renderProxies(); };
+$('proxyNext').onclick = () => { setProxyPage(proxyPage + 1); renderProxies(); };
 $('proxyImport').onclick = async () => {
   const button = $('proxyImport'), lines = $('proxyLines').value;
   if (!lines.trim()) { $('proxyLines').focus(); return; }
@@ -304,7 +289,7 @@ $('proxyBody').addEventListener('click', async ev => {
   const item = proxyData?.proxies.find(p => p.id === id);
   if (!item) return;
   if (action === 'edit') {
-    proxyEditID = id;
+    setProxyEditID(id);
     $('proxyName').value = item.name;
     $('proxyURL').value = item.url;
     $('proxyPassword').value = '';
@@ -315,7 +300,7 @@ $('proxyBody').addEventListener('click', async ev => {
   button.disabled = true;
   try {
     await api('proxies/' + encodeURIComponent(id) + (action === 'check' ? '/check' : ''), { method: action === 'check' ? 'POST' : 'DELETE' });
-    if (action === 'remove' && proxyEditID === id) { proxyEditID = null; $('proxyEditor').hidden = true; }
+    if (action === 'remove' && proxyEditID === id) { setProxyEditID(null); $('proxyEditor').hidden = true; }
     toast(action === 'check' ? '检测已排队' : '代理已删除', 'ok');
     await loadProxies();
   } catch (e) { toast(e.message, 'err'); }
@@ -333,7 +318,7 @@ $('proxyBody').addEventListener('change', async ev => {
 });
 $('proxyCancel').onclick = () => {
   const id = proxyEditID;
-  proxyEditID = null;
+  setProxyEditID(null);
   $('proxyEditor').hidden = true;
   $('proxyPassword').value = '';
   const origin = [...$('proxyBody').querySelectorAll('[data-proxy-action="edit"]')].find(el => el.dataset.id === id);
@@ -353,7 +338,7 @@ $('proxySave').onclick = async () => {
   } catch (e) { toast(e.message, 'err'); }
   finally { button.disabled = false; }
 };
-$('proxyHealthFields').addEventListener('input', () => { proxySettingsDirty = true; });
+$('proxyHealthFields').addEventListener('input', () => { setProxySettingsDirty(true); });
 $('proxyHealthSave').onclick = async () => {
   const button = $('proxyHealthSave');
   button.disabled = true;
@@ -363,7 +348,7 @@ $('proxyHealthSave').onclick = async () => {
       failure_threshold: Number($('proxyFailures').value), success_threshold: Number($('proxySuccesses').value),
       max_bindings_per_proxy: Number($('proxyMaxBindings').value), rebind_minutes: Number($('proxyRebindMinutes').value),
     }) });
-    proxySettingsDirty = false;
+    setProxySettingsDirty(false);
     toast('测活设置已保存', 'ok');
     await loadProxies();
   } catch (e) { toast(e.message, 'err'); }

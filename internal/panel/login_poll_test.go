@@ -49,6 +49,9 @@ const ctx = {
   loginTimer: 7,
   loginStartAt: 0,
 };
+ctx.setLoginState = v => { ctx.loginState = v; };
+ctx.setLoginStartAt = v => { ctx.loginStartAt = v; };
+ctx.setLoginTimer = v => { ctx.loginTimer = v; };
 vm.createContext(ctx);
 vm.runInContext(src.slice(start, end) + '\nthis.pollLogin = pollLogin; this.getFails = () => pollFails; this.getTimer = () => loginTimer;', ctx);
 

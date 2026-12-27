@@ -1,21 +1,24 @@
 /* events.js — 请求事件日志（Keeper 风格大屏）：加载、筛选、导出、上下文
  *
- * 拆自 internal/panel/app.js。模块之间通过共享运行时命名空间（globalThis）协作，
- * 入口 app.js 按原文件顺序 import 本模块，保证初始化顺序与原单文件一致。
- * 共享状态声明写作 globalThis.X = ...（测试用的合并源码会还原为 let X = ...）。
+ * 拆自 internal/panel/app.js。模块之间用显式 import/export 协作（依赖来自 `./模块.js`）；
+ * 共享状态是各模块导出的 `export let`，入口 app.js 按顺序 import 各模块完成加载。
  */
+import { $, api, esc, fmtLocalDateTime, prefGet, prefSet, reqFilter, setHTML, toast, trangeQuery } from './core.js';
+import { fmtBytes, reqMatch, reqModelText } from './logs.js';
+import { trimFixed } from './usage.js';
+import { remarkLabel } from './vouchers.js';
 /* ── 请求事件日志 (Keeper 风格大屏) ────────────────────────────────── */
-/* wb-state */ globalThis.rawEventsData = [];
+export let rawEventsData = [];
 // eventRows 当前筛选后的行序（与表格 data-ev 下标一致）：展开上下文时按它取事件。
-/* wb-state */ globalThis.eventRows = [];
+export let eventRows = [];
 // 世代号：5s 轮询与手动筛选并发时，只允许最新一次请求的结果落到表格。
-/* wb-state */ globalThis.eventsLoadSeq = 0;
+export let eventsLoadSeq = 0;
 // 上次拉取事件的时间与内容签名：自动轮询据此降频（15s）并对无新数据的一轮跳过整表重渲染。
-/* wb-state */ globalThis.eventsPollAt = 0;
-/* wb-state */ globalThis.eventsLastSig = '';
-/* wb-state */ globalThis.eventsRendered = false;
+export let eventsPollAt = 0;
+export let eventsLastSig = '';
+export let eventsRendered = false;
 
-async function loadEvents() {
+export async function loadEvents() {
   const gen = ++eventsLoadSeq;
   eventsPollAt = Date.now();
   const tb = $('eventTableBody');
@@ -48,9 +51,8 @@ async function loadEvents() {
       (err.status === 501 ? '请求归档未开启，事件日志不可用' : '读取失败: ' + esc(err.message || String(err))) + '</td></tr>');
   }
 }
-globalThis.loadEvents = loadEvents; /* wb-export */
 
-function populateEventFilterOptions(list) {
+export function populateEventFilterOptions(list) {
   const modelSel = $('eventFilterModel');
   const acctSel = $('eventFilterAccount');
   if (!modelSel || !acctSel) return;
@@ -72,9 +74,8 @@ function populateEventFilterOptions(list) {
   accts.forEach(a => aOpt += '<option value="' + esc(a) + '"' + (a === currAcct ? ' selected' : '') + '>' + esc(remarkLabel(a)) + '</option>');
   setHTML(acctSel, aOpt);
 }
-globalThis.populateEventFilterOptions = populateEventFilterOptions; /* wb-export */
 
-function renderEventTable() {
+export function renderEventTable() {
   const tb = $('eventTableBody');
   if (!tb) return;
   const modelFilter = ($('eventFilterModel') && $('eventFilterModel').value) || '';
@@ -188,7 +189,6 @@ function renderEventTable() {
 
   setHTML(tb, html);
 }
-globalThis.renderEventTable = renderEventTable; /* wb-export */
 
 // eventEffortPill 事件页「推理强度」列：「客户端要的」→「网关实际发出去的」两段显示。
 // 网关会在客户端没带档位时补模型默认档（thinking 默认档）、按策略改写或就近降级；
@@ -196,7 +196,7 @@ globalThis.renderEventTable = renderEventTable; /* wb-export */
 // effort=max->high / effort=- ->max 同一口径）。
 //   - 一致：max；不一致（改写/降级）：high→max；客户端没发（网关补默认档）：-→max；都没有：-
 //   - hasReq=false 是升级前的老归档行（没有这个键），按旧口径只显示生效值，不臆测。
-function eventEffortPill(eff, req, hasReq) {
+export function eventEffortPill(eff, req, hasReq) {
   if (!hasReq) return '<span class="pill-effort">' + esc(eff || '-') + '</span>';
   if (!eff && !req) return '<span class="pill-effort">-</span>';
   if (!req) return '<span class="pill-effort" title="客户端未携带思考档位，这是网关补的默认档">-→' + esc(eff) + '</span>';
@@ -204,12 +204,11 @@ function eventEffortPill(eff, req, hasReq) {
   if (req === eff) return '<span class="pill-effort">' + esc(eff) + '</span>';
   return '<span class="pill-effort" title="左：客户端请求；右：网关实际发送">' + esc(req) + '→' + esc(eff) + '</span>';
 }
-globalThis.eventEffortPill = eventEffortPill; /* wb-export */
 
 // renderEventContext 把一次请求的会话上下文渲染成「角色 + 原文」块。
 // 只认 archiveContext 写出的三种键（system / messages / prompt）；content 是数组的
 // 多模态块原样 JSON 展示——拆开反而丢掉结构。
-function renderEventContext(ctx) {
+export function renderEventContext(ctx) {
   if (!ctx) return '<div class="ev-ctx-empty">本次请求没有记录上下文（在「配置 → 日志」打开「记录请求上下文」后新产生的请求才有）</div>';
   const textOf = c => typeof c === 'string' ? c : (c == null ? '' : JSON.stringify(c, null, 2));
   const block = (role, text) => '<div class="ev-ctx-msg"><span class="ev-ctx-role">' + esc(role) + '</span><pre>' + esc(text) + '</pre></div>';
@@ -219,7 +218,6 @@ function renderEventContext(ctx) {
   (ctx.messages || []).forEach(m => parts.push(block((m && m.role) || '?', textOf(m && m.content))));
   return '<div class="ev-ctx">' + parts.join('') + '</div>';
 }
-globalThis.renderEventContext = renderEventContext; /* wb-export */
 
 // 事件行点击打开上下文弹窗。挂 tbody 一次，重渲染后照样有效。
 if ($('eventTableBody')) $('eventTableBody').onclick = ev => {
@@ -235,15 +233,14 @@ if ($('btnEvCtxClose')) $('btnEvCtxClose').onclick = () => $('evCtxVeil').classL
 // 点遮罩关闭（与其它弹窗一致：只在点在 veil 自身时关，点内容不关）。
 if ($('evCtxVeil')) $('evCtxVeil').onclick = ev => { if (ev.target === $('evCtxVeil')) $('evCtxVeil').classList.remove('on'); };
 
-function formatEventNum(n) {
+export function formatEventNum(n) {
   if (!n || n < 0) return '0';
   if (n >= 1000000) return (n / 1000000).toFixed(2) + 'M';
   if (n >= 1000) return (n / 1000).toFixed(2) + 'K';
   return String(n);
 }
-globalThis.formatEventNum = formatEventNum; /* wb-export */
 
-function deriveEventExecutor(ua) {
+export function deriveEventExecutor(ua) {
   if (!ua) return 'WorkBuddyExecutor';
   const l = ua.toLowerCase();
   if (l.includes('antigravity')) return 'AntigravityExecutor';
@@ -254,7 +251,6 @@ function deriveEventExecutor(ua) {
   if (l.includes('openai') || l.includes('python')) return 'OpenAIClient';
   return 'WorkBuddyExecutor';
 }
-globalThis.deriveEventExecutor = deriveEventExecutor; /* wb-export */
 
 // 筛选下拉记住上次选择（issue #160）：日志范围和状态是长期偏好，模型/来源是一次性
 // 查询——后者每次都会按当前归档重建选项，记住反而容易指向已不存在的事件。

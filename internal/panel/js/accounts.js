@@ -1,29 +1,35 @@
 /* accounts.js — 账号池：渲染与筛选、刷新/更新状态、账号操作与分组、导出
  *
- * 拆自 internal/panel/app.js。模块之间通过共享运行时命名空间（globalThis）协作，
- * 入口 app.js 按原文件顺序 import 本模块，保证初始化顺序与原单文件一致。
- * 共享状态声明写作 globalThis.X = ...（测试用的合并源码会还原为 let X = ...）。
+ * 拆自 internal/panel/app.js。模块之间用显式 import/export 协作（依赖来自 `./模块.js`）；
+ * 共享状态是各模块导出的 `export let`，入口 app.js 按顺序 import 各模块完成加载。
  */
+import { $, LS_KEY, accountProxyMeta, ago, api, disabledAge, disabledKind, dur, esc, fallbackTargetFor, fmtLocalDateTime, formatLatency, formatRate, formatTokenCount, go, overviewData, prefGet, prefSet, rateLimitRowsHtml, setAccountProxyMeta, setHTML, setOverviewData, setUpdateBusy, setUpdateData, toast, updateBusy, updateData } from './core.js';
+import { accStateCsvText } from './logs.js';
+import { pollAutoRefresh, pollIntervalMs, setPollAutoRefresh, setPollIntervalMs, startPolling } from './polling.js';
+import { checkinBatchResult, checkinResultNote, openTasks } from './tasks.js';
+import { pkExpiryText, renderExpirySnapshot } from './packages.js';
+import { autoMigrateRemarks, invalidatePackages, openRemarks, remarkName, remarkText } from './vouchers.js';
+import { accountProxyHTML } from './proxies.js';
+import { mrlDownload, mrlStamp } from './modellimits.js';
 /* ── 账号池 ───────────────────────────────────────────────────────── */
-/* wb-state */ globalThis.accRealmFilter = 'all';
-/* wb-state */ globalThis.lastAccountsList = [];
+export let accRealmFilter = 'all';
+export let lastAccountsList = [];
 /* 分组筛选（issue #159）：'' = 全部分组。lastVisibleAccounts 是当前表格真正渲染的行，
    「组内批量」只对它生效——作用域与用户眼前看到的行一致，不会误伤被筛掉的账号。 */
-/* wb-state */ globalThis.accGroupFilter = '';
-/* wb-state */ globalThis.lastVisibleAccounts = [];
+export let accGroupFilter = '';
+export let lastVisibleAccounts = [];
 
 /* 鉴权状态筛选（issue #338）：下拉按 accStateOf 的归类取值，服务端 auth_state 原样保留
    （行内标签与「导出状态清单」仍读它，处置原因不丢）。
    顺序即下拉顺序：先把要动手的排前面，正常号最后。
    选中值按 #160 的本机偏好落盘（LS_PREF 的 accState）：首访仍是「全部状态」，
    用户主动选过一次后刷新/重开保持；选回「全部状态」即删键。 */
-const ACC_STATES = [
+export const ACC_STATES = [
   ['reauth', '待重登'], ['restricted', '上游封禁'], ['renew_dead', '续期失效'],
   ['session_dead', '疑似登录失效'], ['disabled', '其它禁用'], ['paused', '已暂停选号'],
   ['ok', '正常'],
 ];
-globalThis.ACC_STATES = ACC_STATES; /* wb-export */
-/* wb-state */ globalThis.accStateFilter = prefGet('accState');
+export let accStateFilter = prefGet('accState');
 
 /* accStateOf 状态下拉的归类（只在前端多一层，不改服务端 auth_state）：
    - 已禁用 → 一律「其它禁用」（服务端按原因给的是 reauth / restricted / disabled，这里不拆）；
@@ -31,19 +37,18 @@ globalThis.ACC_STATES = ACC_STATES; /* wb-export */
    - 未禁用且暂停选号 → 「已暂停」（新增伪状态：暂停只是临时让位，与禁用不是一回事）；
    - 其余 → 服务端 auth_state（正常）。
    这样「正常」= 真正在选号池里的号，暂停号不再混在里面数。 */
-function accStateOf(s) {
+export function accStateOf(s) {
   if (s.disabled) return 'disabled';
   const st = s.auth_state || '';
   if (st === 'renew_dead' || st === 'session_dead') return st;
   if (s.paused) return 'paused';
   return st;
 }
-globalThis.accStateOf = accStateOf; /* wb-export */
 
 /* syncStateFilter 重建状态下拉（数量按全池算，与 realm 页签同口径：筛了国内版也能看到
    全池有 6 个待重登）。选中值在新池里没有就退回「全部状态」，否则会筛出永远空表。
    空池守卫：5s 轮询偶发空快照（lastAccountsList=[]）不能把刚恢复的偏好清掉。 */
-function syncStateFilter() {
+export function syncStateFilter() {
   const sel = $('accStateFilter');
   if (!sel) return;
   const cnt = {};
@@ -57,13 +62,12 @@ function syncStateFilter() {
     '<option value="' + k + '">' + esc(label) + ' (' + cnt[k] + ')</option>').join(''));
   sel.value = accStateFilter;
 }
-globalThis.syncStateFilter = syncStateFilter; /* wb-export */
 
 /* syncGroupFilter 按当前账号列表重建分组下拉（组是自由标签，没有独立的组表可查）。
    选中值不在新列表里就退回「全部分组」——否则筛到一个已清空的组会看到永远空表。
    与 syncStateFilter 同款空池守卫：renderAccounts 会被 5s 轮询用 d.accounts || []
    调用，一次空快照不能把选中值清掉（分组没有持久化，清了就得重选）——吸收上游 #381。 */
-function syncGroupFilter() {
+export function syncGroupFilter() {
   const sel = $('accGroupFilter');
   if (!sel) return;
   const groups = [...new Set(lastAccountsList.map(s => s.group).filter(Boolean))]
@@ -74,9 +78,8 @@ function syncGroupFilter() {
     lastAccountsList.filter(s => s.group === g).length + ')</option>').join(''));
   sel.value = accGroupFilter;
 }
-globalThis.syncGroupFilter = syncGroupFilter; /* wb-export */
 
-function renderAccounts(list) {
+export function renderAccounts(list) {
   lastAccountsList = Array.isArray(list) ? list : [];
   if (document.activeElement?.matches?.('[data-proxy-uid]')) return;
   const tb = $('accBody');
@@ -308,25 +311,11 @@ function renderAccounts(list) {
       '</div></td></tr>';
   }).join(''));
 }
-globalThis.renderAccounts = renderAccounts; /* wb-export */
 
 // renderModelLocks 模型锁池：哪些模型不能用、锁了几个号、还要锁多久。后端已按
 // 「整池不可用 → 此刻没号 → 部分限流」排好序，这里只做展示（移植上游 PR #120）。
-const ML_STATE = { locked: ['bad', '全池锁定'], starved: ['warn', '此刻无号'], partial: ['ok', '部分限流'] };
-globalThis.ML_STATE = ML_STATE; /* wb-export */
-/* fallbackTargetFor 查该 (域, 模型) 配置的降级目标（未配置 → 空串）。
-   配置键既可能是裸名，也可能带 cn:/global: 前缀，查找顺序必须与网关侧
-   lookupFallback 一致：带域前缀的键优先，再回退裸名——只查裸名会让按域
-   配置的键整表失效，限流的模型看不到「已路由至」。限流行（rateLimitRowsHtml）
-   与锁池表（renderModelLocks）共用；函数声明提升，两处调用均可用。 */
-function fallbackTargetFor(model, realm) {
-  if (!model) return '';
-  const bare = String(model).replace(/^[a-z]+:/, '');
-  const t = (overviewData && overviewData.model_fallback) || {};
-  return (realm ? t[realm + ':' + bare] : '') || t[model] || t[bare] || '';
-}
-globalThis.fallbackTargetFor = fallbackTargetFor; /* wb-export */
-function renderModelLocks(rows) {
+export const ML_STATE = { locked: ['bad', '全池锁定'], starved: ['warn', '此刻无号'], partial: ['ok', '部分限流'] };
+export function renderModelLocks(rows) {
   const tb = $('mlBody');
   const list = Array.isArray(rows) ? rows : [];
   $('mlNote').textContent = list.length ? list.length + ' 个模型受限' : '';
@@ -356,23 +345,20 @@ function renderModelLocks(rows) {
       '</tr>';
   }).join(''));
 }
-globalThis.renderModelLocks = renderModelLocks; /* wb-export */
 
-function displayVersion(version) {
+export function displayVersion(version) {
   const value = String(version || 'dev').replace(/^v/, '');
   return value === 'dev' ? 'dev' : 'v' + value;
 }
-globalThis.displayVersion = displayVersion; /* wb-export */
 
-function unknownVersionNote(update) {
+export function unknownVersionNote(update) {
   const label = displayVersion(update.current_version) === 'dev' ? '开发构建 · 无法比较版本' : '当前版本无法比较';
   return label + (update.latest_version ? ' · 最新 Release v' + update.latest_version : '');
 }
-globalThis.unknownVersionNote = unknownVersionNote; /* wb-export */
 
-function renderUpdateStatus(update) {
+export function renderUpdateStatus(update) {
   if (!update) return;
-  updateData = update;
+  setUpdateData(update);
   const unknown = update.current_known === false;
   const local = displayVersion(update.current_version);
   $('navSub').textContent = local;
@@ -400,22 +386,20 @@ function renderUpdateStatus(update) {
   $('btnUpdateCheck').disabled = updateBusy || !!update.installing;
   renderUpdateChannel(update);
 }
-globalThis.renderUpdateStatus = renderUpdateStatus; /* wb-export */
 
 // renderUpdateChannel 展示「更新走哪条通道」与上次失败的归因（issue #198）。
 //
 // 现场痛点：api.github.com 通、release-assets 被拦时，面板只显示一句原始超时文本，
 // 用户既不知道自己有没有走代理，也不知道下一步该配什么。这里把通道名与类目直接
 // 摆出来，并把类目翻成一句人话建议。
-const UPDATE_CHANNEL_LABEL = {
+export const UPDATE_CHANNEL_LABEL = {
   'direct': '直连（已关闭环境变量代理）',
   'direct(env)': '直连（跟随环境变量）',
   'proxy': '代理',
   'mirror': '镜像',
   'mirror+proxy': '镜像 + 代理',
 };
-globalThis.UPDATE_CHANNEL_LABEL = UPDATE_CHANNEL_LABEL; /* wb-export */
-const UPDATE_ERROR_ADVICE = {
+export const UPDATE_ERROR_ADVICE = {
   'dns': '域名解析失败：检查容器 DNS（可用 dns_servers）与出站策略。',
   'connect': 'TCP 连不上：出站被拦或网络不可达；可配「更新代理」或「镜像前缀」绕行。',
   'tls': 'TLS 握手/证书失败：常见于中间设备劫持或系统 CA 过期；先试镜像。',
@@ -426,8 +410,7 @@ const UPDATE_ERROR_ADVICE = {
   'proxy-config': '代理地址不合法；只支持 http、https、socks5 三种协议。',
   'mirror-config': '镜像前缀不合法；需要 http 或 https 加主机名加斜杠的形式。',
 };
-globalThis.UPDATE_ERROR_ADVICE = UPDATE_ERROR_ADVICE; /* wb-export */
-function renderUpdateChannel(update) {
+export function renderUpdateChannel(update) {
   const el = $('updateChannel');
   if (!el) return;
   const bits = ['通道：' + (UPDATE_CHANNEL_LABEL[update.channel] || update.channel || '未知')];
@@ -442,11 +425,10 @@ function renderUpdateChannel(update) {
     el.style.color = '';
   }
 }
-globalThis.renderUpdateChannel = renderUpdateChannel; /* wb-export */
 
 // 测试连通性：分别探「版本元数据」与「资产下载」两条路，把结果逐行摆出来。
 // 检查更新只回答「有没有新版本」，通道坏的时候它给不出「坏在哪一段」。
-async function probeUpdateChannel() {
+export async function probeUpdateChannel() {
   const button = $('btnUpdateProbe');
   const out = $('updateProbeOut');
   button.disabled = true;
@@ -471,11 +453,10 @@ async function probeUpdateChannel() {
     button.textContent = '测试连通性';
   }
 }
-globalThis.probeUpdateChannel = probeUpdateChannel; /* wb-export */
 
-async function checkForUpdates() {
+export async function checkForUpdates() {
   if (updateBusy || updateData?.installing) return;
-  updateBusy = true;
+  setUpdateBusy(true);
   const button = $('btnUpdateCheck');
   button.disabled = true;
   button.textContent = '检查中…';
@@ -490,18 +471,17 @@ async function checkForUpdates() {
     try { renderUpdateStatus(await api('update')); } catch (_) {}
     toast('检查更新失败：' + e.message, 'err');
   } finally {
-    updateBusy = false;
+    setUpdateBusy(false);
     if (updateData) renderUpdateStatus(updateData);
     button.textContent = '检查更新';
   }
 }
-globalThis.checkForUpdates = checkForUpdates; /* wb-export */
 
-async function installUpdate() {
+export async function installUpdate() {
   if (updateBusy || !updateData || updateData.installing || !updateData.can_install || !updateData.update_available) return;
   if (!confirm('将安装 v' + updateData.latest_version + ' 并重启服务，期间服务会短暂中断。请避开正在处理的请求，确认继续？')) return;
   const button = $('btnUpdateInstall');
-  updateBusy = true;
+  setUpdateBusy(true);
   button.disabled = true;
   button.textContent = '准备更新…';
   try {
@@ -511,17 +491,15 @@ async function installUpdate() {
   } catch (e) {
     toast('更新失败：' + e.message, 'err');
   } finally {
-    updateBusy = false;
+    setUpdateBusy(false);
     if (updateData) renderUpdateStatus(updateData);
     button.textContent = '立即更新';
   }
 }
-globalThis.installUpdate = installUpdate; /* wb-export */
 
-function openLatestRelease() {
+export function openLatestRelease() {
   if (updateData && updateData.release_url) open(updateData.release_url, '_blank', 'noopener');
 }
-globalThis.openLatestRelease = openLatestRelease; /* wb-export */
 
 if ($('btnUpdateCheck')) $('btnUpdateCheck').onclick = checkForUpdates;
 if ($('btnUpdateProbe')) $('btnUpdateProbe').onclick = probeUpdateChannel;
@@ -534,21 +512,21 @@ if ($('navUpdate')) $('navUpdate').onclick = () => {
 
 // overviewSig 上一次渲染用的账号+锁池快照（JSON 文本）。轮询每 5 秒一次，内容没变时
 // 跳过表格重渲染：重建 innerHTML 会丢掉行内焦点与悬停，29 个号就是每 5 秒抖一次。
-/* wb-state */ globalThis.overviewSig = '';
+export let overviewSig = '';
 // overviewSeq 世代号：慢响应/后台标签恢复时只认最新一次请求的结果，旧响应丢弃。
-/* wb-state */ globalThis.overviewSeq = 0;
+export let overviewSeq = 0;
 
-async function loadOverview(quiet) {
+export async function loadOverview(quiet) {
   const gen = ++overviewSeq;
   try {
     const d = await api('overview');
     if (gen !== overviewSeq) return;
-    overviewData = d;
+    setOverviewData(d);
     // 本机旧备注自动上云（只跑一次；不 await，别拖慢首屏渲染）。
     // typeof 守卫：前端用例会把 loadOverview 单独切出来在 vm 里跑，那时这个函数不在作用域内。
     if (typeof autoMigrateRemarks === 'function') autoMigrateRemarks();
     // overview 只带紧凑绑定摘要；全量代理快照由代理页/添加账号按需拉取。
-    if (d.account_proxy !== undefined && typeof accountProxyMeta !== 'undefined') accountProxyMeta = d.account_proxy || {};
+    if (d.account_proxy !== undefined && typeof accountProxyMeta !== 'undefined') setAccountProxyMeta(d.account_proxy || {});
     // 应用服务端透出的自动刷新间隔（首轮 overview 之后即生效；后续不变则不重建表）。
     if (d.poll_interval_sec !== undefined && d.poll_interval_sec !== null) {
       const sec = Number(d.poll_interval_sec);
@@ -556,8 +534,8 @@ async function loadOverview(quiet) {
         const wantAuto = sec >= 0;
         const wantMs = wantAuto ? (sec > 0 ? sec * 1000 : 5000) : pollIntervalMs;
         if (wantAuto !== pollAutoRefresh || wantMs !== pollIntervalMs) {
-          pollAutoRefresh = wantAuto;
-          pollIntervalMs = wantMs;
+          setPollAutoRefresh(wantAuto);
+          setPollIntervalMs(wantMs);
           startPolling();
         }
       }
@@ -628,11 +606,10 @@ async function loadOverview(quiet) {
     if (!quiet) toast(e.message, 'err');
   }
 }
-globalThis.loadOverview = loadOverview; /* wb-export */
 
 /* summarizeRealmCredits 按国内版（cn）与国际版（global）汇总当前可用积分与最近到期总量；
    企业不限量账号（credits_total === -1）单独计数，不虚增数字。 */
-function summarizeRealmCredits(accounts, nowMs) {
+export function summarizeRealmCredits(accounts, nowMs) {
   const CST_OFF = 8 * 3600 * 1000;
   const DAY_MS = 24 * 3600 * 1000;
   const refMs = Number.isFinite(nowMs) ? nowMs : Date.now();
@@ -700,17 +677,15 @@ function summarizeRealmCredits(accounts, nowMs) {
   };
   return { total: finalize(total), cn: finalize(cn), global: finalize(global) };
 }
-globalThis.summarizeRealmCredits = summarizeRealmCredits; /* wb-export */
 
-function formatRealmCreditVal(info, zeroWhenEmpty) {
+export function formatRealmCreditVal(info, zeroWhenEmpty) {
   if (!info || !info.count) return zeroWhenEmpty ? '0' : '—';
   const remStr = info.rem.toLocaleString('zh-CN');
   if (info.unlimited > 0) return info.rem > 0 ? remStr + ' · 含不限量' : '不限量';
   return remStr;
 }
-globalThis.formatRealmCreditVal = formatRealmCreditVal; /* wb-export */
 
-function formatRealmExpiry(info) {
+export function formatRealmExpiry(info) {
   if (!info || !info.count) return { text: '暂无账号', cls: '' };
   if (info.exp7 > 0) {
     const d = info.earliestDays;
@@ -725,9 +700,8 @@ function formatRealmExpiry(info) {
   }
   return { text: '7日内到期 0', cls: '' };
 }
-globalThis.formatRealmExpiry = formatRealmExpiry; /* wb-export */
 
-function renderRealmCreditTile(valId, metaId, expId, info) {
+export function renderRealmCreditTile(valId, metaId, expId, info) {
   if ($(valId)) $(valId).textContent = formatRealmCreditVal(info, false);
   if ($(metaId)) {
     if (!info || !info.count) {
@@ -744,7 +718,6 @@ function renderRealmCreditTile(valId, metaId, expId, info) {
     $(expId).className = 'rexp' + (exp.cls ? ' ' + exp.cls : '');
   }
 }
-globalThis.renderRealmCreditTile = renderRealmCreditTile; /* wb-export */
 
 $('accBody').addEventListener('click', async ev => {
   const b = ev.target.closest('button[data-a]');
@@ -891,12 +864,11 @@ if ($('accGroupFilter')) {
 /* 组内批量（issue #159）：作用域 = 当前表格里可见的行（lastVisibleAccounts），
    逐号打已有的单号接口——不新增批量端点，也不改调度器。签到跳过企业版/静态 Key
    与已禁用号：它们的签到端点注定 4xx，统计里不该算失败。 */
-const GROUP_ACT = {
+export const GROUP_ACT = {
   checkin: { verb: '签到', ok: s => !s.enterprise && !s.api_key && !s.disabled },
   pause: { verb: '暂停选号', ok: s => !s.paused && !s.disabled },
   resume: { verb: '恢复选号', ok: s => s.paused },
 };
-globalThis.GROUP_ACT = GROUP_ACT; /* wb-export */
 if ($('accGroupActions')) {
   $('accGroupActions').addEventListener('click', async ev => {
     const b = ev.target.closest('button[data-gact]');

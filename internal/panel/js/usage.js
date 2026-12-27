@@ -1,63 +1,58 @@
 /* usage.js — 用量：汇总、按账号/模型/渠道三个维度、小时曲线
  *
- * 拆自 internal/panel/app.js。模块之间通过共享运行时命名空间（globalThis）协作，
- * 入口 app.js 按原文件顺序 import 本模块，保证初始化顺序与原单文件一致。
- * 共享状态声明写作 globalThis.X = ...（测试用的合并源码会还原为 let X = ...）。
+ * 拆自 internal/panel/app.js。模块之间用显式 import/export 协作（依赖来自 `./模块.js`）；
+ * 共享状态是各模块导出的 `export let`，入口 app.js 按顺序 import 各模块完成加载。
  */
+import { $, api, esc, overviewData, setUsCreditDim, setUsDim, setUsSort, setUsageData, trangeBind, trangeLabel, trangeQuery, usCreditDim, usDim, usSort, usageData } from './core.js';
+import { loadOverview } from './accounts.js';
+import { cacheRateText } from './logs.js';
+import { remarkName, remarkNameWithUID, remarkOf } from './vouchers.js';
 /* ── 用量 ─────────────────────────────────────────────────────────── */
 /* 图表用原生 SVG 手绘：面板是 go:embed 单文件、无构建步骤，引入图表库
    就得带上打包器，得不偿失。这里只需要堆叠柱状图，二十行足够。 */
 
-function fmtTok(n) {
+export function fmtTok(n) {
   n = Number(n || 0);
   if (n >= 1e9) return (n / 1e9).toFixed(2) + 'B';
   if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M';
   if (n >= 1e3) return (n / 1e3).toFixed(1) + 'k';
   return String(n);
 }
-globalThis.fmtTok = fmtTok; /* wb-export */
-function fmtMs(ms) {
+export function fmtMs(ms) {
   ms = Number(ms || 0);
   if (!ms) return '—';
   if (ms >= 1000) return (ms / 1000).toFixed(2) + 's';
   return Math.round(ms) + 'ms';
 }
-globalThis.fmtMs = fmtMs; /* wb-export */
-function fmtRate(r) { return r ? Number(r).toFixed(1) + ' tok/s' : '—'; }
-globalThis.fmtRate = fmtRate; /* wb-export */
-function trimFixed(s) {
+export function fmtRate(r) { return r ? Number(r).toFixed(1) + ' tok/s' : '—'; }
+export function trimFixed(s) {
   if (!String(s).includes('.')) return String(s);
   return String(s).replace(/0+$/, '').replace(/\.$/, '');
 }
-globalThis.trimFixed = trimFixed; /* wb-export */
-function fmtCredit(n) {
+export function fmtCredit(n) {
   const v = Number(n || 0);
   if (!Number.isFinite(v)) return '—';
   return trimFixed(v.toFixed(2));
 }
-globalThis.fmtCredit = fmtCredit; /* wb-export */
-function fmtCreditRatio(v, samples, tokens) {
+export function fmtCreditRatio(v, samples, tokens) {
   if (!samples || !tokens) return '—';
   const n = Number(v || 0);
   if (!Number.isFinite(n)) return '—';
   return trimFixed(n.toFixed(4)) + ' / 1M';
 }
-globalThis.fmtCreditRatio = fmtCreditRatio; /* wb-export */
-function fmtModelRate(rate) {
+export function fmtModelRate(rate) {
   const s = String(rate || '').trim();
   return s ? 'x' + s : '—';
 }
-globalThis.fmtModelRate = fmtModelRate; /* wb-export */
 
-function usStat(v, k, cls) {
+export function usStat(v, k, cls) {
   return '<div class="stat ' + (cls || '') + '"><div class="v">' + esc(v) +
          '</div><div class="k">' + esc(k) + '</div></div>';
 }
-globalThis.usStat = usStat; /* wb-export */
 
 /* usKpi 用量页的指标卡。比账号池的 .stat 多两样：语义色轨（cls）与副标题（sub，
    放"占比 / 均速率"这类解释性数字）；bar 是卡片内的构成条 HTML，只有需要时才传。 */
-function usKpi(v, k, cls, sub, bar) {
+export function usKpi(v, k, cls, sub, bar) {
   return '<div class="kpi ' + (cls || '') + '">' +
     '<div class="k">' + esc(k) + '</div>' +
     '<div class="v">' + esc(v) + '</div>' +
@@ -65,11 +60,10 @@ function usKpi(v, k, cls, sub, bar) {
     (sub ? '<div class="s">' + esc(sub) + '</div>' : '') +
     '</div>';
 }
-globalThis.usKpi = usKpi; /* wb-export */
 
 /* usMixBar prompt/completion 占比条。宽度按百分比而不是固定像素：表列宽随窗口变化，
    像素宽度在窄屏会溢出、宽屏又显得没信息。 */
-function usMixBar(prompt, completion, total) {
+export function usMixBar(prompt, completion, total) {
   const t = Number(total || 0);
   if (!t) return '';
   const pp = Math.max(0, Math.min(100, Number(prompt || 0) / t * 100));
@@ -79,19 +73,17 @@ function usMixBar(prompt, completion, total) {
     '<i class="c" style="width:' + pc.toFixed(2) + '%"></i>' +
     '</span>';
 }
-globalThis.usMixBar = usMixBar; /* wb-export */
 
 /* usPct 占比文案（0 值不显示 "0.0%"，直接 —，避免一行全是零）。 */
-function usPct(part, total) {
+export function usPct(part, total) {
   const t = Number(total || 0);
   if (!t) return '—';
   return (Number(part || 0) / t * 100).toFixed(1) + '%';
 }
-globalThis.usPct = usPct; /* wb-export */
 
 /* usRow 生成一行。mid 是插在「名称」之后、请求数之前的额外单元格（如「域」列）。
    withPerf 控制延迟/速率两列；列开关显式传入，避免调用方改动后与表头错列。 */
-function usRow(name, sub, a, mid, withPerf, nameHtml) {
+export function usRow(name, sub, a, mid, withPerf, nameHtml) {
   return '<tr>' +
     '<td class="mark" aria-hidden="true"></td>' +
     '<td>' + (nameHtml || esc(name)) + (sub ? '<div class="note">' + esc(sub) + '</div>' : '') + '</td>' +
@@ -109,20 +101,18 @@ function usRow(name, sub, a, mid, withPerf, nameHtml) {
       : '') +
     '</tr>';
 }
-globalThis.usRow = usRow; /* wb-export */
 
 /* ── 用量明细：三个维度共用一张表 + 页内切换 ──────────────────────────
    账号 / 模型 / 域三张表此前各自占一个 box，页面纵向拉得很长且表头结构几乎一样。
    现在合成一个 box：表头由维度定义生成，行渲染复用 usRow，切换零请求。 */
-const US_DIMS = {
+export const US_DIMS = {
   account: { key: 'by_account', title: '账号', withRealm: true, withPerf: true, span: 11 },
   model: { key: 'by_model', title: '模型', withRealm: false, withPerf: false, span: 8 },
   realm: { key: 'by_realm', title: 'realm', withRealm: false, withPerf: false, span: 8 },
 };
-globalThis.US_DIMS = US_DIMS; /* wb-export */
 
 // usSortRows 按当前排序字段降序（默认合计 Token，最大者最相关）。
-function usSortRows(rows, sort) {
+export function usSortRows(rows, sort) {
   const out = rows.slice();
   const num = v => { const n = Number(v || 0); return Number.isFinite(n) ? n : 0; };
   const val = a => sort === 'requests' ? num(a.requests)
@@ -132,9 +122,8 @@ function usSortRows(rows, sort) {
   out.sort((a, b) => val(b) - val(a));
   return out;
 }
-globalThis.usSortRows = usSortRows; /* wb-export */
 
-function usDimHead(dim) {
+export function usDimHead(dim) {
   const m = US_DIMS[dim] || US_DIMS.account;
   return '<tr><th class="mark" aria-hidden="true"></th><th>' + esc(m.title) + '</th>' +
     (m.withRealm ? '<th>域</th>' : '') +
@@ -143,23 +132,20 @@ function usDimHead(dim) {
     (m.withPerf ? '<th class="num">均延迟</th><th class="num">均速率</th>' : '') +
     '</tr>';
 }
-globalThis.usDimHead = usDimHead; /* wb-export */
 
 /* usTabsHtml 维度切换按钮（带条数徽标）。整段 innerHTML 重写而不是逐个改 class：
    容器的 click 监听是委托式的，换掉子节点不会丢事件，代码也更短。 */
-function usTabsHtml(dims, active, counts) {
+export function usTabsHtml(dims, active, counts) {
   return dims.map(([k, label]) => {
     const n = counts ? counts[k] : null;
     return '<button data-dim="' + k + '"' + (k === active ? ' class="on"' : '') + '>' +
       esc(label) + (n == null ? '' : '<span class="cnt">' + n + '</span>') + '</button>';
   }).join('');
 }
-globalThis.usTabsHtml = usTabsHtml; /* wb-export */
 
-const US_DIM_TABS = [['account', '按账号'], ['model', '按模型'], ['realm', '按域']];
-globalThis.US_DIM_TABS = US_DIM_TABS; /* wb-export */
+export const US_DIM_TABS = [['account', '按账号'], ['model', '按模型'], ['realm', '按域']];
 
-function renderUsageDim() {
+export function renderUsageDim() {
   const d = usageData || {};
   const m = US_DIMS[usDim] || US_DIMS.account;
   const rows = usSortRows(d[m.key] || [], usSort);
@@ -183,10 +169,9 @@ function renderUsageDim() {
   }).join('') || '<tr><td colspan="' + m.span + '" class="empty">暂无数据</td></tr>';
   $('usDimNote').textContent = rows.length + ' 行 · 请求数含失败尝试';
 }
-globalThis.renderUsageDim = renderUsageDim; /* wb-export */
 
 /* 积分扣除：按账号 / 按模型两个维度共用一张表（同上，两个 box 合成一个）。 */
-function usCreditHead(dim) {
+export function usCreditHead(dim) {
   return dim === 'model'
     ? '<tr><th class="mark" aria-hidden="true"></th><th>模型</th><th>积分倍率</th>' +
       '<th class="num">请求</th><th class="num">扣除积分</th>' +
@@ -195,9 +180,8 @@ function usCreditHead(dim) {
       '<th class="num">请求</th><th class="num">扣除积分</th>' +
       '<th class="num">有效样本 Token</th><th class="num">积分 / 1M Token</th><th class="num">缓存命中率</th></tr>';
 }
-globalThis.usCreditHead = usCreditHead; /* wb-export */
 
-function renderCreditDim() {
+export function renderCreditDim() {
   const d = usageData || {};
   $('usCreditHead').innerHTML = usCreditHead(usCreditDim);
   const empty = '暂无积分扣除记录；升级前仅含 Token 的历史不会伪造积分。';
@@ -236,10 +220,9 @@ function renderCreditDim() {
     model: (d.credit_by_model || []).length,
   });
 }
-globalThis.renderCreditDim = renderCreditDim; /* wb-export */
 
-function renderUsage(d) {
-  usageData = d || {};
+export function renderUsage(d) {
+  setUsageData(d || {});
   const t = usageData.totals || {};
   const total = Number(t.total_tokens || 0);
   const pt = Number(t.prompt_tokens || 0);
@@ -310,23 +293,22 @@ function renderUsage(d) {
   renderUsageChart(usageData.series || []);
   renderUsageHours(usageData.series || []);
 }
-globalThis.renderUsage = renderUsage; /* wb-export */
 
 // 维度切换 / 排序控件。
 if ($('usDimTabs')) $('usDimTabs').addEventListener('click', ev => {
   const b = ev.target.closest('button[data-dim]');
   if (!b) return;
-  usDim = b.dataset.dim;
+  setUsDim(b.dataset.dim);
   renderUsageDim();
 });
 if ($('usCreditTabs')) $('usCreditTabs').addEventListener('click', ev => {
   const b = ev.target.closest('button[data-dim]');
   if (!b) return;
-  usCreditDim = b.dataset.dim;
+  setUsCreditDim(b.dataset.dim);
   renderCreditDim();
 });
 if ($('usSort')) $('usSort').onchange = () => {
-  usSort = $('usSort').value;
+  setUsSort($('usSort').value);
   renderUsageDim();
 };
 
@@ -351,7 +333,7 @@ if ($('usSort')) $('usSort').onchange = () => {
    一小时一行、day 点一行代表当天聚合），最新时段排在最上面。此前这张表只有静态
    表头、没有任何渲染代码，用户永远看到一张空表。token/积分 = 合计 Token ÷ 该时段
    实测扣除积分（兑换率），没有积分样本的时段留 —，不拿 0 顶替。 */
-function renderUsageHours(series) {
+export function renderUsageHours(series) {
   const body = $('usHourBody');
   if (!body) return;
   const rows = [];
@@ -376,39 +358,35 @@ function renderUsageHours(series) {
       '</tr>';
   }).join('') || '<tr><td colspan="8" class="empty">暂无数据</td></tr>';
 }
-globalThis.renderUsageHours = renderUsageHours; /* wb-export */
 
 /* usHourLabel 时段列的完整标签：小时桶「MM-DD HH:00」（跨天窗口下只有 HH:00 分不清
    是哪天），日桶「MM-DD」。t 的形态判别与 parsePointTime 同口径（长度 13 = 小时桶）。 */
-function usHourLabel(p) {
+export function usHourLabel(p) {
   const s = p.t.length === 13 ? p.t + ':00:00' : p.t + 'T00:00:00';
   const d = new Date(s);
   if (isNaN(d.getTime())) return p.t;
   const day = (d.getMonth() + 1) + '-' + String(d.getDate()).padStart(2, '0');
   return p.scope === 'day' ? day : day + ' ' + String(d.getHours()).padStart(2, '0') + ':00';
 }
-globalThis.usHourLabel = usHourLabel; /* wb-export */
 
 /* parsePointTime 把后端的 t 解析成毫秒时间戳。 */
-function parsePointTime(p) {
+export function parsePointTime(p) {
   // hour: "2026-09-16T13"  day: "2026-09-16"
   const s = p.t.length === 13 ? p.t + ':00:00' : p.t + 'T00:00:00';
   const d = new Date(s);
   return isNaN(d.getTime()) ? null : d.getTime();
 }
-globalThis.parsePointTime = parsePointTime; /* wb-export */
 
 /* fmtTokTimeLabel 时间桶的短标签，与 x 轴刻度同一口径（日桶 MM-DD，小时桶 HH:00）。 */
-function fmtTokTimeLabel(p) {
+export function fmtTokTimeLabel(p) {
   const d = new Date(p.t);
   return p.scope === 'day'
     ? (d.getMonth() + 1) + '-' + String(d.getDate()).padStart(2, '0')
     : String(d.getHours()).padStart(2, '0') + ':00';
 }
-globalThis.fmtTokTimeLabel = fmtTokTimeLabel; /* wb-export */
 
 
-function renderUsageChart(series) {
+export function renderUsageChart(series) {
   const host = $('usChart');
 
   // 丢掉时间解析不出来的点，而不是让 NaN 传染整张图。
@@ -593,22 +571,19 @@ function renderUsageChart(series) {
   out += '</svg>';
   host.innerHTML = out;
 }
-globalThis.renderUsageChart = renderUsageChart; /* wb-export */
 
 // fmtTokTip 图表 tooltip 的数值格式（与柱体标签同口径；前端测试以此为切片标记）。
-function fmtTokTip(v) { return fmtTok(v); }
-globalThis.fmtTokTip = fmtTokTip; /* wb-export */
+export function fmtTokTip(v) { return fmtTok(v); }
 
 /* 缓存命中率 = 命中/(命中+未命中)，颜色分级（issue #92 同步）：≥90% 绿 /
    80–90% 黄 / <80% 红；样本不足灰（—）。title 带绝对量，供逐项核对。 */
-function fmtHit(a) {
+export function fmtHit(a) {
   const h = Number(a && a.cache_hit_tokens || 0), m = Number(a && a.cache_miss_tokens || 0);
   return cacheRateCell(h, m);
 }
-globalThis.fmtHit = fmtHit; /* wb-export */
 
 /* cacheRateCell 缓存命中率单元格（积分表等按 (hit, miss) 直传的调用点）。 */
-function cacheRateCell(hit, miss) {
+export function cacheRateCell(hit, miss) {
   const h = Number(hit || 0), m = Number(miss || 0), total = h + m;
   if (!total) return '—';
   const pct = h / total * 100;
@@ -616,12 +591,11 @@ function cacheRateCell(hit, miss) {
   const txt = trimFixed(pct.toFixed(1)) + '%';
   return '<span style="color:' + color + '" title="命中 ' + fmtTok(h) + ' / 未命中 ' + fmtTok(m) + ' tok">' + txt + '</span>';
 }
-globalThis.cacheRateCell = cacheRateCell; /* wb-export */
 
 /* warmUsageModelRates 预热模型目录缓存（倍率来源）。旧桶缺倍率时后端只在
    这次请求里能拿到当前倍率做展示回填；失败不阻塞用量统计，10 分钟后再试。 */
-/* wb-state */ globalThis.usageRateWarmAt = 0;
-async function warmUsageModelRates() {
+export let usageRateWarmAt = 0;
+export async function warmUsageModelRates() {
   if (Date.now() - usageRateWarmAt < 10 * 60 * 1000) return;
   try {
     await api('models');
@@ -630,9 +604,8 @@ async function warmUsageModelRates() {
   }
   usageRateWarmAt = Date.now();
 }
-globalThis.warmUsageModelRates = warmUsageModelRates; /* wb-export */
 
-async function loadUsage() {
+export async function loadUsage() {
   const q = trangeQuery('usRange', true);
   try {
     // 备注取自 overview 快照；深链直接进用量页时先补一次，否则备注列全空。
@@ -642,7 +615,7 @@ async function loadUsage() {
     renderUsage(d);
   } catch (e) {
     // 失败时三块都要清干净：只改图表会留下上一次窗口的数字，看起来像"刷新成功"。
-    usageData = null;
+    setUsageData(null);
     $('usChart').innerHTML = '<div class="us-empty">读取用量失败：' + esc(e.message) + '</div>';
     $('usChartNote').textContent = '—';
     $('usStats').innerHTML = '';
@@ -659,7 +632,6 @@ async function loadUsage() {
     $('usHourBody').innerHTML = '<tr><td colspan="8" class="empty">读取用量失败</td></tr>';
   }
 }
-globalThis.loadUsage = loadUsage; /* wb-export */
 
 if ($('btnUsage')) $('btnUsage').onclick = loadUsage;
 // 时间范围控件绑定：任何改动（预设切换 / 自定义起止）都重新拉一次用量。

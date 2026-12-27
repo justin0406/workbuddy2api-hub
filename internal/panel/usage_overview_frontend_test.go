@@ -31,6 +31,7 @@ vm.createContext(ctx);
 // 切片外的依赖以桩代之：模块级状态、时区/备注/图表与两个缓存格式化函数。
 vm.runInContext(
   'let usDim="account", usCreditDim="account", usSort="total", usageData=null;' +
+  'function setUsageData(v){ usageData = v; }' +
   'function trangeLabel(){ return "近7天"; }' +
   'function remarkName(u, h){ return h; }' +
   'function renderUsageChart(){ }' +

@@ -40,6 +40,12 @@ const ctx = {
   setInterval: (fn, ms) => { const id = ++tick; timers.set(id, {fn, ms}); return id; },
   clearInterval: id => timers.delete(id), setTimeout: (fn, ms) => { const id = ++tick; timeouts.set(id, {fn, ms}); return id; }, clearTimeout: id => timeouts.delete(id),
 };
+// 显式 ESM 迁移后 go() 通过 core 的 viewHooks 调用各模块 loader（原来从 globalThis 直接取）。
+ctx.viewHooks = {
+  loadOverview() {},
+  reattachQueueView: () => vm.runInContext('reattachQueueView()', ctx),
+  startLiveTasks: () => vm.runInContext('startLiveTasks()', ctx),
+};
 vm.createContext(ctx);
 vm.runInContext(slice('function qrowHTML(', '/* 任务中心筛选'), ctx);
 vm.runInContext(slice('/* ── 实时任务', 'async function loadTasks('), ctx);
