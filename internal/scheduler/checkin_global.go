@@ -23,6 +23,7 @@ import (
 	"log"
 
 	"github.com/justin0406/workbuddy2api-hub/internal/auth"
+	"github.com/justin0406/workbuddy2api-hub/internal/cst"
 	"github.com/justin0406/workbuddy2api-hub/internal/logfmt"
 	"github.com/justin0406/workbuddy2api-hub/internal/upstream"
 )
@@ -33,7 +34,14 @@ import (
 // 服务端是否配了活动；网络/鉴权出错时盲发只会把一个可诊断的读失败变成两个错误。
 // 这也与 CN 的 fail-open 形成对比——CN 的 fail-open 是因为「活动确实常开、盲签
 // 幂等无害」，前提不同，故策略不同。
-func (s *Scheduler) checkinGlobal(a *auth.Auth) {
+func (s *Scheduler) checkinGlobal(a *auth.Auth, manual bool) {
+	if !manual {
+		if until, _ := s.cfg.Pool.CheckinBlockedUntil(a.UID); !until.IsZero() {
+			log.Printf("INFO: checkin %s: 安全风控锁定中（至 %s CST），本轮自动签到跳过",
+				logfmt.Label(a.UID, a.Nickname), until.In(cst.Loc).Format("01-02 15:04"))
+			return
+		}
+	}
 	// 企业版无签到体系：上游对 daily-checkin 直接 400 10001「企业账号不支持该操作」。
 	// 与 CN 分支同一个门控（SupportsPersonalEndpoints）。
 	if !a.SupportsPersonalEndpoints() {
@@ -54,6 +62,7 @@ func (s *Scheduler) checkinGlobal(a *auth.Auth) {
 	if act.TodayCheckedIn {
 		// 上游 today_checked_in 是权威事实（本机 checkin_done 只记我们自己签的）。
 		s.cfg.Pool.NoteCheckinDone(a.UID)
+		s.cfg.Pool.ClearCheckinBlocked(a.UID)
 		log.Printf("checkin %s: 国际版今天已签到（连登 %d 天，每日 %d 积分）", label, act.StreakDays, act.DailyCredit)
 		return
 	}
@@ -61,12 +70,20 @@ func (s *Scheduler) checkinGlobal(a *auth.Auth) {
 		if upstream.IsAlreadyCheckin(err) {
 			// 幂等：并发/重复触发时上游回「今天已签到」，语义是成功。
 			s.cfg.Pool.NoteCheckinDone(a.UID)
+			s.cfg.Pool.ClearCheckinBlocked(a.UID)
 			log.Printf("checkin %s: 国际版今天已签到（幂等）", label)
+			return
+		}
+		if upstream.IsCheckinSecurityBlocked(err) {
+			until := nextCSTMidnight(cst.Now())
+			s.cfg.Pool.NoteCheckinBlocked(a.UID, until, "签到触发上游安全风控拦截（当日自动任务熔断）")
+			log.Printf("WARN: checkin %s: 国际版命中安全风控拦截，自动签到锁定至次日 00:00 CST: %v", label, err)
 			return
 		}
 		log.Printf("WARN: checkin %s: 国际版签到失败: %v", label, err)
 		return
 	}
 	s.cfg.Pool.NoteCheckinDone(a.UID)
+	s.cfg.Pool.ClearCheckinBlocked(a.UID)
 	log.Printf("checkin %s: 国际版签到成功（每日 %d 积分）", label, act.DailyCredit)
 }

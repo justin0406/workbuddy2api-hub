@@ -680,7 +680,7 @@ func (s *Scheduler) runBatch(ctx context.Context, kinds []taskKind) []taskKind {
 			defer s.endFamily(k)
 			switch k {
 			case taskCheckin:
-				s.runCheckin(ctx, spread)
+				s.runCheckin(ctx, spread, false)
 			case taskTravel:
 				s.runTravel(ctx, spread)
 			case taskActivity:
@@ -744,12 +744,13 @@ func (s *Scheduler) RunCheckinNowContext(ctx context.Context) bool {
 		return false
 	}
 	defer s.endFamily(taskCheckin)
-	s.runCheckin(ctx, false)
+	s.runCheckin(ctx, false, true)
 	return true
 }
 
 // runCheckin 签到遍历。spread=true（排程路径）时按账号级偏移错开，见 spread.go。
-func (s *Scheduler) runCheckin(ctx context.Context, spread bool) {
+// manual=true（手动触发）时允许重试安全风控熔断中的账号；false（排程/补签）跳过熔断号。
+func (s *Scheduler) runCheckin(ctx context.Context, spread bool, manual bool) {
 	plan := s.spreadPlan(taskCheckin, spread, cst.Now())
 	expiringSoon := s.ExpiringSoonWindow()
 	includeDisabled := s.includeDisabledInTasks()
@@ -780,7 +781,7 @@ func (s *Scheduler) runCheckin(ctx context.Context, spread bool) {
 		// 经 auth.Realm() 统一判定：逃生门（global.enabled=false）下 global 账号被降级
 		// 为 cn、按 CN 处理——这是逃生门的刻意语义（纯 CN 部署锁死一切 global）。
 		if a.IsGlobal() {
-			s.checkinGlobal(a)
+			s.checkinGlobal(a, manual)
 			continue
 		}
 		if !plan.wait(ctx, st.UID) {
@@ -791,8 +792,8 @@ func (s *Scheduler) runCheckin(ctx context.Context, spread bool) {
 		// 下方余额查询照常跑（企业额度走 get-enterprise-user-usage 口径，且是
 		// credit_floor 判定与面板额度展示的唯一数据源）。
 		if a.SupportsPersonalEndpoints() {
-			done, cerr := s.checkinOne(a, st.UID)
-			if !done && cerr != nil && upstream.IsTransientBilling(cerr) {
+			done, cerr := s.checkinOne(a, st.UID, manual)
+			if !done && cerr != nil && !errors.Is(cerr, errCheckinSecurityBlocked) && upstream.IsTransientBilling(cerr) {
 				// 只有「过一会儿再试可能好」的失败才值得排补签。业务拒绝（企业号、
 				// 参数错）重试必然同样失败，排进去只会每天多打几轮无效请求。
 				retryUIDs = append(retryUIDs, st.UID)

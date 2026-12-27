@@ -321,6 +321,10 @@ type entry struct {
 	// 幂等拒绝（"今天已签到"）都算；statusOf 据此输出 CheckinDone 供面板按钮显示
 	// 签到/已签。持久化：跨重启不丢当日状态。
 	lastCheckinDay string
+	// checkinBlockedUntil / checkinBlockedReason 签到安全风控当日熔断：非零且晚于当前
+	// 时刻时跳过自动签到（手动签到仍允许），持久化防重启后当天重新撞风控。
+	checkinBlockedUntil  time.Time
+	checkinBlockedReason string
 	// noCooldown 该账号豁免**软**冷却（限流 / 模型繁忙 / 不可用）。
 	//
 	// 为什么需要它：小池 / 单号部署下，一次上游抖动触发的 15s 冷却会被
@@ -703,8 +707,11 @@ type stateAccount struct {
 	LastErr     time.Time `json:"last_err,omitempty"`
 	// LastCheckinDay 最近一次签到成功的本地日期（entry.lastCheckinDay 同源）。
 	// 持久化以保留「当日已签」状态：签到后重启，面板按钮不回退成「签到」。
-	LastCheckinDay string     `json:"last_checkin_day,omitempty"`
-	TokenUsage     TokenUsage `json:"token_usage,omitempty"`
+	LastCheckinDay string `json:"last_checkin_day,omitempty"`
+	// CheckinBlockedUntil 安全风控自动签到锁定的截止时刻（CST 次日 00:00）；过期后读取方忽略。
+	CheckinBlockedUntil  time.Time  `json:"checkin_blocked_until,omitempty"`
+	CheckinBlockedReason string     `json:"checkin_blocked_reason,omitempty"`
+	TokenUsage           TokenUsage `json:"token_usage,omitempty"`
 	// 运行态计数（soft_streak/session_dead_fails/credits_expiring）不用 omitempty：
 	// 零值缺失会让人误以为"没记录"，实际是零值被省略。
 	SoftStreak int `json:"soft_streak"`

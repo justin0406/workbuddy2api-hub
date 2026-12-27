@@ -244,7 +244,7 @@ func TestCheckinSkipsClosedActivity(t *testing.T) {
 			s := New(Config{Pool: p, Upstream: &upstream.Client{
 				HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL,
 			}})
-			_, err := s.checkinOne(a, "u1")
+			_, err := s.checkinOne(a, "u1", false)
 			if got := calls.Load(); got != c.want {
 				t.Fatalf("daily-checkin 调用 %d 次，want %d", got, c.want)
 			}

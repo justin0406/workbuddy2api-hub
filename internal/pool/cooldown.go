@@ -81,6 +81,46 @@ func (p *Pool) CheckinDoneToday(uid string) bool {
 	return e.lastCheckinDay == cst.Day(time.Now())
 }
 
+// NoteCheckinBlocked 记录签到安全风控熔断锁定（自动任务跳过至 until，手动签到不读此闸）。
+func (p *Pool) NoteCheckinBlocked(uid string, until time.Time, reason string) {
+	if until.IsZero() {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e, ok := p.byUID[uid]; ok {
+		if !e.checkinBlockedUntil.Equal(until) || e.checkinBlockedReason != reason {
+			e.checkinBlockedUntil = until
+			e.checkinBlockedReason = reason
+			p.dirty.Store(true)
+		}
+	}
+}
+
+// CheckinBlockedUntil 返回账号当前仍生效的签到风控锁定截止时刻与原因；未锁定或已过期返回零值。
+func (p *Pool) CheckinBlockedUntil(uid string) (time.Time, string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byUID[uid]
+	if !ok || e.checkinBlockedUntil.IsZero() || !e.checkinBlockedUntil.After(time.Now()) {
+		return time.Time{}, ""
+	}
+	return e.checkinBlockedUntil, e.checkinBlockedReason
+}
+
+// ClearCheckinBlocked 签到成功（含上游显示今日已签）后清除安全风控锁定。
+func (p *Pool) ClearCheckinBlocked(uid string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e, ok := p.byUID[uid]; ok {
+		if !e.checkinBlockedUntil.IsZero() || e.checkinBlockedReason != "" {
+			e.checkinBlockedUntil = time.Time{}
+			e.checkinBlockedReason = ""
+			p.dirty.Store(true)
+		}
+	}
+}
+
 // CreditsSnapshot 一次余额查询的完整结果（含按日到期批次）。
 // 调度器/面板把 upstream.UserResourceSnapshot 的输出转换成本结构后写入池。
 type CreditsSnapshot struct {

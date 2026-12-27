@@ -192,6 +192,10 @@ func isTransientBillingErr(err error) bool {
 	if err == nil {
 		return false
 	}
+	// 安全风控拦截不是瞬时抖动：即使包在 500/503 + code 10000 里也绝不瞬时重试。
+	if IsCheckinSecurityBlocked(err) {
+		return false
+	}
 	if isBillingProcessingErr(err) {
 		return true
 	}

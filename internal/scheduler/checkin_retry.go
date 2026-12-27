@@ -39,6 +39,15 @@ var checkinRetryMinGap = 2 * time.Second
 // 调用方不该排补签（重试不会有不同结果），也不该落 taskhist（该包只记真实尝试）。
 var errCheckinActivityClosed = errors.New("签到活动已结束")
 
+// errCheckinSecurityBlocked 账号处于签到安全风控当日熔断窗口：未发起写请求，不排补签。
+var errCheckinSecurityBlocked = errors.New("签到安全风控当日锁定中")
+
+// nextCSTMidnight 下一个北京时间 00:00（UTC+8，与宿主时区无关）。
+func nextCSTMidnight(now time.Time) time.Time {
+	t := now.In(cst.Loc)
+	return time.Date(t.Year(), t.Month(), t.Day()+1, 0, 0, 0, 0, cst.Loc)
+}
+
 // checkinActivityClosed 报告上游签到活动是否「可证明已经结束」：active=false 且
 // end_time 能解析成时刻并早于 now。只认这种确定性证据，其余一律 fail-open：
 //   - end_time 为空（老上游 / 活动未配置）：分不清「没开」还是「字段缺失」，照常签到；
@@ -73,8 +82,16 @@ func checkinActivityClosed(act upstream.CheckinActivity, now time.Time) bool {
 //
 // 抽出来是为了让「排程主循环」与「延后补签」共用同一份判据——两处各写一遍必然漂移，
 // 而漂移的表现就是补签把幂等拒绝当成失败、或者把真失败当成已签。
-func (s *Scheduler) checkinOne(a *auth.Auth, uid string) (bool, error) {
+func (s *Scheduler) checkinOne(a *auth.Auth, uid string, manual bool) (bool, error) {
 	label := logfmt.Label(uid, a.Nickname)
+	// 安全风控当日熔断只拦自动任务（排程与延后补签）；手动触发显式重试不受此闸限制。
+	if !manual {
+		if until, reason := s.cfg.Pool.CheckinBlockedUntil(uid); !until.IsZero() {
+			log.Printf("INFO: checkin %s: 安全风控锁定中（至 %s CST，%s），本轮自动签到跳过",
+				label, until.In(cst.Loc).Format("01-02 15:04"), reason)
+			return false, errCheckinSecurityBlocked
+		}
+	}
 	// 先查活动状态（只读）：本机 checkin_done 只记录我们自己发起的签到，用户从手机 /
 	// 官方客户端签过就看不到；上游 today_checked_in 才是权威事实。已签则直接记账跳过
 	// （省掉 21:00 那一轮注定被幂等拒绝的写调用），顺带把连登与活动截止落进日志；
@@ -88,6 +105,7 @@ func (s *Scheduler) checkinOne(a *auth.Auth, uid string) (bool, error) {
 	}
 	if actErr == nil && act.TodayCheckedIn {
 		s.cfg.Pool.NoteCheckinDone(uid)
+		s.cfg.Pool.ClearCheckinBlocked(uid)
 		log.Printf("checkin %s: 上游显示今天已签到（连登 %d 天，活动至 %s）", label, act.StreakDays, act.EndTime)
 		// 这是「事实查询」得到的既成状态，不是本次发起的写操作：用 RecordOnce
 		// 保证同一天多轮巡检只留一行，否则 9:00/21:00 各刷一条同样的记录。
@@ -111,6 +129,7 @@ func (s *Scheduler) checkinOne(a *auth.Auth, uid string) (bool, error) {
 		// "今天已签到"是幂等成功（上游对重复签到返回 code!=0），不再当失败打 error 行。
 		if upstream.IsAlreadyCheckin(err) {
 			s.cfg.Pool.NoteCheckinDone(uid)
+			s.cfg.Pool.ClearCheckinBlocked(uid)
 			log.Printf("checkin %s: 今天已签到（幂等）", label)
 			_ = s.cfg.Tasks.RecordOnce(taskhist.Entry{
 				UID: uid, Nickname: a.Nickname, Realm: a.Realm(), Task: taskhist.TaskCheckin,
@@ -119,12 +138,33 @@ func (s *Scheduler) checkinOne(a *auth.Auth, uid string) (bool, error) {
 			})
 			return true, nil
 		}
+		if upstream.IsCheckinSecurityBlocked(err) {
+			until := nextCSTMidnight(cst.Now())
+			reason := "签到触发上游安全风控拦截（当日自动任务熔断）"
+			s.cfg.Pool.NoteCheckinBlocked(uid, until, reason)
+			trigger := taskhist.TriggerSchedule
+			if manual {
+				trigger = taskhist.TriggerManual
+			}
+			log.Printf("WARN: checkin %s: 命中安全风控拦截，当日自动签到锁定至 %s CST（手动可重试）: %v",
+				label, until.In(cst.Loc).Format("01-02 15:04"), err)
+			_ = s.cfg.Tasks.Record(taskhist.Entry{
+				UID: uid, Nickname: a.Nickname, Realm: a.Realm(), Task: taskhist.TaskCheckin,
+				Trigger: trigger, OK: false, Status: "failed",
+				Note: taskhist.SanitizeNote("安全风控拦截，当日自动签到已熔断: " + err.Error()),
+			})
+			return false, err
+		}
+		trigger := taskhist.TriggerSchedule
+		if manual {
+			trigger = taskhist.TriggerManual
+		}
 		log.Printf("WARN: checkin %s: %v", label, err)
 		// 每一次失败都记（不用 RecordOnce）：失败次数本身就是信号，
 		// 一天失败三次和失败一次是两件事。
 		_ = s.cfg.Tasks.Record(taskhist.Entry{
 			UID: uid, Nickname: a.Nickname, Realm: a.Realm(), Task: taskhist.TaskCheckin,
-			Trigger: taskhist.TriggerSchedule, OK: false, Status: "failed",
+			Trigger: trigger, OK: false, Status: "failed",
 			Note: taskhist.SanitizeNote(err.Error()),
 		})
 		return false, err
@@ -132,6 +172,7 @@ func (s *Scheduler) checkinOne(a *auth.Auth, uid string) (bool, error) {
 	// 首次签到成功此前静默——排查「签到到底跑没跑」时无迹可循（幂等行只在重复触发时
 	// 出现），成功也落一行。
 	s.cfg.Pool.NoteCheckinDone(uid)
+	s.cfg.Pool.ClearCheckinBlocked(uid)
 	log.Printf("checkin %s: 签到成功", label)
 	_ = s.cfg.Tasks.Record(taskhist.Entry{
 		UID: uid, Nickname: a.Nickname, Realm: a.Realm(), Task: taskhist.TaskCheckin,
@@ -210,12 +251,12 @@ func (s *Scheduler) checkinRetryLoop(ctx context.Context, pending []string, dela
 				return
 			}
 			called = true
-			done, err := s.checkinOne(a, uid)
+			done, err := s.checkinOne(a, uid, false)
 			switch {
 			case done:
 				log.Printf("[checkin] 补签成功 %s（第 %d 轮 / 共 %d 轮）",
 					logfmt.Label(uid, a.Nickname), round+1, len(delays))
-			case errors.Is(err, errCheckinActivityClosed):
+			case errors.Is(err, errCheckinActivityClosed), errors.Is(err, errCheckinSecurityBlocked):
 				// 截止后重试不会有不同结果；checkinOne 已经打过一行日志，这里不重复。
 				// 不放进 still：本轮队列到此结束。
 			case err != nil && upstream.IsTransientBilling(err):
