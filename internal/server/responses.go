@@ -2339,15 +2339,17 @@ type responsesState struct {
 // storedResponse 一条 Responses 档案。response 是回给客户端的成品对象（GET 原样
 // 返回）；input 是本轮入站 input 的 delta，链式回放按 prevID 串起来。
 type storedResponse struct {
-	id       string
-	prevID   string
-	model    string
-	input    []any
-	response map[string]any
-	status   string
-	cancel   func()
-	expires  time.Time
-	size     int
+	id        string
+	prevID    string
+	model     string
+	input     []any
+	inputSize int    // input 的序列化字节数（begin 时锁外算一次并缓存，complete 不再重算）
+	response  map[string]any
+	raw       []byte // 成品对象的 JSON（complete/cancel 锁外 Marshal 一次；body() 直出，锁内零 Marshal）
+	status    string
+	cancel    func()
+	expires   time.Time
+	size      int
 }
 
 type responsesStore struct {
@@ -2356,8 +2358,13 @@ type responsesStore struct {
 	bytes      int
 	maxEntries int
 	maxBytes   int
+	lastGC     time.Time // gcLocked 节流（全表扫描不随 begin/body 每次都做）
 	now        func() time.Time
 }
+
+// responsesStoreGCInterval 过期档案清理的最小间隔：档案 TTL 24h、上限 512 条，
+// 每次 begin/body/history 都全表扫一遍纯属浪费；每分钟顺带清一次足够。
+const responsesStoreGCInterval = time.Minute
 
 func newResponsesStore() *responsesStore { return newResponsesStoreSized(0) }
 
@@ -2532,21 +2539,23 @@ func writeResponsesStateError(w http.ResponseWriter, err error) {
 // 没有 GET/cancel/回放）。上限在登记时就判：等到 complete 才判，这条会先占着内存和
 // GET 名额，evictLocked 还得为它挤掉别人的档案。
 func (s *responsesStore) begin(rec *storedResponse) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.gcLocked()
+	// 整份 input 的序列化体积（最大 4MiB 级 Marshal）在锁外算：不和全表请求争全局锁。
 	size := jsonSize(rec.input)
 	if size > responsesStoredMaxBytes {
 		log.Printf("WARN: [responses] 在途档案 %dB 超过单条上限 %dB，不登记（id=%s）→ previous_response_id 会 404",
 			size, responsesStoredMaxBytes, rec.id)
 		return false
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.gcLocked()
 	if old, ok := s.byID[rec.id]; ok {
 		delete(s.byID, rec.id)
 		s.bytes -= old.size
 	}
 	rec.status = "in_progress"
 	rec.expires = s.now().Add(responsesStoreTTL)
+	rec.inputSize = size
 	rec.size = size
 	s.byID[rec.id] = rec
 	s.bytes += rec.size
@@ -2557,13 +2566,19 @@ func (s *responsesStore) begin(rec *storedResponse) bool {
 // complete 落成品对象；已被 cancel 抢先置为 cancelled 时保留取消结果（取消先手赢，
 // 不能把用户已经取消的响应事后改写成 completed）。
 func (s *responsesStore) complete(id string, response map[string]any, status string) {
+	// 成品对象的整树 Marshal 在锁外做一次并缓存 raw：body()/GET 不再每次进锁重 Marshal。
+	raw, err := json.Marshal(response)
+	respSize := 0
+	if err == nil {
+		respSize = len(raw)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rec, ok := s.byID[id]
 	if !ok || rec.status == "cancelled" {
 		return
 	}
-	size := jsonSize(rec.input) + jsonSize(response)
+	size := rec.inputSize + respSize
 	if size > responsesStoredMaxBytes {
 		delete(s.byID, id)
 		s.bytes -= rec.size
@@ -2572,7 +2587,7 @@ func (s *responsesStore) complete(id string, response map[string]any, status str
 		return
 	}
 	s.bytes += size - rec.size
-	rec.response, rec.status, rec.size = response, status, size
+	rec.response, rec.raw, rec.status, rec.size = response, raw, status, size
 	rec.cancel = nil
 	rec.expires = s.now().Add(responsesStoreTTL)
 	s.evictLocked()
@@ -2599,6 +2614,7 @@ func (s *responsesStore) isCancelled(id string) bool {
 }
 
 // body 返回成品对象的 JSON；在途/缺失/超限被拒的一律 miss（调用方回 404）。
+// 返回的是档案内缓存的只读切片（complete 时已锁外序列化）：调用方不得修改。
 func (s *responsesStore) body(id string) ([]byte, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2606,6 +2622,9 @@ func (s *responsesStore) body(id string) ([]byte, bool) {
 	rec, ok := s.byID[id]
 	if !ok || rec.response == nil {
 		return nil, false
+	}
+	if rec.raw != nil {
+		return rec.raw, true
 	}
 	raw, err := json.Marshal(rec.response)
 	if err != nil {
@@ -2657,6 +2676,10 @@ func (s *responsesStore) cancel(id string) (response map[string]any, status stri
 		rec.response["status"] = "cancelled"
 	}
 	markItemsCancelled(rec.response)
+	// 取消合成的终态对象很小；顺手刷新 raw（GET 与 body() 读到的缓存一致）。
+	if raw, err := json.Marshal(rec.response); err == nil {
+		rec.raw = raw
+	}
 	response = rec.response
 	s.mu.Unlock()
 	if fn != nil {
@@ -2747,8 +2770,13 @@ func (s *responsesStore) inputItems(id string) ([]any, bool) {
 }
 
 // gcLocked 清掉过期档案（惰性：读路径顺带做，没有后台 goroutine）。
+// 全表扫描按 responsesStoreGCInterval 节流（lastGC），不再每次 begin/body/history 都扫。
 func (s *responsesStore) gcLocked() {
 	now := s.now()
+	if !s.lastGC.IsZero() && now.Sub(s.lastGC) < responsesStoreGCInterval {
+		return
+	}
+	s.lastGC = now
 	for id, rec := range s.byID {
 		if now.After(rec.expires) {
 			delete(s.byID, id)
