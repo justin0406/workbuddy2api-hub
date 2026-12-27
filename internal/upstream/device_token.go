@@ -19,21 +19,47 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/justin0406/workbuddy2api-hub/internal/auth"
 )
 
 var (
-	errDeviceTokenTooLarge = errors.New("device token too large (max 4096 bytes)")
+	errDeviceTokenTooLarge = errors.New("device token too large (exceeds device_token_max_len)")
 	errDeviceTokenInvalid  = errors.New("device token must be single-line visible ASCII")
 )
 
 // deviceTokenFileTTL 外部文件热读缓存：社区口径 5 秒（供给器 3–4 分钟刷新一次）。
 const deviceTokenFileTTL = 5 * time.Second
 
-// DeviceTokenMaxLen 令牌最大字节数。真机 v3 令牌实测 1.2–1.3KB，取社区口径 4KB 上限。
-const DeviceTokenMaxLen = 4096
+// DeviceTokenMaxLen 默认令牌最大字节数（64 KiB）。真机 5.13.x v3 令牌随软件清单体量
+// 变化：干净机器约 1.2KB，软件多的机器实测 22–38KB（issue #441）；旧 4KB 上限会误拒。
+const DeviceTokenMaxLen = 65536
+
+// deviceTokenMaxLenRuntime 运行时生效的上限（原子读写，避免配置热更新与请求/推送
+// 路径并发读写产生数据竞争；上游 PR #449 直接改包级 var 在 -race 下不安全）。
+var deviceTokenMaxLenRuntime atomic.Int64
+
+// DeviceTokenLimit 返回当前生效的令牌长度上限（字节）。
+func DeviceTokenLimit() int {
+	if n := deviceTokenMaxLenRuntime.Load(); n > 0 {
+		return int(n)
+	}
+	return DeviceTokenMaxLen
+}
+
+// SetDeviceTokenMaxLen 设置令牌长度上限（0 或负值恢复内置默认 64 KiB），并清空
+// 文件热读缓存——避免此前按较小上限缓存的「读不到/超长空结果」继续生效。
+func (c *Client) SetDeviceTokenMaxLen(n int) {
+	if n <= 0 {
+		n = DeviceTokenMaxLen
+	}
+	old := deviceTokenMaxLenRuntime.Swap(int64(n))
+	if old != int64(n) {
+		invalidateDeviceTokenFileCache()
+	}
+}
 
 const (
 	deviceTokenStaleAfter    = 5 * time.Minute
@@ -64,7 +90,7 @@ func readDeviceTokenFile(path string) string {
 	if e, ok := dtFileCache.entries[path]; ok && now.Sub(e.readAt) < deviceTokenFileTTL {
 		return e.token
 	}
-	tok, err := readTrimmedFile(path, DeviceTokenMaxLen)
+	tok, err := readTrimmedFile(path, DeviceTokenLimit())
 	if err != nil {
 		tok = ""
 	}
@@ -110,7 +136,7 @@ func ValidDeviceToken(tok string) bool {
 // cleanDeviceToken 归一化并校验令牌文本（trim 首尾空白后判长度与可见 ASCII）。
 func cleanDeviceToken(raw string) (string, error) {
 	tok := strings.TrimSpace(raw)
-	if len(tok) > DeviceTokenMaxLen {
+	if len(tok) > DeviceTokenLimit() {
 		return "", errDeviceTokenTooLarge
 	}
 	if !ValidDeviceToken(tok) {

@@ -65,6 +65,9 @@ export const CFG_MAP = {
   timeout_seconds: ['upstream', 'timeout_seconds'], header_timeout_seconds: ['upstream', 'header_timeout_seconds'],
   idle_timeout_seconds: ['upstream', 'idle_timeout_seconds'], user_agent: ['upstream', 'user_agent'],
   max_conns_per_origin: ['upstream', 'max_conns_per_origin'],
+  device_token_max_len: ['upstream', 'device_token_max_len'],
+  device_token_file: ['upstream', 'device_token_file'], device_token_intl: ['upstream', 'device_token_intl'],
+  device_token_sdk_dir: ['upstream', 'device_token_sdk_dir'], device_token_node: ['upstream', 'device_token_node'],
   prompt_mode: ['prompt', 'mode'], prompt_file: ['prompt', 'file'],
   keep_recent_rounds: ['prompt', 'keep_recent_rounds'],
   sanitize_blacklist_fingerprints: ['features', 'sanitize_blacklist_fingerprints'],
@@ -103,7 +106,7 @@ export const CFG_MAP = {
  *
  * update_proxy / update_mirror 也是覆盖型（后端空串 = 直连/不设代理，issue #399）。
  */
-export const CLEARABLE_CFG = new Set(['user_agent', 'prompt_file', 'cn_chat_base', 'cn_billing_base', 'global_chat_base', 'global_billing_base', 'models_bare_realm', 'update_proxy', 'update_mirror']);
+export const CLEARABLE_CFG = new Set(['user_agent', 'prompt_file', 'cn_chat_base', 'cn_billing_base', 'global_chat_base', 'global_billing_base', 'models_bare_realm', 'update_proxy', 'update_mirror', 'device_token_file', 'device_token_sdk_dir', 'device_token_node']);
 
 export function dig(obj, path) { return path.reduce((o, k) => (o == null ? undefined : o[k]), obj); }
 export function put(obj, path, val) {

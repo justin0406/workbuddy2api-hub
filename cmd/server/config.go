@@ -387,6 +387,10 @@ type Config struct {
 		// DeviceTokenNode 运行 SDK 用的可执行文件（WorkBuddy-app.exe / node / node.exe；
 		// 空 = PATH 里的 node）。非 Windows 上指向 .exe 时自动经 wine64/wine 执行。
 		DeviceTokenNode string `json:"device_token_node"`
+		// DeviceTokenMaxLen 设备令牌长度上限（字节）；0/未设 = 内置默认 64KiB（65536）。
+		// 真机 5.13.x 令牌实测可达 22–38KB（随软件清单增长，issue #441）；可经本配置或
+		// env WB2A_DEVICE_TOKEN_MAX_LEN 调整。仅校验门槛，不预分配内存。
+		DeviceTokenMaxLen int `json:"device_token_max_len"`
 		// PassthroughIP 是否透传客户端 IP 给上游（默认 false，反代安全边界）。
 		PassthroughIP bool `json:"passthrough_ip"`
 		// HTTPDNSURL 本地 DNS 解析失败时的 HTTPDNS 兜底查询地址，{host} 为占位符；
@@ -1327,6 +1331,11 @@ func applyEnv(c *Config) {
 	if v := os.Getenv("WB2A_DEVICE_TOKEN_NODE"); v != "" {
 		c.Upstream.DeviceTokenNode = v
 	}
+	if v := os.Getenv("WB2A_DEVICE_TOKEN_MAX_LEN"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			c.Upstream.DeviceTokenMaxLen = n
+		}
+	}
 	if v := os.Getenv("WB2A_DUMP_UPSTREAM"); v != "" {
 		c.Upstream.DumpDir = v
 	}
@@ -1478,6 +1487,7 @@ func (c *Config) EnvironmentManagedFields() []string {
 		{"WB2A_CLIENT_NAME", "upstream.client_name", ""}, {"WB2A_DEVICE_TOKEN", "upstream.device_token", ""},
 		{"WB2A_DEVICE_TOKEN_FILE", "upstream.device_token_file", ""}, {"WB2A_DEVICE_TOKEN_INTL", "upstream.device_token_intl", "bool"},
 		{"WB2A_DEVICE_TOKEN_SDK_DIR", "upstream.device_token_sdk_dir", ""}, {"WB2A_DEVICE_TOKEN_NODE", "upstream.device_token_node", ""},
+		{"WB2A_DEVICE_TOKEN_MAX_LEN", "upstream.device_token_max_len", "int"},
 		{"WB2A_PASSTHROUGH_IP", "upstream.passthrough_ip", "bool"},
 		{"WB2A_SANITIZE_FINGERPRINTS", "features.sanitize_blacklist_fingerprints", "bool"},
 		{"WB2A_SANITIZE_BRAND_SCOPE", "features.sanitize_brand_scope", ""},

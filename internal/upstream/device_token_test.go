@@ -143,6 +143,10 @@ func TestDeviceTokenFromConfigOrFile_Overrides(t *testing.T) {
 
 // TestDeviceTokenFileTooLarge 文件超过 4KB 上限时忽略不注入。
 func TestDeviceTokenFileTooLarge(t *testing.T) {
+	c := &Client{}
+	prev := DeviceTokenLimit()
+	c.SetDeviceTokenMaxLen(4096)
+	t.Cleanup(func() { c.SetDeviceTokenMaxLen(prev) })
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "device_token")
 	if err := os.WriteFile(fp, []byte(strings.Repeat("x", 5000)), 0o600); err != nil {
@@ -151,7 +155,7 @@ func TestDeviceTokenFileTooLarge(t *testing.T) {
 	save := resetDeviceTokenFileCache(fp)
 	defer save()
 	a := &auth.Auth{AccessToken: "at", UID: "u1"}
-	c := &Client{DeviceTokenFile: fp}
+	c.DeviceTokenFile = fp
 	if tok := c.resolveDeviceToken(a); tok != "" {
 		t.Errorf("resolveDeviceToken() = %q want empty (file too large)", tok)
 	}
@@ -162,12 +166,14 @@ func TestDeviceTokenFileTooLarge(t *testing.T) {
 func TestDeviceTokenFileAcceptsRealV3Length(t *testing.T) {
 	dir := t.TempDir()
 	longTok := "v3:" + strings.Repeat("a", 1246)
+	bigTok := "v3:" + strings.Repeat("a", 30000) // #441：软件多的 Windows 5.13.x 真机约 22–38KB
 	cases := []struct {
 		name string
 		body string
 		want string
 	}{
 		{"real_length", longTok + "\n", longTok},
+		{"real_length_30k", bigTok + "\n", bigTok},
 		{"embedded_newline", "v3:abc\ndef", ""},
 		{"embedded_space", "v3:abc def", ""},
 	}
@@ -305,6 +311,9 @@ func TestPushedDeviceTokenPriorityAndTTL(t *testing.T) {
 // TestDeviceTokenStatusMasksAndValidation 状态只回脱敏前缀，不泄露完整令牌；输入校验拒绝非法值。
 func TestDeviceTokenStatusMasksAndValidation(t *testing.T) {
 	c := &Client{}
+	prev := DeviceTokenLimit()
+	c.SetDeviceTokenMaxLen(4096)
+	t.Cleanup(func() { c.SetDeviceTokenMaxLen(prev) })
 	longTok := "v3:" + strings.Repeat("a", 1246)
 	st, err := c.SetPushedDeviceToken("u1", longTok, time.Hour)
 	if err != nil {

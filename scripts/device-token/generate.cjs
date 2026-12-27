@@ -16,7 +16,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-const MAX_LEN = 4096;
+const MAX_LEN = 65536; // 与网关默认 device_token_max_len 对齐（issue #441：真机 5.13.x 令牌实测可达 22–38KB）
 
 function parseArgs(argv) {
   const out = {};

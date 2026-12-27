@@ -309,12 +309,12 @@ func loginDeviceNonce() string {
 // 取不到就返回空串（调用方据此不发该头）——伪造比缺失更容易被判成非客户端。
 // 来源：CODEBUDDY_LOGIN_DEVICE_TOKEN 环境变量，或 CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE。
 func loginDeviceToken() string {
-	if v := strings.TrimSpace(os.Getenv("CODEBUDDY_LOGIN_DEVICE_TOKEN")); upstream.ValidDeviceToken(v) && len(v) <= upstream.DeviceTokenMaxLen {
+	if v := strings.TrimSpace(os.Getenv("CODEBUDDY_LOGIN_DEVICE_TOKEN")); upstream.ValidDeviceToken(v) && len(v) <= upstream.DeviceTokenLimit() {
 		return v
 	}
 	if p := strings.TrimSpace(os.Getenv("CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE")); p != "" {
 		if b, err := os.ReadFile(p); err == nil {
-			if v := strings.TrimSpace(string(b)); upstream.ValidDeviceToken(v) && len(v) <= upstream.DeviceTokenMaxLen {
+			if v := strings.TrimSpace(string(b)); upstream.ValidDeviceToken(v) && len(v) <= upstream.DeviceTokenLimit() {
 				return v
 			}
 		}

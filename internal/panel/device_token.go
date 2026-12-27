@@ -15,6 +15,7 @@ package panel
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"time"
@@ -22,7 +23,14 @@ import (
 	"github.com/justin0406/workbuddy2api-hub/internal/upstream"
 )
 
-const deviceTokenBodyMax = 16 << 10
+// deviceTokenBodySlack 推送 JSON 信封余量（字段名、ttl_seconds 等）。
+const deviceTokenBodySlack = 8 << 10
+
+// deviceTokenBodyLimit 推送请求体上限：跟随 DeviceTokenLimit() 动态取值（令牌上限 +
+// 信封余量），不再用 16 KiB 硬编码误拒 22–38KB 真令牌（issue #441）。
+func deviceTokenBodyLimit() int {
+	return upstream.DeviceTokenLimit() + deviceTokenBodySlack
+}
 
 // deviceTokenPutBody 推送请求体（ttl_seconds 省略/0 = 不设硬过期，上限 86400）。
 type deviceTokenPutBody struct {
@@ -39,11 +47,12 @@ func (p *Panel) upstreamForDeviceToken(w http.ResponseWriter) *upstream.Client {
 	return p.cfg.Upstream
 }
 
-// decodeDeviceTokenPut 解析并校验推送请求体（上限 16 KiB；业务校验由 upstream 层做）。
+// decodeDeviceTokenPut 解析并校验推送请求体（上限 = 令牌上限 + 信封余量；业务校验由 upstream 层做）。
 func decodeDeviceTokenPut(w http.ResponseWriter, r *http.Request) (token string, ttl time.Duration, ok bool) {
-	raw, err := io.ReadAll(io.LimitReader(r.Body, deviceTokenBodyMax+1))
-	if err != nil || len(raw) > deviceTokenBodyMax {
-		writeErr(w, http.StatusBadRequest, "invalid body (max 16 KiB)")
+	lim := deviceTokenBodyLimit()
+	raw, err := io.ReadAll(io.LimitReader(r.Body, int64(lim)+1))
+	if err != nil || len(raw) > lim {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("invalid body (max %d KiB)", lim>>10))
 		return "", 0, false
 	}
 	var req deviceTokenPutBody

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/justin0406/workbuddy2api-hub/internal/loginsite"
+	"github.com/justin0406/workbuddy2api-hub/internal/upstream"
 )
 
 // TestLoginTokenHeadersDeviceToken auth/token 头：CN 带令牌；国际版默认不带，WB2A_DEVICE_TOKEN_INTL=true 才带。
@@ -24,7 +25,7 @@ func TestLoginTokenHeadersDeviceToken(t *testing.T) {
 	if got := loginTokenHeaders(intl)["X-Device-Token"]; got != "v3:tok-cn" {
 		t.Errorf("intl token header (intl=true) = %q want v3:tok-cn", got)
 	}
-	t.Setenv("CODEBUDDY_LOGIN_DEVICE_TOKEN", "v3:"+strings.Repeat("a", 5000))
+	t.Setenv("CODEBUDDY_LOGIN_DEVICE_TOKEN", "v3:"+strings.Repeat("a", upstream.DeviceTokenLimit()+1))
 	if got := loginTokenHeaders(cn)["X-Device-Token"]; got != "" {
 		t.Errorf("oversized token should be ignored, got len=%d", len(got))
 	}

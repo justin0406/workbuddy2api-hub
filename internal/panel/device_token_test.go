@@ -62,7 +62,7 @@ func TestDeviceTokenPushAPI(t *testing.T) {
 		t.Errorf("ttl too large: code=%d want 400", code)
 	}
 	if code, _ := do(http.MethodPut, "/panel/api/device_token", strings.Repeat("x", 20<<10), true); code != http.StatusBadRequest {
-		t.Errorf("oversized body: code=%d want 400", code)
+		t.Errorf("malformed (non-JSON) body: code=%d want 400", code)
 	}
 	if code, _ := do(http.MethodPost, "/panel/api/device_token/refresh", "", true); code != http.StatusOK {
 		t.Errorf("refresh: code=%d", code)
@@ -72,6 +72,44 @@ func TestDeviceTokenPushAPI(t *testing.T) {
 	}
 	if _, st := do(http.MethodDelete, "/panel/api/device_token?all=1", "", true); st["pushed_accounts"] != float64(0) {
 		t.Errorf("delete all: st=%v", st)
+	}
+}
+
+// TestDeviceTokenPushLargeToken issue #441：22–38KB 真令牌推送必须过 HTTP body 上限
+// （body 上限跟随 DeviceTokenLimit + 信封余量，不再硬编码 16 KiB）。
+func TestDeviceTokenPushLargeToken(t *testing.T) {
+	up := &upstream.Client{}
+	p := New(Config{Upstream: up, Pool: pool.New(""), APIKey: "test-key"})
+	do := func(method, path, body string) (int, map[string]any) {
+		t.Helper()
+		req := newLoopbackRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer test-key")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, req)
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec.Code, out
+	}
+
+	tok := "v3:" + strings.Repeat("a", 30000)
+	body := `{"token":"` + tok + `"}`
+	if code, st := do(http.MethodPut, "/panel/api/device_token", body); code != http.StatusOK {
+		t.Fatalf("push 30KB global: code=%d st=%v", code, st)
+	}
+	if code, st := do(http.MethodPut, "/panel/api/accounts/u-big/device_token", body); code != http.StatusOK {
+		t.Fatalf("push 30KB per-account: code=%d st=%v", code, st)
+	}
+	if _, st := do(http.MethodGet, "/panel/api/device_token", ""); st["token_len"] != float64(len(tok)) {
+		t.Errorf("status token_len=%v want %d", st["token_len"], len(tok))
+	}
+
+	tokHuge := "v3:" + strings.Repeat("a", 80000)
+	if code, st := do(http.MethodPut, "/panel/api/device_token", `{"token":"`+tokHuge+`"}`); code != http.StatusBadRequest {
+		t.Errorf("push 80KB token: code=%d want 400 st=%v", code, st)
+	}
+	if _, st := do(http.MethodDelete, "/panel/api/device_token?all=1", ""); st["pushed_accounts"] != float64(0) {
+		t.Errorf("cleanup: st=%v", st)
 	}
 }
 
