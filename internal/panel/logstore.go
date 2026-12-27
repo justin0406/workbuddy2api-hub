@@ -39,9 +39,10 @@ import (
 )
 
 const (
-	// logStoreDefaultDays / logStoreDefaultMaxMB 配置缺省（与 reqlog 的默认量级对齐）。
+	// logStoreDefaultDays / logStoreDefaultMaxMB 配置缺省（与 config.example.json 对齐）。
+	// maxMB 是目录内全部日志文件的总量上限（跨文件最旧优先淘汰）。
 	logStoreDefaultDays  = 7
-	logStoreDefaultMaxMB = 50
+	logStoreDefaultMaxMB = 20
 	// logStoreBackfillMax 回填上限（条）。环路只有 500/频道，回填更多也留不住。
 	logStoreBackfillMax = 3000
 
@@ -67,7 +68,7 @@ type LogStore struct {
 }
 
 // NewLogStore 创建存储并做一次保留期清理。dir 为空或建目录失败时返回 nil
-// （调用方据此退回纯内存行为）。retentionDays<=0 回退 7，maxMB<=0 回退 50。
+// （调用方据此退回纯内存行为）。retentionDays<=0 回退 7，maxMB<=0 回退 20。
 func NewLogStore(dir string, retentionDays, maxMB int) *LogStore {
 	if strings.TrimSpace(dir) == "" {
 		return nil
