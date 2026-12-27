@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -80,5 +81,16 @@ const flush = async () => { for(let i=0;i<10;i++) await Promise.resolve(); };
 	}
 	if out, err := exec.Command(node, path, panelJSBundlePath(t)).CombinedOutput(); err != nil {
 		t.Fatalf("background task UI: %v\n%s", err, out)
+	}
+}
+
+// 任务中心轮询走 summary（后端只回最近 3 条 results），不再每 5s 拉全量历史结果。
+func TestAppJSTaskJobsUsesSummary(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("js", "tasks.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "api('tasks/jobs?summary=1')") {
+		t.Error("任务中心 loadTaskJobs 未改走 tasks/jobs?summary=1")
 	}
 }

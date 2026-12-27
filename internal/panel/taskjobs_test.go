@@ -414,3 +414,97 @@ func TestCloneTaskJobCopiesNonEmptyResults(t *testing.T) {
 		t.Fatalf("clone shares result map with original: %#v", original.Results[0])
 	}
 }
+
+// TestTaskJobsPersistenceDebounced 锁外防抖落盘：一轮 50 个事件只触发 1–2 次写盘，
+// 且最终文件包含全部结果（不因合并丢状态）。
+func TestTaskJobsPersistenceDebounced(t *testing.T) {
+	p, _, path := newTaskJobTestPanel(t, "task-job-debounce", "cn", nil)
+	m := p.getTaskJobManager()
+	if m == nil {
+		t.Fatal("task job manager not started")
+	}
+	m.mu.Lock()
+	m.persistDelay = 40 * time.Millisecond
+	now := time.Now().UTC()
+	m.jobs["task-job-debounce"] = TaskJob{
+		ID: "debounce-job", UID: "task-job-debounce", Nickname: "n", Realm: "cn", Trigger: "manual",
+		Status: "running", StartedAt: now, UpdatedAt: now, Total: 50, Results: []map[string]any{},
+	}
+	m.mu.Unlock()
+	for i := 0; i < 50; i++ {
+		code := fmt.Sprintf("task_%02d", i)
+		m.observe("task-job-debounce", "debounce-job", autoTaskRunEvent{
+			Kind: "result", TaskCode: code,
+			Result: map[string]any{"task_code": code, "status": "done", "title": code},
+		})
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		m.mu.Lock()
+		writes := m.writeCount
+		m.mu.Unlock()
+		if writes > 0 {
+			// 等防抖窗口结束（若还有尾部落盘）再校验收敛。
+			time.Sleep(150 * time.Millisecond)
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	m.mu.Lock()
+	writes := m.writeCount
+	m.mu.Unlock()
+	if writes < 1 || writes > 2 {
+		t.Fatalf("50 个事件落盘次数 = %d，期望 1–2 次（防抖合并）", writes)
+	}
+	saved, err := readTaskJobs(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, ok := saved["task-job-debounce"]
+	if !ok || len(job.Results) != 50 {
+		t.Fatalf("落盘结果 = %d 条（ok=%v），期望 50 条全部保留", len(job.Results), ok)
+	}
+}
+
+// TestTaskJobsSummaryTrimsResults tasks/jobs?summary=1 每个作业只回最近 3 条结果，
+// 完整列表（无 summary）保持全部结果；单号详情走 tasks/job。
+func TestTaskJobsSummaryTrimsResults(t *testing.T) {
+	p, _, _ := newTaskJobTestPanel(t, "task-job-summary", "cn", nil)
+	m := p.getTaskJobManager()
+	now := time.Now().UTC()
+	results := make([]map[string]any, 0, 6)
+	for i := 0; i < 6; i++ {
+		results = append(results, map[string]any{"task_code": fmt.Sprintf("c%d", i), "status": "done"})
+	}
+	m.mu.Lock()
+	m.jobs["task-job-summary"] = TaskJob{
+		ID: "summary-job", UID: "task-job-summary", Nickname: "n", Realm: "cn", Trigger: "manual",
+		Status: "finished", StartedAt: now, UpdatedAt: now, Total: 6, Completed: 6, Results: results,
+	}
+	m.mu.Unlock()
+
+	fetch := func(query string) []TaskJob {
+		w := httptest.NewRecorder()
+		r := newLoopbackRequest(http.MethodGet, "/panel/api/tasks/jobs"+query, nil)
+		p.taskJobsHandler(w, r)
+		var resp struct {
+			OK   bool      `json:"ok"`
+			Jobs []TaskJob `json:"jobs"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		return resp.Jobs
+	}
+	full := fetch("")
+	if len(full) != 1 || len(full[0].Results) != 6 {
+		t.Fatalf("全量列表 results=%d，期望 6", len(full[0].Results))
+	}
+	sum := fetch("?summary=1")
+	if len(sum) != 1 || len(sum[0].Results) != taskJobSummaryResults {
+		t.Fatalf("summary results=%d，期望 %d", len(sum[0].Results), taskJobSummaryResults)
+	}
+	if got := sum[0].Results[0]["task_code"]; got != "c3" {
+		t.Fatalf("summary 应保留最近 3 条（从 c3 起），实际首条 %v", got)
+	}
+}
