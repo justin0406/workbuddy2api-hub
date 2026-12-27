@@ -1096,11 +1096,13 @@ func (p *Panel) requestMetrics(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotImplemented, "request logger not available")
 		return
 	}
-	snap := p.cfg.RequestLog.Snapshot()
-	// 显式 "0"/"false" 才跳过；缺省保持原行为（recent 在），避免破坏既有调用方。
+	// WB-21：显式 "0"/"false" 才跳过 recent——直接按需拷贝（limit=0 不拷贝环内事件）；
+	// 缺省保持原行为（recent 全量），避免破坏既有调用方。
+	limit := -1
 	if v := r.URL.Query().Get("recent"); v == "0" || strings.EqualFold(v, "false") {
-		snap.Recent = nil
+		limit = 0
 	}
+	snap := p.cfg.RequestLog.SnapshotLimit(limit)
 	writeJSON(w, http.StatusOK, snap)
 }
 

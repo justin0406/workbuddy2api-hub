@@ -269,13 +269,30 @@ func (r *Recorder) Record(e Event) {
 
 // Snapshot 返回进程内指标和归档状态。
 func (r *Recorder) Snapshot() Snapshot {
+	return r.SnapshotLimit(-1)
+}
+
+// SnapshotLimit 按需拷贝最近事件（WB-21）：
+//   - limit < 0：拷贝全部（与 Snapshot 等价，未写满时返回非 nil 空切片保持 JSON [] 口径）；
+//   - limit == 0：不拷贝 Recent（nil，面板 ?recent=0 路径免掉 100 条拷贝）；
+//   - limit > 0：只拷贝最新 limit 条（超过环形容量按容量截断）。
+func (r *Recorder) SnapshotLimit(limit int) Snapshot {
 	if r == nil {
 		return Snapshot{}
 	}
 	r.mu.Lock()
 	// 最新在前（与旧的 prepend 语义一致）：从写指针往回取。
-	recent := make([]Event, r.recentCount)
-	for i := 0; i < r.recentCount; i++ {
+	count := r.recentCount
+	if limit >= 0 && limit < count {
+		count = limit
+	}
+	var recent []Event
+	if limit < 0 {
+		recent = make([]Event, count)
+	} else if count > 0 {
+		recent = make([]Event, count)
+	}
+	for i := 0; i < count; i++ {
 		recent[i] = r.recent[(r.recentNext-1-i+recentLimit)%recentLimit]
 	}
 	s := Snapshot{
