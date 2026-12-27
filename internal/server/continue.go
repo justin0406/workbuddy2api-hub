@@ -379,13 +379,14 @@ func (r *continueReader) step() {
 	}
 	line, err := r.br.ReadString('\n')
 	trimmed := strings.TrimRight(line, "\r\n")
-	switch {
-	case strings.HasPrefix(trimmed, "data: [DONE]"):
-		r.endSegment(true)
-		return
-	case strings.HasPrefix(trimmed, "data: "):
-		r.frame(strings.TrimPrefix(trimmed, "data: "))
-	case trimmed != "":
+	if payload, isData := upstream.ParseSSELine(trimmed); isData {
+		// 与 StreamHint 同口径：data: 后可选空格、[DONE] 前缀即结束。
+		if strings.HasPrefix(payload, "[DONE]") {
+			r.endSegment(true)
+			return
+		}
+		r.frame(payload)
+	} else if trimmed != "" {
 		// 注释/心跳等非 data 行原样透传。必须**补一个空行**恢复帧边界：
 		// 上游的 ": heartbeat\n" 后面跟着的是下一帧的 "data: ..."（本层吞掉了
 		// 上游的分隔空行），不补的话 Responses/Messages 适配器按 "\n\n" 切帧

@@ -1603,14 +1603,14 @@ func (w *responsesWriter) handleFrame(frame string) error {
 	if strings.HasPrefix(frame, ":") {
 		return w.emitRaw(frame + "\n\n")
 	}
-	if strings.HasPrefix(frame, "data: [DONE]") {
+	payload, ok := upstream.ParseSSELine(frame)
+	if !ok {
+		return nil
+	}
+	if strings.HasPrefix(payload, "[DONE]") {
 		w.x.sawDone = true
 		_ = w.closeOpenItems()
 		return w.emitCompleted()
-	}
-	payload, ok := strings.CutPrefix(frame, "data: ")
-	if !ok {
-		return nil
 	}
 	var obj map[string]any
 	if json.Unmarshal([]byte(payload), &obj) != nil {
@@ -2367,7 +2367,7 @@ type storedResponse struct {
 	prevID    string
 	model     string
 	input     []any
-	inputSize int    // input 的序列化字节数（begin 时锁外算一次并缓存，complete 不再重算）
+	inputSize int // input 的序列化字节数（begin 时锁外算一次并缓存，complete 不再重算）
 	response  map[string]any
 	raw       []byte // 成品对象的 JSON（complete/cancel 锁外 Marshal 一次；body() 直出，锁内零 Marshal）
 	status    string

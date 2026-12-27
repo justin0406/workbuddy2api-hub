@@ -968,12 +968,12 @@ func (w *messagesWriter) handleFrame(frame string) error {
 	if w.x.failed || w.x.done {
 		return nil
 	}
-	if strings.HasPrefix(frame, "data: [DONE]") {
-		return w.closeAndStop()
-	}
-	payload, ok := strings.CutPrefix(frame, "data: ")
+	payload, ok := upstream.ParseSSELine(frame)
 	if !ok {
 		return nil
+	}
+	if strings.HasPrefix(payload, "[DONE]") {
+		return w.closeAndStop()
 	}
 	var obj map[string]any
 	if json.Unmarshal([]byte(payload), &obj) != nil {

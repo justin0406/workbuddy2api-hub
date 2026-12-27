@@ -337,8 +337,7 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 			return nil, err
 		}
 		line = strings.TrimRight(line, "\r\n")
-		if strings.HasPrefix(line, "data: ") {
-			payload := strings.TrimPrefix(line, "data: ")
+		if payload, isData := ParseSSELine(line); isData {
 			if payload == "[DONE]" {
 				// 上游显式结束：停止读取，DONE 之后的任何数据一律忽略。
 				sawDone = true
@@ -830,6 +829,22 @@ func streamErrorPayload(code int, msg, payload string) string {
 		return payload
 	}
 	return string(raw)
+}
+
+// ParseSSELine 统一 SSE 数据行解析（WB-14）：StreamHint / Aggregate / chatStatsReader /
+// continueReader / responses / messages 共用同一口径——识别 "data:" 前缀（SSE 规范允许
+// 冒号后省略空格），剥掉**至多一个**可选前导空格（再多的空格属于 payload 本身）。
+// 非 data 行返回 ok=false。
+func ParseSSELine(line string) (payload string, ok bool) {
+	line = strings.TrimRight(line, "\r\n")
+	if !strings.HasPrefix(line, "data:") {
+		return "", false
+	}
+	payload = line[len("data:"):]
+	if strings.HasPrefix(payload, " ") {
+		payload = payload[1:]
+	}
+	return payload, true
 }
 
 // normalizeFrame 以 OpenAI 流式规范白名单重建帧：仅保留标准字段，
@@ -1493,11 +1508,7 @@ readLoop:
 		// 流尾因「零有效帧」补一个 empty upstream stream 错误——上游明明正常发了正文。
 		// 统一识别 "data:" 前缀，剥掉后**只去掉一个**可选前导空格（不得 TrimSpace：
 		// `data:  x` 的 payload 语义是 " x"，多吃掉空格就改了正文）。
-		if strings.HasPrefix(trimmed, "data:") {
-			payload := trimmed[len("data:"):]
-			if strings.HasPrefix(payload, " ") {
-				payload = payload[1:]
-			}
+		if payload, isData := ParseSSELine(trimmed); isData {
 			if strings.HasPrefix(payload, "[DONE]") {
 				// 上游显式结束：停止读取，DONE 之后的任何数据（含垃圾帧）一律不再透传。
 				// [DONE] 统一在循环结束后写出，保证恰好一个。

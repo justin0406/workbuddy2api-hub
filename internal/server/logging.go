@@ -422,11 +422,10 @@ func statsFrameOfInterest(payload string) bool {
 
 // parseSSELine 解析一行 "data: {...}"：首帧记 TTFB，含 usage 时采信精确 completion_tokens。
 func (s *chatStatsReader) parseSSELine(line string) {
-	line = strings.TrimRight(line, "\r\n")
-	if !strings.HasPrefix(line, "data: ") {
+	payload, ok := upstream.ParseSSELine(line)
+	if !ok {
 		return
 	}
-	payload := strings.TrimPrefix(line, "data: ")
 	if payload == "[DONE]" {
 		return
 	}
