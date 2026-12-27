@@ -172,6 +172,7 @@ type Panel struct {
 	reloadDeleteConfirm int
 	reloadMissing       map[string]int
 	reloadFingerprint   string
+	reloadDirSig        string // 上次成功重载/确认后的目录集合指纹（先于内容指纹比对，免读文件）
 	reloadLastAt        time.Time
 	reloadLast          ReloadResult
 
