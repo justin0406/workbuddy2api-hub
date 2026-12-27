@@ -119,6 +119,8 @@ func TestHighRiskEndpointsReconfirmPassword(t *testing.T) {
 		{http.MethodPost, "/panel/api/accounts/u1/remove"},
 		{http.MethodPost, "/panel/api/config"},
 		{http.MethodPost, "/panel/api/update/install"},
+		{http.MethodPost, "/panel/api/accounts/transfer/rollback"},
+		{http.MethodPost, "/panel/api/import/cockpit"},
 	} {
 		if got := call(ep.method, ep.path, stale); got != http.StatusForbidden {
 			t.Fatalf("%s %s 应二次校验失败回 403，得到 %d", ep.method, ep.path, got)

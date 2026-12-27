@@ -509,7 +509,7 @@ func init() {
 //     因此反代后面板不再因为「来源是 127.0.0.1」而放行（fail-closed）；
 //     逃生开关 WB2A_ALLOW_INSECURE=1 退回旧行为。
 //
-// 高危端点（导出凭证 / 移除账号 / 改配置 / 装更新）在口令模式下还要过一次
+// 高危端点（导出凭证 / 移除账号 / 改配置 / 装更新 / 导入 / 回滚）在口令模式下还要过一次
 // requirePanelPassword（不走已验证缓存，用当前信封重算 PBKDF2）。
 func (p *Panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	setSecurityHeaders(w)
@@ -574,7 +574,7 @@ func loopbackDirect(r *http.Request) bool {
 	return perr == nil && ip.IsLoopback()
 }
 
-// requirePanelPassword 高危端点的口令二次校验（导出凭证 / 移除账号 / 改配置 / 装更新）。
+// requirePanelPassword 高危端点的口令二次校验（导出凭证 / 移除账号 / 改配置 / 装更新 / 导入 / 回滚）。
 //
 // 不走已验证 token 缓存，用**当前**信封重新过一遍 PBKDF2：口令轮换后旧 Bearer 在这些
 // 端点上立刻失效。未配置口令时无口令可验，直接放行——那一模式的闸门是「只允许回环

@@ -86,6 +86,9 @@ type cockpitAccount struct {
 // overwrites, entries, limits[, backup_id]}。预览与提交共用同一份响应形状，前端按
 // entries[].index 回传 selectedIndexes。
 func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
+	if !p.requirePanelPassword(w, r) {
+		return
+	}
 	// 总 body 上限：文件总限额 4 MiB + multipart 边界/普通字段余量。
 	// 先 MaxBytesReader 再 ParseMultipartForm，避免无界内存/临时文件已被写入后才在
 	// readTransferFiles 里逐文件判限。
@@ -1392,6 +1395,9 @@ func (p *Panel) transferBackups(w http.ResponseWriter, r *http.Request) {
 // 已知边界：暂停/禁用/分组/备注还原，冷却剩余时间与熔断计数不还原（那些是时间衰减量，
 // 按「回滚那一刻」重新起算不会比原来更差）；同一批次重复回滚返回 409。
 func (p *Panel) transferRollback(w http.ResponseWriter, r *http.Request) {
+	if !p.requirePanelPassword(w, r) {
+		return
+	}
 	var req struct {
 		BackupID string `json:"backup_id"`
 	}
