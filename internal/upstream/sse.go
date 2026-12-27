@@ -1257,6 +1257,74 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 		return out
 	}
 
+	// echoModelRaw 预编码一次回显模型名（typed 快路径按 RawMessage 覆写 model）。
+	var echoModelRaw json.RawMessage
+	if o.echoModel != "" {
+		if b, err := json.Marshal(o.echoModel); err == nil {
+			echoModelRaw = b
+		}
+	}
+	// writeTypedChunk 是纯文本/推理增量帧的 typed 直通（WB-04）：解码/规范化/序列化
+	// 全部在 typed 结构上完成，输出字节与旧 map 路径一致。仅当标记修复真的命中
+	// 标记（产出 MarkupCall）时才把该帧转回 map 走既有的多帧展开逻辑。
+	writeTypedChunk := func(tf *streamFrameT, fallback string) error {
+		var mod map[int]string
+		var calls []MarkupCall
+		if repair != nil && repair.Enabled() {
+			for i, c := range *tf.Choices {
+				if c == nil || c.Delta == nil || c.Delta.Content == "" {
+					continue
+				}
+				emit, got := repair.Feed(c.Delta.Content)
+				if len(got) > 0 {
+					calls = append(calls, got...)
+				}
+				if emit != c.Delta.Content {
+					if mod == nil {
+						mod = map[int]string{}
+					}
+					mod[i] = emit
+				}
+			}
+		}
+		if len(calls) > 0 {
+			sawToolCall = true
+			obj := tf.toMap(mod)
+			out := []map[string]any{obj}
+			for _, call := range calls {
+				idx := maxToolIdx + 1 + synthIdx
+				synthIdx++
+				out = append(out, markupCallFrame(obj, idx, call))
+			}
+			for _, ch := range out {
+				if werr := writeChunk(ch, fallback); werr != nil {
+					return werr
+				}
+			}
+			return nil
+		}
+		// id 续传（与 writeChunk 同口径）：首帧非空真实 id 缓存；后续帧缺 id / 空 id
+		// / 非字符串 id 一律用缓存值。
+		idRaw := tf.ID
+		idStr := rawJSONString(tf.ID)
+		if firstID == "" {
+			if idStr != "" {
+				firstID = idStr
+			}
+		} else if idStr == "" {
+			idRaw = quoteJSONString(firstID)
+		}
+		raw, err := tf.marshalNormalized(idRaw, echoModelRaw, mod)
+		if err != nil {
+			return writeSSE(fallback)
+		}
+		norm := string(raw)
+		if !contentStarted && frameHasContent(norm) {
+			contentStarted = true
+		}
+		return writeSSE(norm)
+	}
+
 	// writeRaw 原样写出一帧（绕过 normalizeFrame）并 flush。上游 error 帧（error-passthrough）
 	// 与空流错误帧需保留 error 字段，不能被白名单剥掉，故经此写出。
 	// gateway_hint：上游 error 帧透出前按 hintFn 附加 error.gateway_hint 字段
@@ -1279,6 +1347,14 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 	// 声明与赋值分开：粘帧拆分需要递归调用本帧处理（见下方 issue #197 分支）。
 	var writeFrame func(string) (int, error)
 	writeFrame = func(payload string) (int, error) {
+		// typed 快路径（WB-04）：纯文本/推理增量帧不建 map，直接 typed 解码+序列化；
+		// 其余（error/usage/tool_calls/终态/粘帧/非 JSON）回落下面的既有 map 路径。
+		if tf, tok := decodeStreamFrameT(payload); tok && tf.fastEligible() {
+			if werr := writeTypedChunk(tf, payload); werr != nil {
+				return 0, werr
+			}
+			return 1, nil
+		}
 		var obj map[string]any
 		if json.Unmarshal([]byte(payload), &obj) != nil {
 			// 粘帧（issue #197）：上游偶发把两个 chunk 塞进同一个 data 行，形如
