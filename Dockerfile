@@ -1,5 +1,10 @@
 # syntax=docker/dockerfile:1
-FROM golang:1.26.10-alpine AS build
+# 编译阶段固定在构建机原生平台（$BUILDPLATFORM）并显式交叉编译到 $TARGETOS/$TARGETARCH：
+# 多架构构建 arm64 镜像时 Go 编译器在 amd64 上原生跑，不再走 QEMU 模拟编译。
+# 运行阶段 alpine 仍按目标平台拉取（其中 RUN apk add 需要 QEMU，无法移除 setup-qemu）。
+FROM --platform=$BUILDPLATFORM golang:1.26.10-alpine AS build
+ARG TARGETOS
+ARG TARGETARCH
 # Go module 代理：默认官方源（境外/CI 不多绕一跳）；境内或镜像环境用
 # --build-arg 覆盖，容器内直连 proxy.golang.org 在境内会长时间卡住：
 #   docker compose build --build-arg GOPROXY=https://goproxy.cn,direct
@@ -16,11 +21,12 @@ RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . .
 ARG APP_VERSION=dev
 # 一次编译全部二进制（工具进镜像，容器内可直接跑脚本）。全部 -trimpath -s -w。
+# 四个二进制都按目标 OS/架构原生交叉编译（CGO_ENABLED=0 无 C 工具链依赖）。
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.appVersion=${APP_VERSION}" -o /out/wb2api ./cmd/server \
- && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/signin_bin ./cmd/signin \
- && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/login ./cmd/login \
- && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/credit ./cmd/credit
+    CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -trimpath -ldflags="-s -w -X main.appVersion=${APP_VERSION}" -o /out/wb2api ./cmd/server \
+ && CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -trimpath -ldflags="-s -w" -o /out/signin_bin ./cmd/signin \
+ && CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -trimpath -ldflags="-s -w" -o /out/login ./cmd/login \
+ && CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -trimpath -ldflags="-s -w" -o /out/credit ./cmd/credit
 
 FROM alpine:3.20
 # python3：login.sh 的 JSON 解析 / 签到 / 落盘；bash：shell 脚本体。

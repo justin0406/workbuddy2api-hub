@@ -125,6 +125,9 @@ type continueReader struct {
 	body     []byte // 已发往上游的原始请求体（续写时在其 messages 后追加）
 	clientIP string
 	meta     upstream.ChatMeta
+	// onUpstreamCall 每次换段真正发起上游调用前回调（WB-17：handler 把它接到
+	// rot 的上游调用预算计数；跨 goroutine 调用，回调实现须并发安全）。
+	onUpstreamCall func()
 
 	cur io.ReadCloser
 	br  *bufio.Reader
@@ -258,10 +261,18 @@ func newContinueReader(ctx context.Context, up *upstream.Client, acct *auth.Auth
 	return newContinueReaderWithFloor(ctx, up, acct, body, clientIP, meta, rc, 0)
 }
 
+// setUpstreamCallHook 注册换段上游调用回调（WB-17 预算计数）；返回自身便于链式。
+func (r *continueReader) setUpstreamCallHook(fn func()) *continueReader {
+	r.onUpstreamCall = fn
+	return r
+}
+
 // newContinueReaderWithFloor 同上，另外带上「本轮生效档位对应的输出预算下限」。
 // 续写/救援段用它补 max_tokens：那些段是从原始 body 重建的，不会继承首段被抬过的额度
 // （见 upstream.MinOutputBudget 的说明，线上实测救援段只拿到客户端原本的小额度）。
 func newContinueReaderWithFloor(ctx context.Context, up *upstream.Client, acct *auth.Auth, body []byte, clientIP string, meta upstream.ChatMeta, rc io.ReadCloser, budgetFloor int64) *continueReader {
+	// 续写层跨 goroutine 发段请求：清空请求级出站 memo（非并发安全，且每段 body 不同）。
+	meta.Memo = nil
 	r := &continueReader{ctx: ctx, up: up, acct: acct, body: body, clientIP: clientIP, meta: meta, cur: rc,
 		lastClientAt: time.Now(), budgetFloor: budgetFloor}
 	if up != nil && up.IdentityRestore.Load() {
@@ -379,13 +390,14 @@ func (r *continueReader) step() {
 	}
 	line, err := r.br.ReadString('\n')
 	trimmed := strings.TrimRight(line, "\r\n")
-	switch {
-	case strings.HasPrefix(trimmed, "data: [DONE]"):
-		r.endSegment(true)
-		return
-	case strings.HasPrefix(trimmed, "data: "):
-		r.frame(strings.TrimPrefix(trimmed, "data: "))
-	case trimmed != "":
+	if payload, isData := upstream.ParseSSELine(trimmed); isData {
+		// 与 StreamHint 同口径：data: 后可选空格、[DONE] 前缀即结束。
+		if strings.HasPrefix(payload, "[DONE]") {
+			r.endSegment(true)
+			return
+		}
+		r.frame(payload)
+	} else if trimmed != "" {
 		// 注释/心跳等非 data 行原样透传。必须**补一个空行**恢复帧边界：
 		// 上游的 ": heartbeat\n" 后面跟着的是下一帧的 "data: ..."（本层吞掉了
 		// 上游的分隔空行），不补的话 Responses/Messages 适配器按 "\n\n" 切帧
@@ -781,6 +793,9 @@ func (r *continueReader) openSegmentAsync(rule int, body []byte, onOK func(io.Re
 				ps.ch <- segOpenResult{err: fmt.Errorf("open segment panic: %v", rec)}
 			}
 		}()
+		if r.onUpstreamCall != nil {
+			r.onUpstreamCall()
+		}
 		rc, status, _, err := r.up.ChatStreamContext(r.openCtx, r.acct, body, r.clientIP, r.meta, nil)
 		ps.ch <- segOpenResult{rc: rc, status: status, err: err}
 	}()

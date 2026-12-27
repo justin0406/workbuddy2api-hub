@@ -203,7 +203,7 @@ type chatStatsReader struct {
 	toolName  map[string]string
 	toolSeq   []string
 	lastToolK string
-	pend      []byte // 已读未返回的行缓存
+	pend      string // 已读未返回的行缓存（直接保存 ReadString 的字符串切片，省一次 []byte 拷贝）
 }
 
 // newChatStatsReaderSince 以 since 为 TTFB 计时起点（通常是请求进入 handler 的时刻）。
@@ -333,19 +333,107 @@ func (s *chatStatsReader) Cache() (hit, miss int, ok bool) {
 	return hit, miss, true
 }
 
+// statsFrameOfInterest 是 chatStatsReader 的单遍预筛（WB-04）：除首帧（拿 TTFB）外，
+// 统计层只关心带 "error" / 非 null "usage" / 非空 "finish_reason" / 非空 "tool_calls"
+// 的帧；99% 的纯 content/reasoning 增量帧直接跳过，不做 json.Unmarshal（每帧省
+// ~0.8µs 与 typed 解码分配）。只做存在性预筛：大小写折叠按 encoding/json 的键匹配
+// 口径，误命中只是多解析一次，不会漏判。
+func statsFrameOfInterest(payload string) bool {
+	b := []byte(payload)
+	for i := 0; i < len(b); i++ {
+		if b[i] != '"' || i+1 >= len(b) {
+			continue
+		}
+		c := b[i+1]
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		var key string
+		switch c {
+		case 'e':
+			key = "error"
+		case 'u':
+			key = "usage"
+		case 'f':
+			key = "finish_reason"
+		case 't':
+			key = "tool_calls"
+		default:
+			continue
+		}
+		end := i + 1 + len(key)
+		if end >= len(b) || b[end] != '"' {
+			continue
+		}
+		match := true
+		for j := 0; j < len(key); j++ {
+			ch := b[i+1+j]
+			if 'A' <= ch && ch <= 'Z' {
+				ch += 'a' - 'A'
+			}
+			if ch != key[j] {
+				match = false
+				break
+			}
+		}
+		if !match {
+			continue
+		}
+		if c == 'e' {
+			return true // error 帧：含 null 也按旧口径标记 sawError
+		}
+		j := end + 1
+		for j < len(b) && (b[j] == ' ' || b[j] == '\t' || b[j] == '\n' || b[j] == '\r') {
+			j++
+		}
+		if j >= len(b) || b[j] != ':' {
+			continue
+		}
+		j++
+		for j < len(b) && (b[j] == ' ' || b[j] == '\t' || b[j] == '\n' || b[j] == '\r') {
+			j++
+		}
+		if j >= len(b) {
+			continue
+		}
+		switch c {
+		case 'u':
+			if b[j] != 'n' { // "usage":null 不算关注帧
+				return true
+			}
+		case 'f':
+			if b[j] == '"' && j+1 < len(b) && b[j+1] != '"' {
+				return true // 非空字符串 finish_reason
+			}
+		case 't':
+			if b[j] == '[' {
+				k := j + 1
+				for k < len(b) && (b[k] == ' ' || b[k] == '\t' || b[k] == '\n' || b[k] == '\r') {
+					k++
+				}
+				if k < len(b) && b[k] != ']' {
+					return true // 非空数组 tool_calls
+				}
+			}
+		}
+	}
+	return false
+}
+
 // parseSSELine 解析一行 "data: {...}"：首帧记 TTFB，含 usage 时采信精确 completion_tokens。
 func (s *chatStatsReader) parseSSELine(line string) {
-	line = strings.TrimRight(line, "\r\n")
-	if !strings.HasPrefix(line, "data: ") {
+	payload, ok := upstream.ParseSSELine(line)
+	if !ok {
 		return
 	}
-	payload := strings.TrimPrefix(line, "data: ")
 	if payload == "[DONE]" {
 		return
 	}
 	if !s.seen {
 		s.seen = true
 		s.ttfb = time.Since(s.start)
+	} else if !statsFrameOfInterest(payload) {
+		return
 	}
 	var chunk struct {
 		Error json.RawMessage `json:"error"`
@@ -496,7 +584,7 @@ func (s *chatStatsReader) ErrorFramePayload() string { return s.errorPayload }
 
 // Read 返回原始数据，同时解析统计 TTFB/token。
 func (s *chatStatsReader) Read(p []byte) (int, error) {
-	if len(s.pend) > 0 {
+	if s.pend != "" {
 		n := copy(p, s.pend)
 		s.pend = s.pend[n:]
 		return n, nil
@@ -504,9 +592,10 @@ func (s *chatStatsReader) Read(p []byte) (int, error) {
 	line, err := s.br.ReadString('\n')
 	if line != "" {
 		s.parseSSELine(line)
-		s.pend = []byte(line)
-		n := copy(p, s.pend)
-		s.pend = s.pend[n:]
+		n := copy(p, line)
+		if n < len(line) {
+			s.pend = line[n:]
+		}
 		return n, nil
 	}
 	return 0, err

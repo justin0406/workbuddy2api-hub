@@ -160,6 +160,10 @@ type Recorder struct {
 	flushMu sync.Mutex
 	path    string
 	buckets map[string]*bucket // key: scope|realm|uid|model|rate
+	// byDay 按本地日历日（"2006-01-02"，无法解析日的脏桶归 ""）二级索引桶 key：
+	// flush 只遍历 dirtyShards 涉及日期的桶，不再在锁内全桶扫描 + time.Parse。
+	// 与 buckets 同受 mu 保护；Add 只追加当天索引，Rollup/load 整表重建。
+	byDay map[string]map[string]struct{}
 	// summary 是增量维护的 (时间片, realm, uid, model) 汇总，见 summary.go。
 	// 与 buckets 同受 mu 保护；Add 同步更新，Rollup/load 整表重建。
 	summary map[string]*scopeSummary
@@ -210,6 +214,7 @@ func New(path string) *Recorder {
 	r := &Recorder{
 		path:        path,
 		buckets:     make(map[string]*bucket),
+		byDay:       make(map[string]map[string]struct{}),
 		summary:     make(map[string]*scopeSummary),
 		dirtyShards: make(map[string]bool),
 		shardCutoff: shardCutoffDay(time.Now()),
@@ -350,6 +355,7 @@ func (r *Recorder) Add(now time.Time, realm, uid, model string, d Delta, ok bool
 		inc.CM = d.CacheMissTokens
 	}
 
+	day := now.Format(dayLayout)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -358,12 +364,13 @@ func (r *Recorder) Add(now time.Time, realm, uid, model string, d Delta, ok bool
 	if b == nil {
 		b = &bucket{Scope: scope, Realm: realm, UID: uid, Model: model, Rate: d.ModelRate}
 		r.buckets[key] = b
+		r.byDayAddLocked(day, key)
 		isNew = true
 	}
 	wasCredit := b.CRN > 0
 	b.merge(&inc)
 	r.addSummaryLocked(b, &inc, isNew, wasCredit)
-	r.markDirtyLocked(now.Format(dayLayout))
+	r.markDirtyLocked(day)
 	r.dirty = true
 	r.version++ // 桶内容变了：ModelIndex 缓存据此失效
 }
@@ -445,8 +452,11 @@ func (r *Recorder) Rollup(now time.Time) {
 			dst.merge(src)
 		}
 		delete(r.buckets, m.from)
+		day := m.ts.Format(dayLayout)
+		r.byDayDelLocked(day, m.from)
+		r.byDayAddLocked(day, m.to)
 		// 折叠只改「小时桶 → 同一天的日桶」，脏的日期分片就是这一天。
-		r.markDirtyLocked(m.ts.Format(dayLayout))
+		r.markDirtyLocked(day)
 		folded++
 	}
 	if folded > 0 {
@@ -471,7 +481,9 @@ func (r *Recorder) Rollup(now time.Time) {
 		}
 		if ts.Before(dayCutoff) {
 			delete(r.buckets, k)
-			r.markDirtyLocked(ts.Format(dayLayout))
+			day := ts.Format(dayLayout)
+			r.byDayDelLocked(day, k)
+			r.markDirtyLocked(day)
 			evicted++
 		}
 	}
@@ -481,8 +493,10 @@ func (r *Recorder) Rollup(now time.Time) {
 		log.Printf("[usage] 淘汰 %d 个超期日桶（保留最近 %v，现 %d 桶）", evicted, dayKeep, len(r.buckets))
 	}
 	if folded > 0 || evicted > 0 {
-		// 汇总依赖桶集合；结构变化后整表重建（Add 的增量路径不受影响）。
+		// 汇总与按日索引依赖桶集合；结构变化后整表重建（Add 的增量路径不受影响）。
+		// 重建同时兜住绕过 Add 直接改 buckets 的调用方。
 		r.rebuildSummaryLocked()
+		r.rebuildByDayLocked()
 	}
 	// 分片窗口随本地日历日滚动：跨出窗口的桶归冷存，旧分片文件待 flush 删除。
 	r.rotateShardsLocked(now)
@@ -542,6 +556,78 @@ func shardCutoffDay(now time.Time) string {
 	return now.Local().AddDate(0, 0, -(n - 1)).Format(dayLayout)
 }
 
+// byDayAddLocked 把桶 key 挂到某自然日的二级索引。调用方必须持 mu。
+func (r *Recorder) byDayAddLocked(day, key string) {
+	if r.byDay == nil {
+		r.byDay = make(map[string]map[string]struct{})
+	}
+	set := r.byDay[day]
+	if set == nil {
+		set = make(map[string]struct{})
+		r.byDay[day] = set
+	}
+	set[key] = struct{}{}
+}
+
+// byDayDelLocked 从某自然日的二级索引移除桶 key。调用方必须持 mu。
+func (r *Recorder) byDayDelLocked(day, key string) {
+	if set := r.byDay[day]; set != nil {
+		delete(set, key)
+		if len(set) == 0 {
+			delete(r.byDay, day)
+		}
+	}
+}
+
+// rebuildByDayLocked 按 buckets 全量重建按日索引（小时级 Rollup/load 调用）。
+func (r *Recorder) rebuildByDayLocked() {
+	byDay := make(map[string]map[string]struct{}, len(r.byDay))
+	for key, b := range r.buckets {
+		day, ok := bucketDay(b.Scope)
+		if !ok {
+			day = ""
+		}
+		set := byDay[day]
+		if set == nil {
+			set = make(map[string]struct{})
+			byDay[day] = set
+		}
+		set[key] = struct{}{}
+	}
+	r.byDay = byDay
+}
+
+// shardBucketsLocked 取某自然日索引下的桶快照。调用方必须持 mu。
+func (r *Recorder) shardBucketsLocked(day string) []bucket {
+	keys := r.byDay[day]
+	if len(keys) == 0 {
+		return nil
+	}
+	out := make([]bucket, 0, len(keys))
+	for key := range keys {
+		if b := r.buckets[key]; b != nil {
+			out = append(out, *b)
+		}
+	}
+	return out
+}
+
+// coldBucketsLocked 取窗口外（含无法归日的脏桶）的桶快照。调用方必须持 mu。
+func (r *Recorder) coldBucketsLocked(cutoff string) []bucket {
+	var out []bucket
+	for day, keys := range r.byDay {
+		if day != "" && day >= cutoff {
+			continue
+		}
+		for key := range keys {
+			if b := r.buckets[key]; b != nil {
+				out = append(out, *b)
+			}
+		}
+	}
+	return out
+}
+
 // markDirtyLocked 标记某个本地日历日（或无法归日）的数据需要落盘。
 func (r *Recorder) markDirtyLocked(day string) {
 	if day != "" && day >= r.shardCutoff {
@@ -567,8 +653,12 @@ func (r *Recorder) rotateShardsLocked(now time.Time) {
 		}
 	}
 	archiveDirty := r.archiveDirty
-	for _, b := range r.buckets {
-		if day, ok := bucketDay(b.Scope); ok && day >= cutoff {
+	// 用按日索引重标：不再逐桶 time.Parse 判断归属。
+	for day, keys := range r.byDay {
+		if len(keys) == 0 {
+			continue
+		}
+		if day != "" && day >= cutoff {
 			dirty[day] = true
 		} else {
 			archiveDirty = true
@@ -672,7 +762,13 @@ func (r *Recorder) load() error {
 
 	add := func(b bucket) {
 		bb := b
-		r.buckets[b.Scope+"|"+b.Realm+"|"+b.UID+"|"+b.Model+"|"+b.Rate] = &bb
+		key := b.Scope + "|" + b.Realm + "|" + b.UID + "|" + b.Model + "|" + b.Rate
+		r.buckets[key] = &bb
+		day, ok := bucketDay(b.Scope)
+		if !ok {
+			day = ""
+		}
+		r.byDayAddLocked(day, key)
 	}
 	// 同一天两个来源都在只应出现在崩溃窗口：比较 saved，取更新的那份。
 	usedShard := map[string]bool{}
@@ -706,8 +802,14 @@ func (r *Recorder) load() error {
 	//   - 窗口外、却由分片承载的日期 → 需要并入冷存；
 	//   - 窗口外还留着分片文件 → 待清理。
 	for day := range legacyByDay {
-		if !usedShard[day] && day >= r.shardCutoff {
+		if usedShard[day] {
+			continue
+		}
+		if day >= r.shardCutoff {
 			r.dirtyShards[day] = true
+		} else {
+			// 窗口外、仅由旧单文件承载的历史日桶：Save()/flush(false) 也必须写回冷存。
+			r.archiveDirty = true
 		}
 	}
 	for day := range shards {
@@ -782,19 +884,12 @@ func (r *Recorder) flush(force bool) {
 		return
 	}
 	cutoff := r.shardCutoff
-	shardData := map[string][]bucket{}
-	var archiveData []bucket
-	for _, b := range r.buckets {
-		if day, ok := bucketDay(b.Scope); ok && day >= cutoff {
-			shardData[day] = append(shardData[day], *b)
-		} else {
-			archiveData = append(archiveData, *b)
-		}
-	}
 	writeDays := map[string]bool{}
 	if full {
-		for day := range shardData {
-			writeDays[day] = true
+		for day, keys := range r.byDay {
+			if day != "" && day >= cutoff && len(keys) > 0 {
+				writeDays[day] = true
+			}
 		}
 	}
 	archiveDirty := r.archiveDirty
@@ -806,9 +901,18 @@ func (r *Recorder) flush(force bool) {
 		}
 		writeDays[day] = true
 	}
+	var archiveData []bucket
+	if full || archiveDirty {
+		archiveData = r.coldBucketsLocked(cutoff)
+	}
 	// 首次迁移或整份保存时，冷存里若有历史桶也要写（空冷存不造空文件）。
 	if full && len(archiveData) > 0 {
 		archiveDirty = true
+	}
+	// 只按写完日期遍历对应分片（非 full 时只涉及 dirtyShards 的日期）。
+	shardData := make(map[string][]bucket, len(writeDays))
+	for day := range writeDays {
+		shardData[day] = r.shardBucketsLocked(day)
 	}
 	prune := r.shardPrune
 	r.dirtyShards = make(map[string]bool)
@@ -921,8 +1025,9 @@ func (r *Recorder) noteFlushFailure(stage string, err error) {
 	r.mu.Unlock()
 }
 
-// Save 立即落盘（面板「刷新」或关闭前调用）。
-func (r *Recorder) Save() { r.flush(true) }
+// Save 立即落盘（面板「刷新」或关闭前调用）：只写脏分片与必要的冷存，
+// 不再强制重写全部分片 + 全部历史日桶；全量兜底留给 Stop() 的 flush(true)。
+func (r *Recorder) Save() { r.flush(false) }
 
 // ---------------------------------------------------------------- 聚合 ----
 

@@ -2195,11 +2195,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				delta.TokensPerSecond = tps
 			}
 		}
-		h.cfg.Pool.RecordTokenUsage(uid, delta)
-		// 延迟感知路由（20261127）：把流式首字节耗时喂给账号级 EWMA，供选号降权慢号。
-		// ttfb<=0 时 NoteLatency 内部直接返回 —— 非流式天然没有首帧观测，
+		// WB-08：用量/延迟合并为一次加锁。延迟感知路由把流式首字节耗时喂给账号级
+		// EWMA，供选号降权慢号；ttfb<=0 时内部跳过延迟项 —— 非流式天然没有首帧观测，
 		// 其"TTFB"是全部生成耗时，量纲不同不能混进同一信号。
-		h.cfg.Pool.NoteLatency(uid, ttfb.Milliseconds())
+		h.cfg.Pool.ApplyAttemptAccounting(uid, pool.AttemptAccounting{
+			RecordUsage: true,
+			Delta:       delta,
+			TTFBMs:      ttfb.Milliseconds(),
+		})
 
 		// 用量时序记录。ok 以「上游是否给了 usage」判定：空 delta 意味着这次尝试
 		// 没拿到任何 token 统计（传输错误 / >=400 / 解析失败），计为失败尝试。
@@ -2262,16 +2265,26 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 轮转前的 model 改写（auto 兜底 / 别名）先落到 body：后面的提示词改写要在
 	// 已改写的 body 上做，且它们的产物会让缓存失效——先落一次只 marshal 一遍。
 	flushBodyModel()
-	if h.cfg.PromptMode == "custom" && h.cfg.PromptText != "" {
-		body = prompt.Rewrite(body, h.cfg.PromptText)
-	} else if h.cfg.PromptMode == "append" && h.cfg.PromptText != "" {
-		body = prompt.Append(body, h.cfg.PromptText)
+	// WB-03：prompt 改写并入出站 prepareBody 的同一次 map 解析（chatMeta.PromptTransform），
+	// 这里不再整树往返一次。rescue 记忆表非空、或请求中途触发 rescue 阶梯时需要在
+	// body 字节上改写，先 materialize 提示词改写再走旧路径（顺序与旧实现一致）。
+	applyPromptBody := func(b []byte) []byte {
+		if h.cfg.PromptMode == "custom" && h.cfg.PromptText != "" {
+			b = prompt.Rewrite(b, h.cfg.PromptText)
+		} else if h.cfg.PromptMode == "append" && h.cfg.PromptText != "" {
+			b = prompt.Append(b, h.cfg.PromptText)
+		}
+		// 渠道校验兜底：上游要求 messages[0] 必须是 system（首条 user 直接 400「first message
+		// is not system prompt」，首条 developer 报 unapproved channel）——2026-10-20 真机实测
+		// 三条对照。custom/append 天然以 system 开头，passthrough 透传客户端消息时可能首条就是
+		// user，故这里统一兜一次。只补首条缺失这一种情况，其余消息逐字不动。
+		return prompt.EnsureSystemFirst(b, h.cfg.PromptText)
 	}
-	// 渠道校验兜底：上游要求 messages[0] 必须是 system（首条 user 直接 400「first message
-	// is not system prompt」，首条 developer 报 unapproved channel）——2026-10-20 真机实测
-	// 三条对照。custom/append 天然以 system 开头，passthrough 透传客户端消息时可能首条就是
-	// user，故这里统一兜一次。只补首条缺失这一种情况，其余消息逐字不动。
-	body = prompt.EnsureSystemFirst(body, h.cfg.PromptText)
+	promptDeferred := h.rescue.empty()
+	var materializePrompt func()
+	if !promptDeferred {
+		body = applyPromptBody(body)
+	}
 	// 命中记忆条目：按记录的步骤序列**原序**重放（先拆后搬 ≠ 直接搬原文，顺序不能换）。
 	if !h.rescue.empty() {
 		for _, step := range h.rescue.lookup(rescueKeyOf(), time.Now()) {
@@ -2299,6 +2312,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	//   ③ Rewrite(Degraded)：中性提示词整体替换，保证不再命中。
 	// 记忆命中的形态若也被拦，说明缓存已失效：丢弃并从头走阶梯。
 	rescueBlocked := func() bool {
+		if materializePrompt != nil {
+			materializePrompt()
+		}
 		if rescueRemembered {
 			h.rescue.forget(rescueKeyOf())
 			rescueInvalidated = true
@@ -2361,6 +2377,26 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 否则留空（injectConversationHeaders 回落轮级值，头不丢）。
 	if sessKey != "" {
 		chatMeta.RootRequestID = session.RequestIDForKey("root:" + sessKey)
+	}
+	// WB-17：请求级出站体 memo（同账号同 body 的重试/重开复用 prepareBody+gzip）。
+	chatMeta.Memo = &upstream.PreparedBodyMemo{}
+	// WB-03：未走 body 级提示词改写时，把改写钩子挂到 ChatMeta，由出站 prepareBody
+	// 在同一次 map 解析里应用（续写段与普通尝试同口径，均基于未改写的 body 派生）。
+	if promptDeferred {
+		pt := upstream.PromptTransform(func(obj map[string]any) {
+			prompt.ApplyOutboundObj(obj, h.cfg.PromptMode, h.cfg.PromptText)
+		})
+		chatMeta.PromptTransform = &pt
+		materializePrompt = func() {
+			if !promptDeferred {
+				return
+			}
+			body = applyPromptBody(body)
+			promptDeferred = false
+			chatMeta.PromptTransform = nil
+		}
+	} else {
+		materializePrompt = func() {}
 	}
 
 	tryPoolQuotaFallback := func(to string) bool {
@@ -3187,10 +3223,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 200 响应头不等于成功：首帧否决（upstream.HeadVetoError）会换号重试，那时
 		// 清零已经把本次要记的失败抹掉，反复发生就让 401 计数永远到不了禁用阈值。
 		noteSuccess := func() {
-			h.cfg.Pool.NoteSuccess(acct.UID)
-			// 11102 负缓存清命：该账号该模型实测成功，立即解除避让（不必等 TTL 到期）。
-			// BlockModelClear 按 "11102" reason 前缀识别，只清 11102 条目、不碰 6004 独立冷却。
-			h.cfg.Pool.BlockModelClear(acct.UID, curModel)
+			// WB-08：NoteSuccess + BlockModelClear 合并为一次加锁；BlockModelClear 按
+			// "11102" reason 前缀识别，只清 11102/11158 条目、不碰 6004 独立冷却。
+			h.cfg.Pool.ApplyAttemptAccounting(acct.UID, pool.AttemptAccounting{
+				Success:    true,
+				ClearModel: curModel,
+			})
 			// 粘性跟随最终成功号：本轮成功的账号成为该会话的粘性绑定（覆盖旧绑定）。
 			// 若 sticky 号失败、轮换到别的号成功，这里把会话重绑到新号，多轮对话下一跳不再随机抽。
 			// 到期硬路由绕过粘性解析期间也照常记录（不影响硬路由选号；今日桶烧完后粘性可
@@ -3213,6 +3251,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// max_tokens 补回可用值（与出站抬额度同一口径、按目录封顶，见 upstream.OutputBudgetFloor）。
 			cont := newContinueReaderWithFloor(r.Context(), h.cfg.Upstream, acct, body, clientIP, chatMeta.ForAccount(acct.UID), rc,
 				h.cfg.Upstream.OutputBudgetFloor(acct.Realm(), curModel, hopTiming.Effort))
+			cont.setUpstreamCallHook(rot.bumpUpstreamTryAsync)
 			// 立刻挂到关闭闸上：下面 StreamHint panic 时也不会漏掉这条上游 body。
 			openCont = cont
 			live := h.loadLive()
@@ -3263,6 +3302,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					st.effort, st.effortReq = hopTiming.Effort, hopTiming.RequestedEffort
 					cont = newContinueReaderWithFloor(r.Context(), h.cfg.Upstream, acct, body, clientIP, chatMeta.ForAccount(acct.UID), rc,
 						h.cfg.Upstream.OutputBudgetFloor(acct.Realm(), curModel, hopTiming.Effort))
+					cont.setUpstreamCallHook(rot.bumpUpstreamTryAsync)
 					openCont = cont // 旧的那条上面已显式 Close；关闭闸跟到新的这条
 					live := h.loadLive()
 					cont.narrationOff = live.NarrationOff
@@ -3489,9 +3529,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 			recordAttempt(acct.UID, bill, credit, hasCredit, attemptStarted, stats.TTFB())
 			// 上游把「该模型 24h 窗口已用百分比」放在末帧 usage.quota 里（#305）：
-			// 达到配置阈值就让 pool 提前停车，不必先撞一次 6004。
+			// 达到配置阈值就让 pool 提前停车，不必先撞一次 6004。WB-08：与下方成本
+			// 记账合并成一次 ApplyAttemptAccounting（同一次加锁），这里先记下字段。
+			var quotaPct int
+			var quotaReset time.Time
+			quotaOK := false
 			if _, pct, resetAt, ok := stats.Quota(); ok {
-				h.cfg.Pool.NoteModelQuota(acct.UID, curModel, pct, resetAt)
+				quotaPct, quotaReset, quotaOK = pct, resetAt, true
 			}
 			if n, ok := stats.Thinking(); ok {
 				st.think = n
@@ -3576,10 +3620,18 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				})
 			}
 			// 成本账本：末帧 usage 带 credit 与 token 总数时记录实测单价，
-			// 供下次选号把免费/便宜的号排在前面。
-			if hasCredit {
-				st.credit, st.hasCredit = credit, true
-				h.cfg.Pool.NoteModelCost(acct.UID, served, credit, total)
+			// 供下次选号把免费/便宜的号排在前面；与 quota 停车合并为一次加锁。
+			if hasCredit || quotaOK {
+				if hasCredit {
+					st.credit, st.hasCredit = credit, true
+				}
+				acc := pool.AttemptAccounting{
+					CostModel: served, HasCredit: hasCredit, Credit: credit, Tokens: total,
+				}
+				if quotaOK {
+					acc.QuotaModel, acc.QuotaPercent, acc.QuotaReset = curModel, quotaPct, quotaReset
+				}
+				h.cfg.Pool.ApplyAttemptAccounting(acct.UID, acc)
 			}
 			rc.Close()
 			return
@@ -3587,10 +3639,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 伪流式：先聚合、成功后再合成 SSE。断流/空完成发生在客户端零内容阶段，
 		// 因此可以按账号轮转换号；聚合期间只写 SSE 注释帧保活。
 		var pseudoResp map[string]any
+		var pseudoQuotaPct int
+		var pseudoQuotaReset time.Time
+		pseudoQuotaOK := false
 		if peek.Stream {
 			st.status = http.StatusOK
 			cont := newContinueReaderWithFloor(r.Context(), h.cfg.Upstream, acct, body, clientIP, chatMeta.ForAccount(acct.UID), rc,
 				h.cfg.Upstream.OutputBudgetFloor(acct.Realm(), curModel, hopTiming.Effort))
+			cont.setUpstreamCallHook(rot.bumpUpstreamTryAsync)
 			live := h.loadLive()
 			cont.narrationOff = live.NarrationOff
 			cont.toolOnlyOff = live.ToolOnlyOff
@@ -3701,9 +3757,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				}
 				continue
 			}
-			// 聚合期间 stats 看到的 usage.quota / thinking 与流式路径同口径。
+			// 聚合期间 stats 看到的 usage.quota / thinking 与流式路径同口径；
+			// quota 停车与下方成本记账合并为一次加锁（WB-08）。
 			if _, pct, resetAt, ok := stats.Quota(); ok {
-				h.cfg.Pool.NoteModelQuota(acct.UID, curModel, pct, resetAt)
+				pseudoQuotaPct, pseudoQuotaReset, pseudoQuotaOK = pct, resetAt, true
 			}
 			if n, ok := stats.Thinking(); ok {
 				st.think = n
@@ -3965,10 +4022,19 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				Prompt: st.promptTokens, Hit: int64(st.cacheHit), Miss: int64(st.cacheMiss),
 			})
 		}
-		// 成本账本（非流式）：从聚合响应的 usage 取 credit 与 token 总数。
-		if hasCredit {
-			st.credit, st.hasCredit = credit, true
-			h.cfg.Pool.NoteModelCost(acct.UID, served, credit, total)
+		// 成本账本（非流式）：从聚合响应的 usage 取 credit 与 token 总数；与
+		// 伪流式的 quota 停车合并为一次加锁（WB-08）。
+		if hasCredit || pseudoQuotaOK {
+			if hasCredit {
+				st.credit, st.hasCredit = credit, true
+			}
+			acc := pool.AttemptAccounting{
+				CostModel: served, HasCredit: hasCredit, Credit: credit, Tokens: total,
+			}
+			if pseudoQuotaOK {
+				acc.QuotaModel, acc.QuotaPercent, acc.QuotaReset = curModel, pseudoQuotaPct, pseudoQuotaReset
+			}
+			h.cfg.Pool.ApplyAttemptAccounting(acct.UID, acc)
 		}
 		return
 	}

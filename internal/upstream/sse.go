@@ -337,8 +337,7 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 			return nil, err
 		}
 		line = strings.TrimRight(line, "\r\n")
-		if strings.HasPrefix(line, "data: ") {
-			payload := strings.TrimPrefix(line, "data: ")
+		if payload, isData := ParseSSELine(line); isData {
 			if payload == "[DONE]" {
 				// 上游显式结束：停止读取，DONE 之后的任何数据一律忽略。
 				sawDone = true
@@ -832,6 +831,22 @@ func streamErrorPayload(code int, msg, payload string) string {
 	return string(raw)
 }
 
+// ParseSSELine 统一 SSE 数据行解析（WB-14）：StreamHint / Aggregate / chatStatsReader /
+// continueReader / responses / messages 共用同一口径——识别 "data:" 前缀（SSE 规范允许
+// 冒号后省略空格），剥掉**至多一个**可选前导空格（再多的空格属于 payload 本身）。
+// 非 data 行返回 ok=false。
+func ParseSSELine(line string) (payload string, ok bool) {
+	line = strings.TrimRight(line, "\r\n")
+	if !strings.HasPrefix(line, "data:") {
+		return "", false
+	}
+	payload = line[len("data:"):]
+	if strings.HasPrefix(payload, " ") {
+		payload = payload[1:]
+	}
+	return payload, true
+}
+
 // normalizeFrame 以 OpenAI 流式规范白名单重建帧：仅保留标准字段，
 // 剔除上游噪声（finish_reason:"" → null、空 content/refusal、空 tool_calls 列表、
 // 空占位 function_call、顶层未知字段），空 delta 键一律省略，
@@ -1257,6 +1272,74 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 		return out
 	}
 
+	// echoModelRaw 预编码一次回显模型名（typed 快路径按 RawMessage 覆写 model）。
+	var echoModelRaw json.RawMessage
+	if o.echoModel != "" {
+		if b, err := json.Marshal(o.echoModel); err == nil {
+			echoModelRaw = b
+		}
+	}
+	// writeTypedChunk 是纯文本/推理增量帧的 typed 直通（WB-04）：解码/规范化/序列化
+	// 全部在 typed 结构上完成，输出字节与旧 map 路径一致。仅当标记修复真的命中
+	// 标记（产出 MarkupCall）时才把该帧转回 map 走既有的多帧展开逻辑。
+	writeTypedChunk := func(tf *streamFrameT, fallback string) error {
+		var mod map[int]string
+		var calls []MarkupCall
+		if repair != nil && repair.Enabled() {
+			for i, c := range *tf.Choices {
+				if c == nil || c.Delta == nil || c.Delta.Content == "" {
+					continue
+				}
+				emit, got := repair.Feed(c.Delta.Content)
+				if len(got) > 0 {
+					calls = append(calls, got...)
+				}
+				if emit != c.Delta.Content {
+					if mod == nil {
+						mod = map[int]string{}
+					}
+					mod[i] = emit
+				}
+			}
+		}
+		if len(calls) > 0 {
+			sawToolCall = true
+			obj := tf.toMap(mod)
+			out := []map[string]any{obj}
+			for _, call := range calls {
+				idx := maxToolIdx + 1 + synthIdx
+				synthIdx++
+				out = append(out, markupCallFrame(obj, idx, call))
+			}
+			for _, ch := range out {
+				if werr := writeChunk(ch, fallback); werr != nil {
+					return werr
+				}
+			}
+			return nil
+		}
+		// id 续传（与 writeChunk 同口径）：首帧非空真实 id 缓存；后续帧缺 id / 空 id
+		// / 非字符串 id 一律用缓存值。
+		idRaw := tf.ID
+		idStr := rawJSONString(tf.ID)
+		if firstID == "" {
+			if idStr != "" {
+				firstID = idStr
+			}
+		} else if idStr == "" {
+			idRaw = quoteJSONString(firstID)
+		}
+		raw, err := tf.marshalNormalized(idRaw, echoModelRaw, mod)
+		if err != nil {
+			return writeSSE(fallback)
+		}
+		norm := string(raw)
+		if !contentStarted && frameHasContent(norm) {
+			contentStarted = true
+		}
+		return writeSSE(norm)
+	}
+
 	// writeRaw 原样写出一帧（绕过 normalizeFrame）并 flush。上游 error 帧（error-passthrough）
 	// 与空流错误帧需保留 error 字段，不能被白名单剥掉，故经此写出。
 	// gateway_hint：上游 error 帧透出前按 hintFn 附加 error.gateway_hint 字段
@@ -1279,6 +1362,14 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 	// 声明与赋值分开：粘帧拆分需要递归调用本帧处理（见下方 issue #197 分支）。
 	var writeFrame func(string) (int, error)
 	writeFrame = func(payload string) (int, error) {
+		// typed 快路径（WB-04）：纯文本/推理增量帧不建 map，直接 typed 解码+序列化；
+		// 其余（error/usage/tool_calls/终态/粘帧/非 JSON）回落下面的既有 map 路径。
+		if tf, tok := decodeStreamFrameT(payload); tok && tf.fastEligible() {
+			if werr := writeTypedChunk(tf, payload); werr != nil {
+				return 0, werr
+			}
+			return 1, nil
+		}
 		var obj map[string]any
 		if json.Unmarshal([]byte(payload), &obj) != nil {
 			// 粘帧（issue #197）：上游偶发把两个 chunk 塞进同一个 data 行，形如
@@ -1417,11 +1508,7 @@ readLoop:
 		// 流尾因「零有效帧」补一个 empty upstream stream 错误——上游明明正常发了正文。
 		// 统一识别 "data:" 前缀，剥掉后**只去掉一个**可选前导空格（不得 TrimSpace：
 		// `data:  x` 的 payload 语义是 " x"，多吃掉空格就改了正文）。
-		if strings.HasPrefix(trimmed, "data:") {
-			payload := trimmed[len("data:"):]
-			if strings.HasPrefix(payload, " ") {
-				payload = payload[1:]
-			}
+		if payload, isData := ParseSSELine(trimmed); isData {
 			if strings.HasPrefix(payload, "[DONE]") {
 				// 上游显式结束：停止读取，DONE 之后的任何数据（含垃圾帧）一律不再透传。
 				// [DONE] 统一在循环结束后写出，保证恰好一个。

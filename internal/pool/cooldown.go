@@ -466,8 +466,14 @@ func (p *Pool) BlockModelClear(uid, model string) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	e, ok := p.byUID[uid]
-	if !ok || len(e.modelCooldowns) == 0 {
+	if e, ok := p.byUID[uid]; ok {
+		p.blockModelClearLocked(e, model)
+	}
+}
+
+// blockModelClearLocked 是 BlockModelClear 的锁内实现（调用方已持 p.mu 写锁）。
+func (p *Pool) blockModelClearLocked(e *entry, model string) {
+	if e == nil || model == "" || len(e.modelCooldowns) == 0 {
 		return
 	}
 	mc, exists := e.modelCooldowns[model]
@@ -723,16 +729,22 @@ func (p *Pool) NoteModelQuota(uid, model string, percent int, resetAt time.Time)
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if e, ok := p.byUID[uid]; ok {
+		p.noteModelQuotaLocked(e, model, percent, resetAt)
+	}
+}
+
+// noteModelQuotaLocked 是 NoteModelQuota 的锁内实现（调用方已持 p.mu 写锁）。
+func (p *Pool) noteModelQuotaLocked(e *entry, model string, percent int, resetAt time.Time) {
+	if e == nil || model == "" || percent <= 0 || resetAt.IsZero() {
+		return
+	}
 	if p.modelQuotaSkipPercent <= 0 || percent < p.modelQuotaSkipPercent {
 		return
 	}
 	now := time.Now()
 	if !resetAt.After(now) {
 		return // 窗口已经结束：下一条响应会给出新的百分比，不必留一条过期停车
-	}
-	e, ok := p.byUID[uid]
-	if !ok {
-		return
 	}
 	if old, ok := e.modelCooldowns[model]; ok && !old.AuditOnly && old.Until.After(resetAt) {
 		return // 已有更晚的截止（6004 原文会比我们先到）：保留它，不缩短
@@ -748,5 +760,5 @@ func (p *Pool) NoteModelQuota(uid, model string, percent int, resetAt time.Time)
 	p.dirty.Store(true)
 	// 一行 INFO：停车是主动避让，运维得能看出「这个号这个模型为什么突然不接了」。
 	log.Printf("INFO: [pool] quota window: %s model=%s %d%% used (threshold %d%%), parked until %s",
-		logfmt.Label(uid, e.a.Nickname), model, percent, p.modelQuotaSkipPercent, resetAt.Format(time.RFC3339))
+		logfmt.Label(e.a.UID, e.a.Nickname), model, percent, p.modelQuotaSkipPercent, resetAt.Format(time.RFC3339))
 }

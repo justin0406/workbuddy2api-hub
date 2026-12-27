@@ -160,6 +160,9 @@ func TestUsageOverviewK8Grid(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if cssRaw, err := os.ReadFile("panel.css"); err == nil {
+		raw = append(raw, cssRaw...)
+	}
 	html := string(raw)
 	if !strings.Contains(html, `class="kpis k8" id="usStats"`) {
 		t.Fatal("usStats 容器应使用 kpis k8 栅格")

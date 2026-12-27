@@ -130,6 +130,9 @@ type Scheduler struct {
 	// balanceRunning 余额刷新单飞闸：后台 ticker / 面板手动两路同时进来时只跑一路
 	// （旧实现无重入保护：两次全量刷新会把上游余额接口的请求量直接翻倍）。
 	balanceRunning atomic.Bool
+	// familyRunning 每个任务族（签到/旅行/活跃/保活/成长）的单飞闸（实例字段，
+	// 不污染其它实例/测试）：排程批次与面板手动入口共用，同一族同时只跑一批。
+	familyRunning [6]atomic.Bool
 	// balanceSemOnce/balanceFetchSem 余额查询的全局并发上限（账号数）。
 	// 签到内联的那一路也走同一把信号量 —— 三路叠加时不会把余额接口打成并发风暴。
 	balanceSemOnce  sync.Once
@@ -636,11 +639,22 @@ func (s *Scheduler) Run(ctx context.Context) {
 	}
 }
 
-// spreadRunning 窗口 > 0 时各任务族的「上一批还没收尾」标记。
-//
-// 摊开会把一批从几十秒拉长到数十分钟，跨过下一个时点；没有它，下一时点会再派一批
-// 同类任务，两批在同一模型/同一账号上并发叠加——摊开换来的相关性收益当场还回去。
-var spreadRunning [6]atomic.Bool
+// tryBeginFamily 尝试占用某任务族的单飞闸；已有一批在跑时返回 false。
+// 排程批次与手动全量入口都经过它（取代旧包级 spreadRunning，只覆盖摊开模式）。
+func (s *Scheduler) tryBeginFamily(k taskKind) bool {
+	if k < 0 || int(k) >= len(s.familyRunning) {
+		return true
+	}
+	return s.familyRunning[k].CompareAndSwap(false, true)
+}
+
+// endFamily 归还任务族单飞闸。
+func (s *Scheduler) endFamily(k taskKind) {
+	if k < 0 || int(k) >= len(s.familyRunning) {
+		return
+	}
+	s.familyRunning[k].Store(false)
+}
 
 // runBatch 并行派发一批任务（同一唤醒时刻的多类任务），等全部完成返回。
 // ctx 取消时由各任务内部的可取消等待快速收尾。
@@ -655,17 +669,15 @@ func (s *Scheduler) runBatch(ctx context.Context, kinds []taskKind) []taskKind {
 	var wg sync.WaitGroup
 	dispatched := make([]taskKind, 0, len(kinds))
 	for _, k := range kinds {
-		if spread && !spreadRunning[k].CompareAndSwap(false, true) {
-			log.Printf("spread: %s 上一批尚未收尾，跳过本时点", k)
+		if !s.tryBeginFamily(k) {
+			log.Printf("scheduler: %s 上一批尚未收尾，跳过本时点", k)
 			continue
 		}
 		dispatched = append(dispatched, k)
 		wg.Add(1)
 		go func(k taskKind) {
 			defer wg.Done()
-			if spread {
-				defer spreadRunning[k].Store(false)
-			}
+			defer s.endFamily(k)
 			switch k {
 			case taskCheckin:
 				s.runCheckin(ctx, spread)
@@ -715,7 +727,25 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 // 末尾追加连登管家（streak.go）：可兑换档位自动兑换 + 抽奖次数自动抽完——
 // 连登兑换按天数解锁，挂在每日签到后即「到天数那天自动完成兑换→抽奖闭环」。
 func (s *Scheduler) RunCheckinNow() {
-	s.runCheckin(context.Background(), false)
+	s.RunCheckinNowContext(context.Background())
+}
+
+// RunCheckinNowContext 带 ctx 的手动签到入口：与排程批次共用任务族单飞闸，
+// 已有签到批次在跑时返回 false（跳过）；ctx 取消时剩余账号不再继续。
+func (s *Scheduler) RunCheckinNowContext(ctx context.Context) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	if !s.tryBeginFamily(taskCheckin) {
+		log.Printf("scheduler: 签到任务已在进行中，跳过本次手动触发")
+		return false
+	}
+	defer s.endFamily(taskCheckin)
+	s.runCheckin(ctx, false)
+	return true
 }
 
 // runCheckin 签到遍历。spread=true（排程路径）时按账号级偏移错开，见 spread.go。
@@ -728,6 +758,9 @@ func (s *Scheduler) runCheckin(ctx context.Context, spread bool) {
 	// 内联重试只有 2s/4s——覆盖不了分钟级沉降，之前只能等 21:00 那一轮（12 小时后）。
 	var retryUIDs []string
 	for _, st := range plan.order(s.cfg.Pool.List()) {
+		if ctx.Err() != nil {
+			return
+		}
 		if st.Disabled && !includeDisabled {
 			continue
 		}
@@ -800,7 +833,24 @@ func (s *Scheduler) runCheckin(ctx context.Context, spread bool) {
 // RunActivityNow 是无 ctx 的外部入口（面板/测试一次性触发）；排程主循环走
 // runActivity（ctx 取消时立即放弃剩余账号，不等限速睡满）。
 func (s *Scheduler) RunActivityNow() {
-	s.runActivity(context.Background(), false)
+	s.RunActivityNowContext(context.Background())
+}
+
+// RunActivityNowContext 带 ctx 的手动活跃上报入口：任务族单飞（与排程共用）。
+func (s *Scheduler) RunActivityNowContext(ctx context.Context) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	if !s.tryBeginFamily(taskActivity) {
+		log.Printf("scheduler: 活跃上报任务已在进行中，跳过本次手动触发")
+		return false
+	}
+	defer s.endFamily(taskActivity)
+	s.runActivity(ctx, false)
+	return true
 }
 
 // runActivity 活跃上报遍历，随 ctx 取消立即退出。
@@ -809,6 +859,9 @@ func (s *Scheduler) runActivity(ctx context.Context, spread bool) {
 	first := true
 	includeDisabled := s.includeDisabledInTasks()
 	for _, st := range plan.order(s.cfg.Pool.List()) {
+		if ctx.Err() != nil {
+			return
+		}
 		if st.Disabled && !includeDisabled {
 			continue
 		}
@@ -890,7 +943,24 @@ func (s *Scheduler) checkActivityStreak(a *auth.Auth) bool {
 // 排程到点走 selective=true（只刷新临期窗口内的账号），禁用号仍按
 // schedule.include_disabled_in_tasks 决定是否覆盖。
 func (s *Scheduler) RunKeepaliveNow() {
-	s.runKeepalive(context.Background(), false, false, true)
+	s.RunKeepaliveNowContext(context.Background())
+}
+
+// RunKeepaliveNowContext 带 ctx 的手动保活入口：任务族单飞（与排程共用）。
+func (s *Scheduler) RunKeepaliveNowContext(ctx context.Context) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	if !s.tryBeginFamily(taskKeepalive) {
+		log.Printf("scheduler: 保活任务已在进行中，跳过本次手动触发")
+		return false
+	}
+	defer s.endFamily(taskKeepalive)
+	s.runKeepalive(ctx, false, false, true)
+	return true
 }
 
 // runKeepalive 保活遍历。spread=true（排程路径）时按账号级偏移错开，见 spread.go。
@@ -908,6 +978,9 @@ func (s *Scheduler) runKeepalive(ctx context.Context, spread, selective, force b
 	plan := s.spreadPlan(taskKeepalive, spread, cst.Now())
 	includeDisabled := s.includeDisabledInTasks() || force
 	for _, st := range plan.order(s.cfg.Pool.List()) {
+		if ctx.Err() != nil {
+			return
+		}
 		if st.Disabled && !includeDisabled {
 			continue
 		}
@@ -993,7 +1066,19 @@ func (s *Scheduler) RunBalanceRefreshNow() { s.RunBalanceRefresh(context.Backgro
 // （手动操作要的是立刻起跑，不能被 frac×interval 的 stagger 拖到几十秒），
 // 仍复用同一把单飞闸与全局并发上限。
 func (s *Scheduler) RunBalanceRefreshNowManual() {
-	s.runBalanceRefresh(context.Background(), false)
+	s.RunBalanceRefreshNowManualContext(context.Background())
+}
+
+// RunBalanceRefreshNowManualContext 带 ctx 的手动余额刷新：与后台周期任务
+// 共用 balanceRunning 单飞闸；已在跑时返回 false。
+func (s *Scheduler) RunBalanceRefreshNowManualContext(ctx context.Context) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	return s.runBalanceRefresh(ctx, false)
 }
 
 // RunBalanceRefresh 带 ctx 的余额刷新：单飞（占用即返回并记日志）+ 全局并发上限
@@ -1003,11 +1088,11 @@ func (s *Scheduler) RunBalanceRefresh(ctx context.Context) {
 }
 
 // runBalanceRefresh 余额刷新实现。staggered=false 时跳过账号级起跑错峰
-// （仅后台周期任务启用错峰；手动入口不等待）。
-func (s *Scheduler) runBalanceRefresh(ctx context.Context, staggered bool) {
+// （仅后台周期任务启用错峰；手动入口不等待）。返回是否真正执行（false=单飞跳过）。
+func (s *Scheduler) runBalanceRefresh(ctx context.Context, staggered bool) bool {
 	if !s.balanceRunning.CompareAndSwap(false, true) {
 		log.Printf("scheduler: 余额刷新已在进行中，跳过本轮（单飞）")
-		return
+		return false
 	}
 	defer s.balanceRunning.Store(false)
 	var wg sync.WaitGroup
@@ -1070,6 +1155,7 @@ func (s *Scheduler) runBalanceRefresh(ctx context.Context, staggered bool) {
 	// 余额快照刚写完，顺手看一眼到期批次。必须放在 wg.Wait() 之后：buckets 是各
 	// goroutine 并发写进去的，提前看会漏掉本轮刚更新的账号。
 	s.checkCreditExpiryReminders(cst.Now())
+	return true
 }
 
 // SetJitter 热改周期抖动比例（千分比；<=0 关闭）。balance 与 sweep 各自独立。

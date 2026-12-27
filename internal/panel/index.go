@@ -1,7 +1,8 @@
 // index.go 面板静态资源与安全响应头。
 //
 // 资源经 go:embed 打进二进制（随服务部署，无外部构建步骤）：
-//   - index.html  页面骨架
+//   - index.html  页面骨架（不含内联 CSS；样式走同源指纹 URL 的 panel.css）
+//   - panel.css   面板样式表（从 index.html 外提，独立指纹缓存）
 //   - theme.js    首屏主题预热（<head> 同步加载，早于样式表）
 //   - app.js      前端入口（原生 ES module，只负责按原单文件顺序 import js/*.js）
 //   - js/*.js     按视图拆分的原生 ES modules（core/accounts/usage/...），
@@ -12,6 +13,8 @@
 package panel
 
 import (
+	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"embed"
 	_ "embed"
@@ -19,11 +22,17 @@ import (
 	"io/fs"
 	"net/http"
 	"path"
+	"strconv"
 	"strings"
+
+	"github.com/andybalholm/brotli"
 )
 
 //go:embed index.html
 var indexHTMLRaw []byte
+
+//go:embed panel.css
+var panelCSS []byte
 
 //go:embed theme.js
 var themeJS []byte
@@ -86,14 +95,100 @@ var appJSWithImports = func() []byte {
 	return []byte(s)
 }()
 
-// indexHTML 是把 <script src="theme.js"> / <script src="app.js"> 换成带指纹
-// URL 之后的页面字节。原始 index.html 里的引用保持无查询串形态（源码可读、
-// diff 干净），指纹只在运行时注入。
+// indexHTML 是把 <link href="panel.css"> / <script src="theme.js"> /
+// <script src="app.js"> 换成带指纹 URL 之后的页面字节。原始 index.html 里的引用
+// 保持无查询串形态（源码可读、diff 干净），指纹只在运行时注入。
 var indexHTML = func() []byte {
-	s := strings.ReplaceAll(string(indexHTMLRaw), `src="theme.js"`, `src="theme.js?v=`+fingerprint(themeJS)+`"`)
+	s := strings.ReplaceAll(string(indexHTMLRaw), `href="panel.css"`, `href="panel.css?v=`+fingerprint(panelCSS)+`"`)
+	s = strings.ReplaceAll(s, `src="theme.js"`, `src="theme.js?v=`+fingerprint(themeJS)+`"`)
 	s = strings.ReplaceAll(s, `src="app.js"`, `src="app.js?v=`+fingerprint(appJSWithImports)+`"`)
 	return []byte(s)
 }()
+
+// immutableCacheControl 带内容指纹 URL 的静态资源缓存策略：URL 随内容变，
+// 旧版本永远命中不到新 URL，因此可以放心长缓存；private 防中间共享缓存留存。
+const immutableCacheControl = "private, max-age=31536000, immutable"
+
+// staticAsset 一个预压缩静态资源：纯文本 + 启动时预压缩好的 gzip/br 两份字节。
+// 内存代价约 +230KB（全部资源原始 600KB 级），换来每次请求零压缩 CPU。
+type staticAsset struct {
+	plain []byte
+	gz    []byte
+	br    []byte
+}
+
+func compressStaticAsset(plain []byte) staticAsset {
+	a := staticAsset{plain: plain}
+	var gz bytes.Buffer
+	if zw, err := gzip.NewWriterLevel(&gz, 6); err == nil {
+		_, _ = zw.Write(plain)
+		_ = zw.Close()
+		a.gz = gz.Bytes()
+	}
+	var br bytes.Buffer
+	bw := brotli.NewWriterLevel(&br, 5)
+	_, _ = bw.Write(plain)
+	_ = bw.Close()
+	a.br = br.Bytes()
+	return a
+}
+
+// 全部静态资源在进程启动时（包初始化）算好指纹与预压缩结果，进程内恒定。
+var (
+	themeAsset  = compressStaticAsset(themeJS)
+	appAsset    = compressStaticAsset(appJSWithImports)
+	cssAsset    = compressStaticAsset(panelCSS)
+	indexAsset  = compressStaticAsset(indexHTML)
+	moduleAsset = func() map[string]staticAsset {
+		out := make(map[string]staticAsset, len(panelScripts))
+		for name, body := range panelScripts {
+			out[name] = compressStaticAsset(body)
+		}
+		return out
+	}()
+)
+
+// acceptsEncoding 判断 Accept-Encoding 是否显式接受某编码（q=0 视为拒绝）。
+func acceptsEncoding(header, want string) bool {
+	for _, part := range strings.Split(header, ",") {
+		fields := strings.Split(strings.TrimSpace(part), ";")
+		if !strings.EqualFold(strings.TrimSpace(fields[0]), want) {
+			continue
+		}
+		for _, p := range fields[1:] {
+			p = strings.TrimSpace(p)
+			if strings.HasPrefix(p, "q=") {
+				if q, err := strconv.ParseFloat(strings.TrimPrefix(p, "q="), 64); err == nil && q == 0 {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// writeStaticAsset 输出静态资源：安全头 + 指定缓存策略 + 按 Accept-Encoding
+// 选 br/gzip/原文（预压缩字节）。Content-Encoding 与 Vary 只在真正压缩时使用。
+func writeStaticAsset(w http.ResponseWriter, r *http.Request, a staticAsset, contentType, cacheControl string) {
+	setSecurityHeaders(w)
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", cacheControl)
+	w.Header().Add("Vary", "Accept-Encoding")
+	body := a.plain
+	if ae := r.Header.Get("Accept-Encoding"); ae != "" {
+		switch {
+		case len(a.br) > 0 && acceptsEncoding(ae, "br"):
+			w.Header().Set("Content-Encoding", "br")
+			body = a.br
+		case len(a.gz) > 0 && acceptsEncoding(ae, "gzip"):
+			w.Header().Set("Content-Encoding", "gzip")
+			body = a.gz
+		}
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
+}
 
 // csp 内容安全策略（严格版，无需 unsafe-inline）：
 //   - default-src 'none'        默认全禁，逐个开口
@@ -128,11 +223,7 @@ func setSecurityHeaders(w http.ResponseWriter) {
 
 // index 输出面板页面（静态无秘密；数据接口 /panel/api/* 才走鉴权）。
 func (p *Panel) index(w http.ResponseWriter, r *http.Request) {
-	setSecurityHeaders(w)
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(indexHTML)
+	writeStaticAsset(w, r, indexAsset, "text/html; charset=utf-8", "no-store")
 }
 
 // themeScript 输出首屏主题预热脚本。
@@ -140,32 +231,25 @@ func (p *Panel) index(w http.ResponseWriter, r *http.Request) {
 // 它必须被 <head> 以同步外链方式加载（CSP 禁内联）：晚于样式表就回到「刷新先闪深色」，
 // 因为用户的明暗偏好只存在浏览器 localStorage 里，服务端无从得知。
 func (p *Panel) themeScript(w http.ResponseWriter, r *http.Request) {
-	setSecurityHeaders(w)
-	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(themeJS)
+	writeStaticAsset(w, r, themeAsset, "text/javascript; charset=utf-8", immutableCacheControl)
+}
+
+// panelStyle 输出外提后的面板样式表（URL 带内容指纹，长缓存 immutable）。
+func (p *Panel) panelStyle(w http.ResponseWriter, r *http.Request) {
+	writeStaticAsset(w, r, cssAsset, "text/css; charset=utf-8", immutableCacheControl)
 }
 
 // appScript 输出前端入口（同源模块脚本，供 CSP script-src 'self' 加载）。
 // 输出的是注入过各模块内容指纹的 appJSWithImports，见上面的说明。
 func (p *Panel) appScript(w http.ResponseWriter, r *http.Request) {
-	setSecurityHeaders(w)
-	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(appJSWithImports)
+	writeStaticAsset(w, r, appAsset, "text/javascript; charset=utf-8", immutableCacheControl)
 }
 
 // moduleScript 输出 js/ 下的一个拆分模块。name 只能是 panelScripts 的键
 // （由 routes() 按白名单逐条注册，不接受任意路径，天然没有目录穿越面）。
 func (p *Panel) moduleScript(name string) http.HandlerFunc {
-	body := panelScripts[name]
+	asset := moduleAsset[name]
 	return func(w http.ResponseWriter, r *http.Request) {
-		setSecurityHeaders(w)
-		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(body)
+		writeStaticAsset(w, r, asset, "text/javascript; charset=utf-8", immutableCacheControl)
 	}
 }

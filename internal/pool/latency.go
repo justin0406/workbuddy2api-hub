@@ -31,8 +31,12 @@ func (p *Pool) NoteLatency(uid string, ms int64) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	e := p.byUID[uid]
-	if e == nil {
+	p.noteLatencyLocked(p.byUID[uid], ms)
+}
+
+// noteLatencyLocked 是 NoteLatency 的锁内实现（调用方已持 p.mu 写锁）。
+func (p *Pool) noteLatencyLocked(e *entry, ms int64) {
+	if e == nil || ms <= 0 {
 		return
 	}
 	if e.hasLatency {

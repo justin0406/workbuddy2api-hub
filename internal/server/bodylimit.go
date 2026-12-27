@@ -18,6 +18,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"log"
@@ -38,6 +39,11 @@ const (
 	bodyBudgetFactor = 4
 	bodyBudgetCap    = 64 << 20
 )
+
+// readBodyDeadline 单次请求读体的独立截止时间（WB-24）：全局 server.read_timeout
+// 缺省 300s，慢上传可在 5 分钟内占住 256 在途槽位与 body 预算；读体阶段单独限 60s，
+// 读完立刻清零，不影响后续 keep-alive 请求（net/http 下一请求会按 ReadTimeout 重设）。
+const readBodyDeadline = 60 * time.Second
 
 // slowBodyWarn 读体超过该时长就打一条 WARN（吸收 hub #818：慢上传在日志里没有痕迹）。
 //
@@ -121,6 +127,34 @@ func (h *Handler) releaseBody(n int64, tr *bodyTracker) {
 	}
 }
 
+// releaseTrackedBytes 立即归还本请求当前占用的部分 body 预算（WB-05）：协议转换入口
+// （/v1/responses、/v1/messages）读完原始 body 并转成 chat body 后，原始 body 不再
+// 被引用，先归还它的额度，避免原始 body + 转换后 chat body 双计在途预算。只扣减
+// tracker 里尚存的额度（不会减成负数/多还）；无 tracker（测试直调 readBody）直接返回。
+func (h *Handler) releaseTrackedBytes(ctx context.Context, n int64) {
+	if n <= 0 {
+		return
+	}
+	tr, _ := ctx.Value(bodyTrackerKey{}).(*bodyTracker)
+	if tr == nil {
+		return
+	}
+	for {
+		cur := tr.n.Load()
+		if cur <= 0 {
+			return
+		}
+		d := n
+		if d > cur {
+			d = cur
+		}
+		if tr.n.CompareAndSwap(cur, cur-d) {
+			h.inflightBody.Add(-d)
+			return
+		}
+	}
+}
+
 // releaseTrackedBody 请求结束时归还本请求占用的全部预算（ServeHTTP 的 defer）。
 func (h *Handler) releaseTrackedBody(tr *bodyTracker) {
 	if tr == nil {
@@ -179,6 +213,13 @@ func (h *Handler) readBody(w http.ResponseWriter, r *http.Request) ([]byte, *bod
 	}
 	if tr == nil {
 		defer releaseAll()
+	}
+	// WB-24：读体独立 60s 截止时间（不依赖全局 ReadTimeout 的 300s）。ResponseController
+	// 会经 Unwrap 穿透 responseObserver/sseCommitWriter/responsesWriter/messagesWriter
+	// 到达底层连接；测试/不支持 SetReadDeadline 的 ResponseWriter 返回 ErrNotSupported，
+	// 忽略并保持既有行为。读完（含错误/超限路径）立即清零期限。
+	if err := http.NewResponseController(w).SetReadDeadline(time.Now().Add(readBodyDeadline)); err == nil {
+		defer func() { _ = http.NewResponseController(w).SetReadDeadline(time.Time{}) }()
 	}
 	start := time.Now()
 	buf := &bytes.Buffer{}

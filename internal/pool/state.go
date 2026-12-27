@@ -290,17 +290,25 @@ func (p *Pool) NoteSuccess(uid string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
-		e.successCount++
-		e.lastSuccess = time.Now()
-		e.fails = 0
-		e.retryCount = 0
-		e.breakerUntil = time.Time{}
-		e.softStreak = 0
-		e.sessionDeadFails = 0
-		e.consecutiveFails = 0
-		e.degradeUntil = time.Time{}
-		p.dirty.Store(true)
+		p.noteSuccessLocked(e)
 	}
+}
+
+// noteSuccessLocked 是 NoteSuccess 的锁内实现（调用方已持 p.mu 写锁）。
+func (p *Pool) noteSuccessLocked(e *entry) {
+	if e == nil {
+		return
+	}
+	e.successCount++
+	e.lastSuccess = time.Now()
+	e.fails = 0
+	e.retryCount = 0
+	e.breakerUntil = time.Time{}
+	e.softStreak = 0
+	e.sessionDeadFails = 0
+	e.consecutiveFails = 0
+	e.degradeUntil = time.Time{}
+	p.dirty.Store(true)
 }
 
 // NoteMediaSpend 记录一次媒体调用的实扣积分，按模型保留**峰值**。
@@ -398,7 +406,19 @@ func (p *Pool) MediaBudgetOK(uid, model string, cost float64) (bool, string) {
 // （ReenableIfCredits/SetCreditsDetailed 以 authoritative 余额重置），扣减只是
 // 两次签到之间的内插估计；credit=0（免费请求）不动余额。
 func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
-	if uid == "" || model == "" || math.IsNaN(credit) || math.IsInf(credit, 0) || credit < 0 {
+	if uid == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e, ok := p.byUID[uid]; ok {
+		p.noteModelCostLocked(e, model, credit, tokens)
+	}
+}
+
+// noteModelCostLocked 是 NoteModelCost 的锁内实现（调用方已持 p.mu 写锁）。
+func (p *Pool) noteModelCostLocked(e *entry, model string, credit float64, tokens int) {
+	if e == nil || model == "" || math.IsNaN(credit) || math.IsInf(credit, 0) || credit < 0 {
 		return
 	}
 	// 单价按每千 token 归一，消除请求长度差异；tokens 缺失时不写单价账本。
@@ -408,12 +428,6 @@ func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
 		if math.IsInf(per1k, 0) {
 			per1k = math.MaxFloat64
 		}
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	e, ok := p.byUID[uid]
-	if !ok {
-		return
 	}
 	// 每日预算先记：实扣一律计入（跨模型求和），与能否折算单价无关——3D 按次计费
 	// 没有 token 观测，也必须算进当日已用，否则满额判定漏掉整条计费线。
@@ -464,7 +478,7 @@ func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
 		// 限免结束事件（判定在写入口，只看覆盖前值）：此前 tier 0（实测免费，
 		// per1k≤0）且本次实测收费（per1k>0）——账号在该模型上的免费窗口结束。
 		if prev.CostPer1k <= 0 && per1k > 0 {
-			log.Printf("[pool] model %s on uid %s: free tier ended, now %.3f credits/1k", model, logfmt.UID8(uid), per1k)
+			log.Printf("[pool] model %s on uid %s: free tier ended, now %.3f credits/1k", model, logfmt.UID8(e.a.UID), per1k)
 		}
 		e.modelCost[model] = modelCostEntry{
 			CostPer1k:      prev.CostPer1k*(1-alpha) + per1k*alpha,
@@ -535,8 +549,14 @@ func (p *Pool) deductExpiryLocked(e *entry, d int64) {
 func (p *Pool) RecordTokenUsage(uid string, delta TokenUsageDelta) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	e, ok := p.byUID[uid]
-	if !ok {
+	if e, ok := p.byUID[uid]; ok {
+		p.recordTokenUsageLocked(e, delta)
+	}
+}
+
+// recordTokenUsageLocked 是 RecordTokenUsage 的锁内实现（调用方已持 p.mu 写锁）。
+func (p *Pool) recordTokenUsageLocked(e *entry, delta TokenUsageDelta) {
+	if e == nil {
 		return
 	}
 	usage := &e.tokenUsage

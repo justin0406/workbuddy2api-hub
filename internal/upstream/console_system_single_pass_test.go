@@ -31,7 +31,7 @@ const consoleBody = `{
 
 func prepareForConsoleTest(t *testing.T, src []byte, console bool) []byte {
 	t.Helper()
-	out, _, _ := prepareBodyOptConsole(src, true, false, nil, nil, nil, "global", nil, "u-1", "conv-1", true, 0, "turn-1", "trace-1", "", console)
+	out, _, _ := prepareBodyOptConsole(src, true, false, nil, nil, nil, "global", nil, "u-1", "conv-1", true, 0, "turn-1", "trace-1", "", console, nil)
 	return out
 }
 

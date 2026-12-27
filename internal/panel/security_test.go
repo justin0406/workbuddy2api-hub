@@ -127,8 +127,8 @@ func TestAppScriptServed(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), "'use strict'") {
 		t.Error("app.js body looks wrong")
 	}
-	if rec.Header().Get("Cache-Control") != "no-store" {
-		t.Errorf("Cache-Control=%q want no-store", rec.Header().Get("Cache-Control"))
+	if rec.Header().Get("Cache-Control") != immutableCacheControl {
+		t.Errorf("Cache-Control=%q want immutable（URL 已带内容指纹）", rec.Header().Get("Cache-Control"))
 	}
 }
 
@@ -159,8 +159,8 @@ func TestModuleScriptsServedAndFingerprinted(t *testing.T) {
 		if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "javascript") {
 			t.Errorf("/panel/js/%s Content-Type=%q want javascript", name, ct)
 		}
-		if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
-			t.Errorf("/panel/js/%s Cache-Control=%q want no-store", name, cc)
+		if cc := rec.Header().Get("Cache-Control"); cc != immutableCacheControl {
+			t.Errorf("/panel/js/%s Cache-Control=%q want immutable", name, cc)
 		}
 		if !strings.Contains(rec.Body.String(), "globalThis") {
 			t.Errorf("/panel/js/%s body looks wrong", name)
@@ -193,6 +193,11 @@ func TestScriptURLsCarryContentFingerprint(t *testing.T) {
 	p.ServeHTTP(appRec, newLoopbackRequest("GET", "/panel/app.js", nil))
 	themeRec := httptest.NewRecorder()
 	p.ServeHTTP(themeRec, newLoopbackRequest("GET", "/panel/theme.js", nil))
+	cssRec := httptest.NewRecorder()
+	p.ServeHTTP(cssRec, newLoopbackRequest("GET", "/panel/panel.css", nil))
+	if cssRec.Code != http.StatusOK || !strings.Contains(cssRec.Header().Get("Content-Type"), "text/css") {
+		t.Fatalf("panel.css code=%d content-type=%q", cssRec.Code, cssRec.Header().Get("Content-Type"))
+	}
 
 	for _, c := range []struct {
 		name string
@@ -201,6 +206,7 @@ func TestScriptURLsCarryContentFingerprint(t *testing.T) {
 	}{
 		{"app.js", `src="app.js?v=`, appRec.Body.String()},
 		{"theme.js", `src="theme.js?v=`, themeRec.Body.String()},
+		{"panel.css", `href="panel.css?v=`, cssRec.Body.String()},
 	} {
 		i := strings.Index(body, c.src)
 		if i < 0 {
@@ -245,9 +251,12 @@ func TestThemeBootScriptRunsBeforeStyles(t *testing.T) {
 	if iScript < 0 {
 		t.Fatal("index.html 未引用 theme.js")
 	}
-	iStyle := strings.Index(body, "<style>")
+	iStyle := strings.Index(body, `<link rel="stylesheet" href="panel.css?v=`)
 	if iStyle < 0 || iScript > iStyle {
-		t.Errorf("theme.js 必须早于 <style> 加载: script@%d style@%d", iScript, iStyle)
+		t.Errorf("theme.js 必须早于样式表 panel.css 加载: script@%d style@%d", iScript, iStyle)
+	}
+	if strings.Contains(body, "<style>") {
+		t.Error("index.html 不应再有内联 <style>（样式已外提到 panel.css）")
 	}
 }
 

@@ -26,8 +26,10 @@ package panel
 import (
 	"archive/zip"
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -256,17 +258,79 @@ func (s *LogStore) Backfill(limit int) []LogEntry {
 
 	var out []LogEntry
 	for i := len(files) - 1; i >= 0 && len(out) < limit; i-- {
-		chunk := readLogFile(files[i])
+		// 只从文件尾部按块回读，凑够 need 条就停：回填耗时与文件大小解耦，
+		// 不会像旧实现那样把 20–50MB 的当日文件整份解码进内存再丢掉 97%。
+		chunk, _ := tailReadLogFile(files[i], limit-len(out))
 		// 从最新文件往前拼，插到前面保持全局升序。
-		if need := limit - len(out); len(chunk) > need {
-			chunk = chunk[len(chunk)-need:]
-		}
 		out = append(chunk, out...)
 	}
 	if len(out) > limit {
 		out = out[len(out)-limit:]
 	}
 	return out
+}
+
+// tailReadLogFile 从文件尾部向前按块回读，返回按时间升序排列的最近至多 want 条
+// 有效日志（跳过坏行/空行），并返回读取的原始字节数（测试用）。
+//
+// 每次把窗口翻倍重读尾部，直到攒够 want 条或覆盖整个文件；总读取字节数不超过
+// 最终窗口的 2 倍（≤ 2×文件大小），正常只需读取尾部几十 KB。
+func tailReadLogFile(path string, want int) ([]LogEntry, int64) {
+	if want <= 0 {
+		return nil, 0
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, 0
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.Size() <= 0 {
+		return nil, 0
+	}
+	size := info.Size()
+	var bytesRead int64
+	window := int64(64 << 10)
+	for {
+		if window > size {
+			window = size
+		}
+		offset := size - window
+		buf := make([]byte, window)
+		if _, err := f.ReadAt(buf, offset); err != nil && err != io.EOF {
+			return nil, bytesRead
+		}
+		bytesRead += window
+		// offset>0 时缓冲首行可能是半行：从第一个换行之后开始解析。
+		if offset > 0 {
+			if idx := bytes.IndexByte(buf, '\n'); idx >= 0 {
+				buf = buf[idx+1:]
+			} else {
+				buf = nil
+			}
+		}
+		lines := bytes.Split(buf, []byte{'\n'})
+		rev := make([]LogEntry, 0, want)
+		for i := len(lines) - 1; i >= 0 && len(rev) < want; i-- {
+			line := bytes.TrimSpace(lines[i])
+			if len(line) == 0 {
+				continue
+			}
+			var e LogEntry
+			if json.Unmarshal(line, &e) != nil || e.Text == "" {
+				continue
+			}
+			rev = append(rev, e)
+		}
+		if len(rev) >= want || offset == 0 {
+			// rev 是倒序收集的，翻回升序。
+			for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
+				rev[i], rev[j] = rev[j], rev[i]
+			}
+			return rev, bytesRead
+		}
+		window *= 2
+	}
 }
 
 // ScanRange 按时间升序把 [from, to] 内的日志行交给 fn（流式，只解析 ts/ch/text）。

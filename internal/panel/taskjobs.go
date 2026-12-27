@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -24,6 +25,10 @@ import (
 const (
 	maxTaskJobs       = 256
 	maxTaskJobResults = 64
+	// taskJobSummaryResults 列表摘要（?summary=1）每个作业保留的最近结果条数。
+	taskJobSummaryResults = 3
+	// taskJobPersistDelay 持久化防抖：一轮任务几十个事件合并成 1–2 次落盘。
+	taskJobPersistDelay = 300 * time.Millisecond
 )
 
 var (
@@ -75,6 +80,17 @@ type taskJobManager struct {
 	wg      sync.WaitGroup
 	closed  bool
 	stopOne sync.Once
+
+	// 持久化与锁解耦：事件只在锁内更新内存并置 dirty + 唤醒；后台 worker
+	// 防抖后在锁外 marshal + safefile.WriteKeep（persistMu 单飞）。
+	dirty        bool
+	persistVer   uint64
+	persistedVer uint64
+	persistMu    sync.Mutex
+	persistWake  chan struct{}
+	persistDone  chan struct{}
+	persistDelay time.Duration
+	writeCount   int
 }
 
 // StartTaskJobs 加载账号后台任务状态，并绑定其 goroutine 到应用生命周期。
@@ -105,13 +121,16 @@ func (p *Panel) StartTaskJobs(ctx context.Context, path string) error {
 	}
 	jobCtx, cancel := context.WithCancel(ctx)
 	m := &taskJobManager{
-		panel:  p,
-		path:   path,
-		jobs:   jobs,
-		active: make(map[string]string),
-		ctx:    jobCtx,
-		cancel: cancel,
-		sem:    make(chan struct{}, 2),
+		panel:        p,
+		path:         path,
+		jobs:         jobs,
+		active:       make(map[string]string),
+		ctx:          jobCtx,
+		cancel:       cancel,
+		sem:          make(chan struct{}, 2),
+		persistWake:  make(chan struct{}, 1),
+		persistDone:  make(chan struct{}),
+		persistDelay: taskJobPersistDelay,
 	}
 	now := time.Now().UTC()
 	changed := false
@@ -128,12 +147,14 @@ func (p *Panel) StartTaskJobs(ctx context.Context, path string) error {
 		}
 	}
 	if changed {
-		if err := m.persistLocked(); err != nil {
+		if err := m.writeJobs(m.jobsSnapshotLocked()); err != nil {
 			cancel()
 			return fmt.Errorf("save recovered task jobs: %w", err)
 		}
 	}
+	m.persistedVer = m.persistVer
 	p.taskJobs = m
+	go m.persistWorker()
 	go func() {
 		<-jobCtx.Done()
 		m.stop()
@@ -179,10 +200,10 @@ func (m *taskJobManager) stop() {
 				m.jobs[uid] = job
 			}
 		}
-		if err := m.persistLocked(); err != nil {
-			log.Printf("panel: 保存后台任务中断状态失败: %v", err)
-		}
 		m.mu.Unlock()
+		// 等防抖 worker 退出后同步落一次最终状态（返回后不再有后台 goroutine 写文件）。
+		<-m.persistDone
+		m.flushPersist()
 	})
 }
 
@@ -242,11 +263,8 @@ func (p *Panel) StartAccountTaskJob(uid, trigger string) (TaskJob, bool, error) 
 	if !p.tryLockAccount(uid) {
 		return TaskJob{}, false, errTaskJobBusy
 	}
-	var evictedUID string
-	var evictedJob TaskJob
 	if _, exists := m.jobs[uid]; !exists && len(m.jobs) >= maxTaskJobs {
-		evictedUID, evictedJob = m.evictOldestLocked()
-		if evictedUID == "" {
+		if evictedUID, _ := m.evictOldestLocked(); evictedUID == "" {
 			p.unlockAccount(uid)
 			return TaskJob{}, false, errTaskJobLimit
 		}
@@ -267,22 +285,9 @@ func (p *Panel) StartAccountTaskJob(uid, trigger string) (TaskJob, bool, error) 
 		Results:     []map[string]any{},
 		Message:     "任务已排队",
 	}
-	previous, hadPrevious := m.jobs[uid]
 	m.jobs[uid] = job
 	m.active[uid] = job.ID
-	if err := m.persistLocked(); err != nil {
-		delete(m.active, uid)
-		if hadPrevious {
-			m.jobs[uid] = previous
-		} else {
-			delete(m.jobs, uid)
-		}
-		if evictedUID != "" {
-			m.jobs[evictedUID] = evictedJob
-		}
-		p.unlockAccount(uid)
-		return TaskJob{}, false, fmt.Errorf("persist task job: %w", err)
-	}
+	m.markDirtyLocked()
 	m.wg.Add(1)
 	go m.run(uid, job.ID, a)
 	return cloneTaskJob(job), true, nil
@@ -356,13 +361,17 @@ func (p *Panel) ResumeTaskJobs() {
 		m.wg.Add(1)
 		go m.run(uid, job.ID, a)
 	}
-	if err := m.persistLocked(); err != nil {
-		log.Printf("panel: 保存后台任务恢复状态失败: %v", err)
-	}
+	m.markDirtyLocked()
 }
 
 // ListTaskJobs 返回每个账号最新的作业，按更新时间从新到旧排列。
 func (p *Panel) ListTaskJobs() []TaskJob {
+	return p.listTaskJobs(false)
+}
+
+// listTaskJobs summary=true 时每个作业只带最近 taskJobSummaryResults 条结果，
+// 供任务中心 5s 轮询（不再每轮下发全部历史 results）。
+func (p *Panel) listTaskJobs(summary bool) []TaskJob {
 	m := p.getTaskJobManager()
 	if m == nil {
 		return []TaskJob{}
@@ -375,6 +384,9 @@ func (p *Panel) ListTaskJobs() []TaskJob {
 		// 只过滤展示——删号前已经在跑的作业仍在用旧凭证跑完（run 只在启动时校验账号）。
 		if p.cfg.Pool == nil || p.cfg.Pool.AuthByUID(uid) == nil {
 			continue
+		}
+		if summary && len(job.Results) > taskJobSummaryResults {
+			job.Results = job.Results[len(job.Results)-taskJobSummaryResults:]
 		}
 		out = append(out, cloneTaskJob(job))
 	}
@@ -396,7 +408,9 @@ func (p *Panel) GetTaskJob(uid string) (TaskJob, bool) {
 
 func (p *Panel) taskJobsHandler(w http.ResponseWriter, r *http.Request) {
 	autoEnabled := p.cfg.AutoTasksEnabled != nil && p.cfg.AutoTasksEnabled()
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "auto_enabled": autoEnabled, "jobs": p.ListTaskJobs()})
+	raw := r.URL.Query().Get("summary")
+	summary := raw == "1" || strings.EqualFold(raw, "true")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "auto_enabled": autoEnabled, "jobs": p.listTaskJobs(summary)})
 }
 
 func (p *Panel) taskJobStatus(w http.ResponseWriter, r *http.Request) {
@@ -483,9 +497,7 @@ func (m *taskJobManager) run(uid, jobID string, a *auth.Auth) {
 	job.Message = "后台任务正在执行"
 	job.UpdatedAt = time.Now().UTC()
 	m.jobs[uid] = job
-	if err := m.persistLocked(); err != nil {
-		log.Printf("panel: 保存后台任务运行状态 uid=%s: %v", uid, err)
-	}
+	m.markDirtyLocked()
 	m.mu.Unlock()
 
 	jobCtx, cancelJob := context.WithCancel(m.ctx)
@@ -533,9 +545,7 @@ func (m *taskJobManager) observe(uid, jobID string, event autoTaskRunEvent) {
 	}
 	job.UpdatedAt = time.Now().UTC()
 	m.jobs[uid] = job
-	if err := m.persistLocked(); err != nil {
-		log.Printf("panel: 保存后台任务进度 uid=%s: %v", uid, err)
-	}
+	m.markDirtyLocked()
 }
 
 func (m *taskJobManager) finish(uid, jobID, status, message string) {
@@ -557,9 +567,7 @@ func (m *taskJobManager) finish(uid, jobID, status, message string) {
 	}
 	m.jobs[uid] = job
 	delete(m.active, uid)
-	if err := m.persistLocked(); err != nil {
-		log.Printf("panel: 保存后台任务结束状态 uid=%s: %v", uid, err)
-	}
+	m.markDirtyLocked()
 }
 
 func (m *taskJobManager) evictOldestLocked() (string, TaskJob) {
@@ -581,11 +589,61 @@ func (m *taskJobManager) evictOldestLocked() (string, TaskJob) {
 	return candidate, job
 }
 
-func (m *taskJobManager) persistLocked() error {
+// markDirtyLocked 标记状态已变并唤醒防抖 worker。调用方必须持 m.mu；不碰磁盘。
+func (m *taskJobManager) markDirtyLocked() {
+	m.dirty = true
+	m.persistVer++
+	if m.persistWake != nil {
+		select {
+		case m.persistWake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// persistWorker 在锁外按防抖间隔落盘：一轮任务几十个事件合并成 1–2 次写盘。
+func (m *taskJobManager) persistWorker() {
+	defer close(m.persistDone)
+	for {
+		select {
+		case <-m.ctx.Done():
+			return
+		case <-m.persistWake:
+		}
+		delay := m.persistDelay
+		if delay <= 0 {
+			delay = taskJobPersistDelay
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-timer.C:
+			m.flushPersist()
+		case <-m.ctx.Done():
+			timer.Stop()
+			return
+		}
+	}
+}
+
+// jobsSnapshotLocked 拷贝一份可离线序列化的作业快照（results 切片独立，互不共享
+// 底层数组；map 创建后不再就地修改，可安全共享）。调用方必须持 m.mu。
+func (m *taskJobManager) jobsSnapshotLocked() []TaskJob {
 	jobs := make([]TaskJob, 0, len(m.jobs))
 	for _, job := range m.jobs {
-		jobs = append(jobs, job)
+		cp := job
+		if len(job.Results) > 0 {
+			cp.Results = append([]map[string]any(nil), job.Results...)
+		}
+		if job.FinishedAt != nil {
+			cp.FinishedAt = timePtr(*job.FinishedAt)
+		}
+		jobs = append(jobs, cp)
 	}
+	return jobs
+}
+
+// writeJobs 排序、裁剪并在**锁外**完成 MarshalIndent 与 safefile.WriteKeep。
+func (m *taskJobManager) writeJobs(jobs []TaskJob) error {
 	sort.Slice(jobs, func(i, j int) bool { return jobs[i].UpdatedAt.After(jobs[j].UpdatedAt) })
 	if len(jobs) > maxTaskJobs {
 		jobs = jobs[:maxTaskJobs]
@@ -599,6 +657,44 @@ func (m *taskJobManager) persistLocked() error {
 	}
 	// safefile.WriteKeep：唯一临时名 + fsync + .bak，坏文件替换前另存 .bad。
 	return safefile.WriteKeep(m.path, raw, 0o600)
+}
+
+// flushPersist 把当前脏状态落一次盘：锁内只取快照，序列化与写盘在锁外（persistMu
+// 单飞，避免并发写同一文件）。
+func (m *taskJobManager) flushPersist() {
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+	m.mu.Lock()
+	if !m.dirty || m.persistedVer == m.persistVer {
+		m.mu.Unlock()
+		return
+	}
+	ver := m.persistVer
+	jobs := m.jobsSnapshotLocked()
+	m.dirty = false
+	m.mu.Unlock()
+	err := m.writeJobs(jobs)
+	m.mu.Lock()
+	if err != nil {
+		m.dirty = true
+	} else {
+		m.persistedVer = ver
+		m.writeCount++
+		if m.persistVer != ver {
+			// 落盘期间又有新事件：保住脏位并再排一次防抖。
+			m.dirty = true
+			if m.persistWake != nil {
+				select {
+				case m.persistWake <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}
+	m.mu.Unlock()
+	if err != nil {
+		log.Printf("panel: 保存后台任务状态失败: %v", err)
+	}
 }
 
 func readTaskJobs(path string) (map[string]TaskJob, error) {
@@ -720,10 +816,6 @@ func cloneResultMap(result map[string]any) map[string]any {
 func timePtr(value time.Time) *time.Time { return &value }
 
 func accountTaskUIDDisabled(p *pool.Pool, uid string) bool {
-	for _, account := range p.List() {
-		if account.UID == uid {
-			return account.Disabled
-		}
-	}
-	return true
+	st, ok := p.Status(uid)
+	return !ok || st.Disabled
 }

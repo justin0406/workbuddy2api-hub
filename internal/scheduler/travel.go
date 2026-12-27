@@ -47,7 +47,24 @@ func travelDay(t time.Time) string {
 // 401/查询失败只跳过该账号本轮（不强刷 token，交 22:00 keepalive）；
 // 账号间限速 travelAccountDelay。
 func (s *Scheduler) RunTravelNow() {
-	s.runTravel(context.Background(), false)
+	s.RunTravelNowContext(context.Background())
+}
+
+// RunTravelNowContext 带 ctx 的手动旅行巡检入口：与排程批次共用任务族单飞闸。
+func (s *Scheduler) RunTravelNowContext(ctx context.Context) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	if !s.tryBeginFamily(taskTravel) {
+		log.Printf("scheduler: 旅行巡检已在进行中，跳过本次手动触发")
+		return false
+	}
+	defer s.endFamily(taskTravel)
+	s.runTravel(ctx, false)
+	return true
 }
 
 // runTravel 旅行巡检遍历。spread=true（排程路径）时按账号级偏移错开，见 spread.go。
@@ -55,6 +72,9 @@ func (s *Scheduler) runTravel(ctx context.Context, spread bool) {
 	plan := s.spreadPlan(taskTravel, spread, cst.Now())
 	first := true
 	for _, st := range plan.order(s.cfg.Pool.List()) {
+		if ctx.Err() != nil {
+			return
+		}
 		if st.Disabled {
 			continue
 		}
@@ -72,7 +92,9 @@ func (s *Scheduler) runTravel(ctx context.Context, spread bool) {
 			return // ctx 取消：剩余账号下轮再巡
 		}
 		if !first {
-			time.Sleep(travelAccountDelay)
+			if !sleepCtx(ctx, travelAccountDelay) {
+				return // ctx 取消：不等限速睡满，剩余账号下轮再巡
+			}
 		}
 		first = false
 		s.travelOne(a)

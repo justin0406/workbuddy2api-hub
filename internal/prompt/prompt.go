@@ -403,3 +403,130 @@ func ParseCount() int64 { return bodyParses.Load() }
 
 // ResetParseCount 归零计数（供测试）。
 func ResetParseCount() { bodyParses.Store(0) }
+
+// ── obj 级改写（WB-03）─────────────────────────────────────────────
+//
+// 与 body 级 Rewrite/Append/EnsureSystemFirst 逐语义一致，但直接在
+// upstream.prepareBody 已解析好的 map 上就地改 messages，省掉「prompt 整树往返 +
+// prepareBody 再整树解析」的重复序列化/反序列化。body 级入口保留给 rescue/续写等
+// 仍需要原始字节缓存的路径。
+
+// RewriteObj 在已解析的请求体上执行 Rewrite：删除所有 system/developer 消息，
+// 头部插入单条网关 system；无 messages 字段/类型不符时写为单条 system。
+// 返回是否发生改动（systemPrompt 为空或 obj 为 nil → false）。
+func RewriteObj(obj map[string]any, systemPrompt string) bool {
+	if obj == nil || systemPrompt == "" {
+		return false
+	}
+	msgs, ok := obj["messages"].([]any)
+	if !ok {
+		obj["messages"] = []any{map[string]any{"role": "system", "content": systemPrompt}}
+		return true
+	}
+	kept := make([]any, 0, len(msgs)+1)
+	for _, m := range msgs {
+		mm, ok := m.(map[string]any)
+		if !ok {
+			kept = append(kept, m)
+			continue
+		}
+		role, _ := mm["role"].(string)
+		if role == "system" || role == "developer" {
+			continue
+		}
+		kept = append(kept, m)
+	}
+	rewritten := make([]any, 0, len(kept)+1)
+	rewritten = append(rewritten, map[string]any{"role": "system", "content": systemPrompt})
+	rewritten = append(rewritten, kept...)
+	obj["messages"] = rewritten
+	return true
+}
+
+// AppendObj 在已解析的请求体上执行 Append：开头连续 system/developer 块之后插入
+// 一条网关 system；无 messages 字段/类型不符时写为单条 system。
+func AppendObj(obj map[string]any, systemPrompt string) bool {
+	if obj == nil || systemPrompt == "" {
+		return false
+	}
+	msgs, ok := obj["messages"].([]any)
+	if !ok {
+		obj["messages"] = []any{map[string]any{"role": "system", "content": systemPrompt}}
+		return true
+	}
+	insertAt := 0
+	for _, m := range msgs {
+		mm, ok := m.(map[string]any)
+		if !ok {
+			break
+		}
+		role, _ := mm["role"].(string)
+		if role != "system" && role != "developer" {
+			break
+		}
+		insertAt++
+	}
+	gw := map[string]any{"role": "system", "content": systemPrompt}
+	rewritten := make([]any, 0, len(msgs)+1)
+	rewritten = append(rewritten, msgs[:insertAt]...)
+	rewritten = append(rewritten, gw)
+	rewritten = append(rewritten, msgs[insertAt:]...)
+	obj["messages"] = rewritten
+	return true
+}
+
+// EnsureSystemFirstObj 在已解析的请求体上执行 EnsureSystemFirst：
+//   - 无 messages / 空数组 / 首条不是对象 → 不改动（false）；
+//   - 首条已是 system → 不改动（false）；
+//   - 首条是 developer → 就地改成 system（true）；
+//   - 首条是其他角色 → 最前补一条网关 system（fallback 空用 Degraded，true）。
+func EnsureSystemFirstObj(obj map[string]any, fallback string) bool {
+	if obj == nil {
+		return false
+	}
+	msgs, ok := obj["messages"].([]any)
+	if !ok || len(msgs) == 0 {
+		return false
+	}
+	first, ok := msgs[0].(map[string]any)
+	if !ok {
+		return false
+	}
+	role, _ := first["role"].(string)
+	switch role {
+	case "system":
+		return false
+	case "developer":
+		first["role"] = "system"
+		return true
+	}
+	p := fallback
+	if p == "" {
+		p = Degraded
+	}
+	if p == "" {
+		return false
+	}
+	rewritten := make([]any, 0, len(msgs)+1)
+	rewritten = append(rewritten, map[string]any{"role": "system", "content": p})
+	rewritten = append(rewritten, msgs...)
+	obj["messages"] = rewritten
+	return true
+}
+
+// ApplyOutboundObj 按网关 PromptMode 在已解析的请求体上执行出站系统提示词管线
+// （顺序与旧 handler 侧 body 级调用一致：custom Rewrite / append Append → 统一
+// EnsureSystemFirst）。供 upstream.prepareBody 的 PromptTransform 钩子使用。
+func ApplyOutboundObj(obj map[string]any, mode, text string) {
+	switch mode {
+	case "custom":
+		if text != "" {
+			RewriteObj(obj, text)
+		}
+	case "append":
+		if text != "" {
+			AppendObj(obj, text)
+		}
+	}
+	EnsureSystemFirstObj(obj, text)
+}

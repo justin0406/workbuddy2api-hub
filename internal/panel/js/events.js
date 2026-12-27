@@ -10,9 +10,14 @@
 /* wb-state */ globalThis.eventRows = [];
 // 世代号：5s 轮询与手动筛选并发时，只允许最新一次请求的结果落到表格。
 /* wb-state */ globalThis.eventsLoadSeq = 0;
+// 上次拉取事件的时间与内容签名：自动轮询据此降频（15s）并对无新数据的一轮跳过整表重渲染。
+/* wb-state */ globalThis.eventsPollAt = 0;
+/* wb-state */ globalThis.eventsLastSig = '';
+/* wb-state */ globalThis.eventsRendered = false;
 
 async function loadEvents() {
   const gen = ++eventsLoadSeq;
+  eventsPollAt = Date.now();
   const tb = $('eventTableBody');
   const limit = ($('eventFilterLimit') && $('eventFilterLimit').value) || 100;
   let query = 'limit=' + limit;
@@ -24,7 +29,13 @@ async function loadEvents() {
   try {
     const res = await api('request_logs?' + query);
     if (gen !== eventsLoadSeq) return;
-    rawEventsData = res.entries || [];
+    const nextRows = res.entries || [];
+    const sig = JSON.stringify(nextRows);
+    rawEventsData = nextRows;
+    // 无新事件（轮询常见）：选项与表格都保持原样，跳过重建。
+    if (sig === eventsLastSig && eventsRendered) return;
+    eventsLastSig = sig;
+    eventsRendered = true;
     populateEventFilterOptions(rawEventsData);
     renderEventTable();
   } catch (err) {

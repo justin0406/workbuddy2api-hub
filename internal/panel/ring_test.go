@@ -144,3 +144,53 @@ func TestRingPersistenceFailureStillRetainsLogs(t *testing.T) {
 		t.Fatalf("task line was lost after a failed flush: %v", restored.Snapshot())
 	}
 }
+
+// TestRingPerChannelO1Ordering 每频道独立环形缓冲：容量互不挤占，Snapshot 仍按写入顺序
+// （Seq 升序）跨频道合并，且高频单频道写入不会让其它频道丢行。
+func TestRingPerChannelO1Ordering(t *testing.T) {
+	r := NewRing(4)
+	for i := 0; i < 3; i++ {
+		_, _ = r.Write([]byte(fmt.Sprintf("checkin u%d: ok\n", i))) // task
+	}
+	for i := 0; i < 20; i++ {
+		_, _ = r.Write([]byte(fmt.Sprintf("| #%d | chat\n", i))) // chat 洪峰
+	}
+	_, _ = r.Write([]byte("plain sys line\n"))
+	snap := r.Snapshot()
+	task, chat, sys := 0, 0, 0
+	for i, e := range snap {
+		switch e.Ch {
+		case ChTask:
+			task++
+		case ChChat:
+			chat++
+		case ChSys:
+			sys++
+		}
+		if i > 0 && snap[i-1].Seq >= e.Seq {
+			t.Fatalf("Snapshot 未按 Seq 升序: %d >= %d", snap[i-1].Seq, e.Seq)
+		}
+	}
+	if task != 3 || chat != 4 || sys != 1 {
+		t.Fatalf("channels task=%d chat=%d sys=%d want 3/4/1", task, chat, sys)
+	}
+	// chat 环里应是最近 4 条（#16..#19），最旧 16 条被 O(1) 覆盖淘汰。
+	for _, e := range snap {
+		if e.Ch == ChChat && !strings.Contains(e.Text, "| #") {
+			t.Fatalf("unexpected chat entry: %+v", e)
+		}
+	}
+	// 再写 4 条 chat，确认回绕覆盖后仍是最近 4 条。
+	for i := 20; i < 24; i++ {
+		_, _ = r.Write([]byte(fmt.Sprintf("| #%d | chat\n", i)))
+	}
+	got := []string{}
+	for _, e := range r.Snapshot() {
+		if e.Ch == ChChat {
+			got = append(got, e.Text)
+		}
+	}
+	if len(got) != 4 || !strings.Contains(got[0], "| #20 |") || !strings.Contains(got[3], "| #23 |") {
+		t.Fatalf("chat ring wrap = %v", got)
+	}
+}
