@@ -84,7 +84,7 @@ func (v *bodyView) Obj() (map[string]any, bool) {
 	return obj, true
 }
 
-func (v *bodyView) MarkDirty() { v.objDirty = true }
+func (v *bodyView) MarkDirty()  { v.objDirty = true }
 func (v *bodyView) Dirty() bool { return v.objDirty }
 
 // Flush 把对象改动 Marshal 回 raw（保留对象缓存与 raw 同源）。无改动时零开销。

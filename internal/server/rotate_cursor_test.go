@@ -64,8 +64,8 @@ func TestRotationCursorAllRetryFormsKeepBudget(t *testing.T) {
 		actionWaitAndRetry, actionWaitAndRetry, actionWaitAndRetry, // 14003 busy / slot-wait / 6020 queue
 		actionNextSameAcct, actionNextSameAcct, // 11153 / 11133
 		actionNextModel, actionNextSameAcct, // HTTP 6004 settle / content_blocked rescue
-		actionNextModel,                  // 6004 v4.1→v4 全池改道
-		actionNextSameAcct,               // 首帧否决 content_blocked rescue
+		actionNextModel,                                   // 6004 v4.1→v4 全池改道
+		actionNextSameAcct,                                // 首帧否决 content_blocked rescue
 		actionNextModel, actionNextModel, actionNextModel, // 首帧否决 / 伪流 / 同步 errframe 的 6004 settle
 	}
 	if len(forms) != 15 {
