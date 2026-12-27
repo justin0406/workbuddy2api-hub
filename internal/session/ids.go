@@ -209,6 +209,19 @@ func TurnKey(body []byte) string {
 	if len(body) == 0 {
 		return ""
 	}
+	// 快路径：单遍扫描定位最后一条 role=="user" 的原始 content 区间，不再为读它
+	// 把整份 100~500KB body 解析成结构体（300KB 请求 ~700µs → ~15µs）。扫描器
+	// 走不通时回落整树解析，结果逐字节一致。
+	if idx, raw, ok := jsonscan.LastUserMessage(body); ok {
+		if idx < 0 {
+			return ""
+		}
+		sig := contentSignature(raw)
+		if sig == "" {
+			return ""
+		}
+		return fmt.Sprintf("u%d:%s", idx, sig)
+	}
 	var obj struct {
 		Messages []struct {
 			Role    string          `json:"role"`

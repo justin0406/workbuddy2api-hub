@@ -874,6 +874,12 @@ func ExtractKey(body []byte) string {
 			return ""
 		}
 	}
+	// 派生键快路径：单遍形态扫描直接算 sha256，不再整树 Unmarshal（线上无显式
+	// 会话键的客户端恒走这里，300KB body 可从 ~950µs 降到几十 µs）。扫描器拿不准
+	// 时回落整树解析，结果逐字节一致（对拍见 scan_equiv_test.go）。
+	if key, ok := deriveKeyScan(body); ok {
+		return key
+	}
 	bodyParses.Add(1)
 	var obj map[string]any
 	if err := json.Unmarshal(body, &obj); err != nil {
@@ -903,6 +909,20 @@ func ExtractKey(body []byte) string {
 		return ""
 	}
 	return deriveKey(obj)
+}
+
+// deriveKeyScan 是 deriveKey 的形态扫描快路径：语义与整树 deriveKey 逐字节一致，
+// ok=false 时调用方回落整树解析。空结果（无 user 文本）同样以 ok=true 返回 ""。
+func deriveKeyScan(body []byte) (string, bool) {
+	systemText, firstUserText, callerID, ok := jsonscan.DeriveInput(body)
+	if !ok {
+		return "", false
+	}
+	if firstUserText == "" {
+		return "", true
+	}
+	sum := sha256.Sum256([]byte(callerID + "\x00" + systemText + "\x00" + firstUserText))
+	return derivedKeyPrefix + hex.EncodeToString(sum[:16]), true
 }
 
 // explicitSessionKey 单遍扫描读 5 个显式会话键（顺序与 ExtractKey 一致：
@@ -967,6 +987,10 @@ func IsDerivedKey(key string) bool {
 func DeriveCacheKey(body []byte) string {
 	if len(body) == 0 {
 		return ""
+	}
+	// 与 ExtractKey 同一形态扫描快路径，扫描器拿不准才回落整树解析。
+	if key, ok := deriveKeyScan(body); ok {
+		return key
 	}
 	bodyParses.Add(1)
 	var obj map[string]any
