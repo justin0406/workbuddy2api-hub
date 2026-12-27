@@ -8,10 +8,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/justin0406/workbuddy2api-hub/internal/auth"
 	"github.com/justin0406/workbuddy2api-hub/internal/cst"
+	"github.com/justin0406/workbuddy2api-hub/internal/pool"
 )
 
 // newExportPanel 造一个挂了落盘存储的面板（只测日志导出，不需要 upstream）。
@@ -120,5 +124,56 @@ func TestLogsExportRejectsBadRange(t *testing.T) {
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("%s → status %d want 400", target, rec.Code)
 		}
+	}
+}
+
+// TestLogsExportRequiresBearer 鉴权开启后，导出端点必须带 Bearer 才能拿到 ZIP；
+// 同时钉住前端走 fetch+Authorization（不能用不带头的 location.href / HEAD）。
+func TestLogsExportRequiresBearer(t *testing.T) {
+	enc, err := auth.HashPanelPassword("panel-secret-pass", auth.DefaultPanelRounds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := New(Config{Version: "test", AuthDir: t.TempDir(), Pool: pool.New(""), PasswordHash: enc})
+	store := NewLogStore(t.TempDir(), 7, 0)
+	if store == nil {
+		t.Fatal("NewLogStore 返回 nil")
+	}
+	t.Cleanup(func() { store.Close() })
+	if err := p.Logs().SetLogStore(store); err != nil {
+		t.Fatalf("SetLogStore: %v", err)
+	}
+	store.Append(LogEntry{TS: cst.Now().Add(-time.Minute), Ch: ChSys, Text: "export me"})
+
+	call := func(tok string) *httptest.ResponseRecorder {
+		req := newLoopbackRequest(http.MethodGet, "/panel/api/logs/export?days=1", nil)
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := call(""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("无凭据 status = %d want 401", rec.Code)
+	}
+	rec := call("panel-secret-pass")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("带 Bearer status = %d want 200（body=%s）", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/zip" {
+		t.Fatalf("Content-Type = %q want application/zip", ct)
+	}
+
+	raw, err := os.ReadFile("js/logs.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(raw)
+	if strings.Contains(src, "location.href = url") || strings.Contains(src, "{method: 'HEAD'}") {
+		t.Fatal("logs.js 导出不能用不带 Authorization 的 location.href / HEAD")
+	}
+	if !strings.Contains(src, "h['Authorization'] = 'Bearer ' + k") {
+		t.Fatal("logs.js 日志导出必须携带 Bearer 头")
 	}
 }

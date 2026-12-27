@@ -602,26 +602,36 @@ function fmtBytes(bytes) {
 }
 globalThis.fmtBytes = fmtBytes; /* wb-export */
 /* 运行日志导出：落盘文件按区间打包成 ZIP。
- * 用 location.href 直接触发下载而不是 fetch+blob——落盘包可能几十 MB，
- * blob 会把整包读进内存再复制一份；href 让浏览器原生流式落盘。
- * 失败（落盘未启用 / 区间无数据）时后端回 JSON 错误，浏览器会把它当文件下载，
- * 所以先 HEAD 一次拿状态码，非 2xx 就读回错误文案弹出来。 */
+ * 走 fetch+Bearer→blob 而不是 location.href——启用鉴权后顶层导航带不上
+ * Authorization 头，只会拿到 401（与账号导出同款处理，见 accounts.js）。
+ * 失败（落盘未启用 / 区间无数据）时后端回 JSON 错误，按 JSON 取错误文案。 */
 $('btnLogExport').onclick = async () => {
+  const btn = $('btnLogExport');
   const days = $('logExportDays').value || '3';
   const url = 'api/logs/export?days=' + encodeURIComponent(days);
+  btn.disabled = true;
   try {
-    const resp = await fetch(url, {method: 'HEAD'});
+    const h = {};
+    const k = localStorage.getItem(LS_KEY);
+    if (k) h['Authorization'] = 'Bearer ' + k;
+    const resp = await fetch(url, { headers: h });
     if (!resp.ok) {
-      // HEAD 不带 body，再 GET 一次拿文案（数据量很小：只有一个错误 JSON）。
-      const detail = await fetch(url).then(r => r.text()).catch(() => '');
-      let msg = 'HTTP ' + resp.status;
-      try { msg = JSON.parse(detail).error || msg; } catch (e) { }
-      alert('导出失败：' + msg);
+      const d = await resp.json().catch(() => ({}));
+      alert('导出失败：' + (d.error || ('HTTP ' + resp.status)));
       return;
     }
-    location.href = url;
+    const cd = resp.headers.get('Content-Disposition') || '';
+    const m = /filename="([^"]+)"/.exec(cd);
+    const blobUrl = URL.createObjectURL(await resp.blob());
+    const a = document.createElement('a');
+    a.href = blobUrl;
+    a.download = m ? m[1] : ('panel-logs-' + days + 'd.zip');
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
   } catch (e) {
     alert('导出失败：' + e);
+  } finally {
+    btn.disabled = false;
   }
 };
 
