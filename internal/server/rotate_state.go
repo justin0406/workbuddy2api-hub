@@ -188,3 +188,57 @@ func (s *rotateState) nextBackoff(ctx context.Context) bool {
 	s.rotateStep++
 	return rotateBackoff(n, ctx)
 }
+
+// attemptAction 是轮转循环每一轮结束后的显式动作（报告 §6.2）：替换旧实现里散落
+// 的 15 处 `i--` 魔术写法。动作只决定「这一轮是否消耗 MaxRotate 槽位」以及语义
+// 归类——真实的账号/模型/退避状态迁移仍由调用点按原顺序完成，行为逐字不变。
+type attemptAction int
+
+const (
+	// actionConsumeSlot 普通一轮：推进 MaxRotate 槽位（默认，零值）。
+	actionConsumeSlot attemptAction = iota
+	// actionNextSameAcct 同号重放/抢救重试：不消耗槽位（原 i--）。
+	actionNextSameAcct
+	// actionNextAcct 换号（account-first 6004 换号预算已记账）：不消耗槽位。
+	actionNextAcct
+	// actionNextModel 换模型（6004 降级链 / 无号降级 / 链尾回原模型）：不消耗槽位。
+	actionNextModel
+	// actionWaitAndRetry 等待资源后再试（14003 busy-wait / 在途槽位等待 / 6020 排队）：
+	// 不消耗槽位。
+	actionWaitAndRetry
+	// actionStop 终止轮转（走末端错误）。
+	actionStop
+)
+
+// consumesSlot 报告该动作是否消耗一个 MaxRotate 槽位（等价于旧 for 的 i++ 是否生效）。
+func (a attemptAction) consumesSlot() bool { return a == actionConsumeSlot }
+
+// rotationCursor 是轮转循环的显式槽位游标：
+//
+//	for ; cur.more(); cur.step() {
+//	    cur.action = actionConsumeSlot
+//	    ...
+//	    cur.action = actionNextModel // 原 i--
+//	    continue
+//	}
+//
+// step 在每个 continue/循环尾执行：只有 actionConsumeSlot 推进 slots，其它动作等价
+// 于原来的「i-- 后再 i++」= 净不变。循环终止条件仍只看 slots < max（与原
+// `i < MaxRotate` 一致），硬闸仍由 rotateState.hardGateTripped 单独裁决。
+type rotationCursor struct {
+	slots  int
+	max    int
+	action attemptAction
+}
+
+func newRotationCursor(max int) *rotationCursor {
+	return &rotationCursor{max: max}
+}
+
+func (c *rotationCursor) more() bool { return c.slots < c.max }
+
+func (c *rotationCursor) step() {
+	if c.action.consumesSlot() {
+		c.slots++
+	}
+}
