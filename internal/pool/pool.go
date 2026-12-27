@@ -947,7 +947,8 @@ func (p *Pool) Remove(uid string) *auth.Auth {
 // 调用方必须已持有 p.mu；Add 与 SyncToDir 共用此 upsert 逻辑。
 func (p *Pool) upsertLocked(a *auth.Auth) {
 	if e, ok := p.byUID[a.UID]; ok {
-		e.a = a // 保留 credits/cooling 状态
+		e.a = a                        // 保留 credits/cooling 状态
+		p.recomputeEntryRulesLocked(e) // realm 可能变了（重启占位凭证、换域重登）
 		return
 	}
 	if e, ok := p.parked[a.UID]; ok {
@@ -955,10 +956,13 @@ func (p *Pool) upsertLocked(a *auth.Auth) {
 		delete(p.parked, a.UID)
 		e.a = a
 		p.byUID[a.UID] = e
+		p.recomputeEntryRulesLocked(e)
 		p.dirty.Store(true)
 		return
 	}
-	p.byUID[a.UID] = &entry{a: a}
+	e := &entry{a: a}
+	p.byUID[a.UID] = e
+	p.recomputeEntryRulesLocked(e)
 }
 
 // maxParked 暂存条目上限：外部脚本反复轮换大批账号时不让内存无界增长；满了就不再暂存（照旧删）。
@@ -988,6 +992,12 @@ func (p *Pool) Reconcile(a *auth.Auth) ReconcileResult {
 	cur := e.a
 	p.mu.Unlock()
 	if cur.AdoptNewer(a) {
+		// AdoptNewer 会原地覆盖 Domain / realm：换域重登后规则缓存须按新 realm 重算。
+		p.mu.Lock()
+		if curE, ok := p.byUID[a.UID]; ok && curE == e {
+			p.recomputeEntryRulesLocked(e)
+		}
+		p.mu.Unlock()
 		// 换上磁盘上更新的令牌（典型为面板重登）⇒ RT 链路重新被证明：撤掉「不可续期」
 		// 与 12153 连坐计数。不清的话重登后的号会一直挂 renew_dead，还可能因此被
 		// 保活排除在外，永远等不到那次能清它的 refresh（issue #370）。
