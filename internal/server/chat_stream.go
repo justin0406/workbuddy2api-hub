@@ -24,7 +24,6 @@ func (r *chatRun) handleStreamSuccess(acct *auth.Auth, rc io.ReadCloser) runFlow
 	h, w := r.h, r.w
 	st := r.st
 	rot := r.rot
-	cur := r.cur
 	peek := r.peek
 	realm := r.realm
 	bareModel := r.bareModel
@@ -119,97 +118,7 @@ func (r *chatRun) handleStreamSuccess(acct *auth.Auth, rc io.ReadCloser) runFlow
 	r.openCont = cont // 重开之后仍是这一条（无重开时是幂等赋值）
 	var hv *upstream.HeadVetoError
 	if errors.As(sErr, &hv) {
-		// 客户端一个字节没收到，但续写层在首帧之前可能已经跑完过一段（零输出的首段
-		// 触发了救援重发、救援段才吐出 error 帧）：那一段已经计费，照实记账。
-		bd, bc, _, bhc := billedDelta(cont.billedUsage())
-		r.recordAttempt(acct.UID, bd, bc, bhc, r.attemptStarted, 0)
-		st.status = http.StatusServiceUnavailable
-		st.outcome = reqlog.OutcomeStreamError
-		// 上游 body 是活的（200 长流），随轮转立即关闭，不留给函数末尾的 defer 堆 fd。
-		rc.Close()
-		// 续写层也随轮转立即关（停 open 定时器、排掉在途续写段），本块所有出口都覆盖。
-		r.closeStreamCont()
-		frameKind := upstream.ErrNone
-		if hv.Payload != "" {
-			frameKind = upstream.FrameKind(hv.Payload)
-		}
-		if frameKind == upstream.ErrContentBlocked {
-			// 与 HTTP 400 的 content_blocked 同口径：客户端一个字节没收到，
-			// 抢救阶梯（拆分/下移 system、最后整段改写）仍可重发。此前这里
-			// 直接 forget + 400，同样的误报在流式请求上就没有第二次机会。
-			if r.rescueBlocked() {
-				rot.untry(acct.UID, r.curModel)
-				r.releaseHeld()
-				cur.action = actionNextSameAcct
-				return flowContinue
-			}
-			// 抢救用完/不适用：本条输入的抢救形态被判失效，别再重放。
-			h.rescue.forget(r.rescueKeyOf())
-			r.rescueInvalidated = true
-		}
-		if _, requestLevel := requestErrorCodes[frameKind]; requestLevel {
-			// 请求级错误与账号无关：只释放租约、不解绑会话，同 HTTP 路径的 11115 / 图片无效 / 11148。
-			r.failKeepBinding(acct.UID)
-		} else {
-			r.fail(acct.UID)
-		}
-		if hv.Payload == "" {
-			// 零有效帧：上游缺陷，不是账号的问题（不罚号），但换号值得一试。
-			r.lastErr = sErr
-			log.Printf("WARN: [server] stream acct=%s model=%s: empty upstream stream (no byte written, rotating)", logfmt.Label(acct.UID, acct.Nickname), bareModel)
-		} else {
-			// 帧内错误没有独立 HTTP 状态：末端映射只看 Kind，Status 仅作信封占位。
-			kind := frameKind
-			// 与 HTTP ≥400 路径同口径：模型级冷却按本轮实际出站的模型（帧内 6004
-			// 出现在降级重试上时，撞墙的是等价模型，不是请求原模型）。
-			h.applyErrorPolicy(acct.UID, kind, hv.Payload, r.curModel, nil)
-			// 6004 与 HTTP ≥400 路径完全同口径：先换号/先换模型、v4.1→v4 全池
-			// 改道、accountBudget 预算、重置时刻回写本地账本，全部走同一个
-			// settleModelRateLimit。首帧否决只是「同一个错误的另一种信封」，
-			// 不能因为传输形态不同就退化成只认一个特例的简化版。
-			// 限流事件在这里也记一笔：429 根本不进 settle（settle 只管 6004 的
-			// 路由），漏了它限流页就只剩模型级那半边。
-			if kind == upstream.ErrSoftRate {
-				source := ratelimit.LimitSourceUpstream429
-				code := 429
-				if upstream.IsModelRateLimit(hv.Payload) {
-					source, code = ratelimit.LimitSourceUpstream6004, 6004
-				}
-				resetAt, _ := upstream.ParseRateReset(hv.Payload)
-				h.recordUpstreamLimitEvent(realm, acct.UID, r.curModel, source, code, hv.Payload, resetAt)
-			}
-			if kind == upstream.ErrSoftRate && upstream.IsModelRateLimit(hv.Payload) &&
-				!upstream.IsModelBusy(hv.Payload) {
-				if act := r.settleModelRateLimit(acct, hv.Payload, 0, r.limitOrder); act != actionStop {
-					cur.action = act
-					return flowContinue
-				}
-			}
-			// 请求本身的错误（内容拦截 / 超长 / 参数 / 工具定义……）以「200 + 首帧 error 帧」
-			// 出现时与 HTTP ≥400 路径同口径：同一 body 换任何账号都是同一个拒绝，立即回 400
-			// 并透传 error 帧原文。否则轮转额度烧完后落到末端 503 no_healthy_account，
-			// 客户端把必然失败的请求当可重试反复重发。客户端一个字节都没收到，状态码还能改。
-			if code, ok := requestErrorCodes[kind]; ok {
-				log.Printf("WARN: [server] stream acct=%s model=%s: request-level error frame before first byte kind=%s payload=%s (not rotating)",
-					logfmt.Label(acct.UID, acct.Nickname), bareModel, kind, logfmt.Truncate(hv.Payload, 200))
-				writeOpenAIErrorHint(w, http.StatusBadRequest, code, hv.Payload,
-					h.hintOf(kind, hv.Payload, bareModel, reqHasImage, nil))
-				st.status = http.StatusBadRequest
-				st.outcome = reqlog.OutcomeHTTPError
-				return flowReturn
-			}
-			r.lastErr = &upstream.Error{Kind: kind, Msg: hv.Payload}
-			log.Printf("WARN: [server] stream acct=%s model=%s: upstream error frame before first byte kind=%s payload=%s (rotating)",
-				logfmt.Label(acct.UID, acct.Nickname), bareModel, kind, logfmt.Truncate(hv.Payload, 200))
-			// 11140 风控限制与 HTTP 路径同口径：就地停手，不把下一个号也送进去。
-			if h.noteRestriction(acct, kind, hv.Payload) {
-				return flowBreak
-			}
-		}
-		if !rot.nextBackoff(r.req.Context()) {
-			return flowBreak // ctx 取消：终止轮转（首帧否决换号退避）
-		}
-		return flowContinue
+		return r.handleHeadVeto(acct, hv, cont, rc, sErr)
 	}
 	// 末帧 usage 缺失 + 见过工具调用分片 = 上游把流剪在 usage 之前结束，客户端拿到的
 	// 参数可能半截（客户端侧报「action arrived cut off partway through」就是它）。

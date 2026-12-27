@@ -10,7 +10,6 @@ import (
 	"github.com/justin0406/workbuddy2api-hub/internal/auth"
 	"github.com/justin0406/workbuddy2api-hub/internal/logfmt"
 	"github.com/justin0406/workbuddy2api-hub/internal/pool"
-	"github.com/justin0406/workbuddy2api-hub/internal/ratelimit"
 	"github.com/justin0406/workbuddy2api-hub/internal/reqlog"
 	"github.com/justin0406/workbuddy2api-hub/internal/upstream"
 )
@@ -23,13 +22,10 @@ func (r *chatRun) handleSyncSuccess(acct *auth.Auth, rc io.ReadCloser) runFlow {
 	h, w := r.h, r.w
 	st := r.st
 	rot := r.rot
-	cur := r.cur
-	realm := r.realm
 	bareModel := r.bareModel
 	modelEcho := r.modelEcho
 	clientIP := r.clientIP
 	declaredTools := r.declaredTools
-	reqHasImage := r.reqHasImage
 	peek := r.peek
 	sessKey := r.sessKey
 	cacheKeyID := r.cacheKeyID
@@ -81,58 +77,7 @@ func (r *chatRun) handleSyncSuccess(acct *auth.Auth, rc io.ReadCloser) runFlow {
 			// 全池逐个罚一遍，最后只剩一个 503 no_healthy_account。
 			var fe *upstream.StreamFrameError
 			if errors.As(aerr, &fe) {
-				kind := fe.Kind()
-				if kind == upstream.ErrContentBlocked {
-					h.rescue.forget(r.rescueKeyOf())
-					r.rescueInvalidated = true
-				}
-				if _, requestLevel := requestErrorCodes[kind]; requestLevel {
-					// 请求级错误与账号无关：只释放租约、不解绑会话。
-					r.failKeepBinding(acct.UID)
-				} else {
-					r.fail(acct.UID)
-				}
-				if code, ok := requestErrorCodes[kind]; ok {
-					log.Printf("WARN: [server] pseudo-stream acct=%s model=%s: request-level error frame kind=%s payload=%s (not rotating)",
-						logfmt.Label(acct.UID, acct.Nickname), bareModel, kind, logfmt.Truncate(fe.Payload, 200))
-					// 已提交响应头（聚合期间补过注释帧）时，writeOpenAIErrorHint 会自动
-					// 降级成协议内 error 帧，不会往 200 SSE 里塞 JSON。
-					writeOpenAIErrorHint(w, http.StatusBadRequest, code, fe.Payload,
-						h.hintOf(kind, fe.Payload, bareModel, reqHasImage, nil))
-					st.status = http.StatusBadRequest
-					st.outcome = reqlog.OutcomeHTTPError
-					return flowReturn
-				}
-				// 与 HTTP ≥400 路径同口径：模型级冷却按本轮实际出站的模型记账。
-				h.applyErrorPolicy(acct.UID, kind, fe.Payload, r.curModel, nil)
-				if kind == upstream.ErrSoftRate {
-					source := ratelimit.LimitSourceUpstream429
-					code := 429
-					if upstream.IsModelRateLimit(fe.Payload) {
-						source, code = ratelimit.LimitSourceUpstream6004, 6004
-					}
-					resetAt, _ := upstream.ParseRateReset(fe.Payload)
-					h.recordUpstreamLimitEvent(realm, acct.UID, r.curModel, source, code, fe.Payload, resetAt)
-				}
-				if kind == upstream.ErrSoftRate && upstream.IsModelRateLimit(fe.Payload) &&
-					!upstream.IsModelBusy(fe.Payload) {
-					if act := r.settleModelRateLimit(acct, fe.Payload, 0, r.limitOrder); act != actionStop {
-						cur.action = act
-						return flowContinue
-					}
-				}
-				r.lastErr = &upstream.Error{Kind: kind, Msg: fe.Payload}
-				log.Printf("WARN: [server] pseudo-stream acct=%s model=%s: upstream error frame kind=%s payload=%s (rotating)",
-					logfmt.Label(acct.UID, acct.Nickname), bareModel, kind, logfmt.Truncate(fe.Payload, 200))
-				// 11140 风控限制与 HTTP / 首帧否决路径同口径：就地停手，
-				// 不把下一个号也送进去。
-				if h.noteRestriction(acct, kind, fe.Payload) {
-					return flowBreak
-				}
-				if !rot.nextBackoff(r.req.Context()) {
-					return flowBreak // ctx 取消：终止轮转（流内错误帧换号退避）
-				}
-				return flowContinue
+				return r.handleStreamFrameError(fe, acct, "pseudo-stream")
 			}
 			// 非错误帧的聚合失败（断流 / 解析失败）：客户端零内容，罚号并换号。
 			r.fail(acct.UID)
@@ -198,59 +143,7 @@ func (r *chatRun) handleSyncSuccess(acct *auth.Auth, rc io.ReadCloser) runFlow {
 			// 写回去（修复前额度错误被静默吞掉，账号不罚也不换）。
 			var fe *upstream.StreamFrameError
 			if errors.As(aerr, &fe) {
-				kind := fe.Kind()
-				st.status = http.StatusServiceUnavailable
-				st.outcome = reqlog.OutcomeStreamError
-				if kind == upstream.ErrContentBlocked {
-					h.rescue.forget(r.rescueKeyOf())
-					r.rescueInvalidated = true
-				}
-				if _, requestLevel := requestErrorCodes[kind]; requestLevel {
-					// 请求级错误与账号无关：只释放租约、不解绑会话，
-					// 与 HTTP ≥400 / 首帧否决路径同口径。
-					r.failKeepBinding(acct.UID)
-				} else {
-					r.fail(acct.UID)
-				}
-				if code, ok := requestErrorCodes[kind]; ok {
-					log.Printf("WARN: [server] sync acct=%s model=%s: request-level error frame kind=%s payload=%s (not rotating)",
-						logfmt.Label(acct.UID, acct.Nickname), bareModel, kind, logfmt.Truncate(fe.Payload, 200))
-					writeOpenAIErrorHint(w, http.StatusBadRequest, code, fe.Payload,
-						h.hintOf(kind, fe.Payload, bareModel, reqHasImage, nil))
-					st.status = http.StatusBadRequest
-					st.outcome = reqlog.OutcomeHTTPError
-					return flowReturn
-				}
-				// 与 HTTP ≥400 路径同口径：模型级冷却按本轮实际出站的模型记账。
-				h.applyErrorPolicy(acct.UID, kind, fe.Payload, r.curModel, nil)
-				if kind == upstream.ErrSoftRate {
-					source := ratelimit.LimitSourceUpstream429
-					code := 429
-					if upstream.IsModelRateLimit(fe.Payload) {
-						source, code = ratelimit.LimitSourceUpstream6004, 6004
-					}
-					resetAt, _ := upstream.ParseRateReset(fe.Payload)
-					h.recordUpstreamLimitEvent(realm, acct.UID, r.curModel, source, code, fe.Payload, resetAt)
-				}
-				if kind == upstream.ErrSoftRate && upstream.IsModelRateLimit(fe.Payload) &&
-					!upstream.IsModelBusy(fe.Payload) {
-					if act := r.settleModelRateLimit(acct, fe.Payload, 0, r.limitOrder); act != actionStop {
-						cur.action = act
-						return flowContinue
-					}
-				}
-				r.lastErr = &upstream.Error{Kind: kind, Msg: fe.Payload}
-				log.Printf("WARN: [server] sync acct=%s model=%s: upstream error frame kind=%s payload=%s (rotating)",
-					logfmt.Label(acct.UID, acct.Nickname), bareModel, kind, logfmt.Truncate(fe.Payload, 200))
-				// 11140 风控限制与 HTTP / 首帧否决路径同口径：就地停手，
-				// 不把下一个号也送进去。
-				if h.noteRestriction(acct, kind, fe.Payload) {
-					return flowBreak
-				}
-				if !rot.nextBackoff(r.req.Context()) {
-					return flowBreak // ctx 取消：终止轮转（流内错误帧换号退避）
-				}
-				return flowContinue
+				return r.handleStreamFrameError(fe, acct, "sync")
 			}
 			// 上游流解析失败：客户端还没看到任何输出，回 502 并告知原因。
 			// 与流式空流那条 WARN 对称——此前这条只写响应不落日志，运维侧只能看到

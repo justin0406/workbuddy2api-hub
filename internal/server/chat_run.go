@@ -69,16 +69,32 @@ type chatRun struct {
 	openCont *continueReader
 
 	// 轮转循环的一次性状态与末端错误归因。
-	lastErr              error
-	modelBlock           pool.ModelBlockStatus
-	noPick               pool.NoPick
-	noPickFailed         bool
-	busyWaited           bool
-	queueWaited          bool
-	slotWaited           bool
-	afterToolsApplied    bool
+	// lastErr 携带最近一次上游/传输层错误（末端映射与冷却时长共用）。
+	lastErr error
+	// modelBlock 记录本次是否因「模型级冷却」而选不到号（acct==nil 分支填充）。
+	// 默认零值 Blocked=false = 按既有的"没有可用账号"口径报错。
+	modelBlock pool.ModelBlockStatus
+	// noPick 选号失败的成因拆解（issue #276）：15 个号有余额却只看到
+	// no_healthy_account 时，得能从响应本身看出是谁挡的（保留积分/保底/在途/冷却/已试过）。
+	noPick pool.NoPick
+	// noPickFailed 本请求是否在选号处失败过。日志等错误码定稿后再打：规则全量拒绝
+	// 走的是 400 model_not_allowed，不是 503（issue #304）。
+	noPickFailed bool
+	// busyWaited 本次请求是否已经为「模型繁忙」等过一轮（issue #46，见 acct==nil 分支）。
+	busyWaited bool
+	// queueWaited 本次请求是否已经为 6020/6021 渠道排队等过一轮（见 ErrUpstreamBusy 分支）。
+	queueWaited bool
+	// slotWaited 本次请求是否已经为「号都在途占满」等过一轮名额（issue #117）。
+	slotWaited bool
+	// afterToolsApplied 本次请求是否已做过 11153 修复（工具结果与尾部 user 之间
+	// 插空 assistant，见 upstream/aftertools.go）。只做一次：形态修过仍被拒就是
+	// 同一形态的确定性拒绝，重复插只会改坏历史。
+	afterToolsApplied bool
+	// promptTooLongRetried 11115 降额重试只做一次（每请求）：同一份 body 只压一次
+	// max_tokens 才有意义，压两次等于把输出上限反复砍半。
 	promptTooLongRetried bool
-	limitOrder           string
+	// limitOrder 本轮 6004 处理顺序（锚在原请求模型，见 selectAccount）。
+	limitOrder string
 
 	// 提示词改写与内容抢救记忆。
 	origBody          []byte
