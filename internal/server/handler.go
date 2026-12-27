@@ -348,6 +348,9 @@ type Handler struct {
 	inflightBody atomic.Int64
 	// inflightReq 全局在途请求数（上限兜底，见 ServeHTTP）。
 	inflightReq atomic.Int64
+	// tracePaths 需要挂 requestTrace 的入站路径集合（WB-18：由 routes.go 路由表派生，
+	// 替代手抄 isChatEntry——口径见 routes.go 注释）。
+	tracePaths map[string]bool
 }
 
 // NewHandler 构建 handler。
@@ -377,74 +380,17 @@ func NewHandler(cfg Config) *Handler {
 		respStore:    newResponsesStoreSized(cfg.ResponsesStoreMaxBytes),
 	}
 	h.budget.setGuards(cfg.BurstCreditLimit, cfg.CacheLowRate)
-	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletions))
-	h.mux.HandleFunc("POST /v1/responses", h.withAuth(h.responses))
-	// Codex 客户端在 supports_websockets/prefer_websockets 时先探 GET /v1/responses 升级 WS。
-	// 本网关不做连接内 previous_response_id 复用，回 426 让它立刻粘性回落 HTTPS。
-	h.mux.HandleFunc("GET /v1/responses", h.withAuth(h.responsesWebsocketUnsupported))
-	// Responses 子资源：只有显式 store=true（或带 previous_response_id 续链）的请求
-	// 才有档案，其余一律 404（见 responses.go 的 responses_store 段落）。
-	h.mux.HandleFunc("GET /v1/responses/{response_id}", h.withAuth(h.responsesGet))
-	h.mux.HandleFunc("DELETE /v1/responses/{response_id}", h.withAuth(h.responsesDelete))
-	h.mux.HandleFunc("POST /v1/responses/{response_id}/cancel", h.withAuth(h.responsesCancel))
-	h.mux.HandleFunc("GET /v1/responses/{response_id}/input_items", h.withAuth(h.responsesInputItems))
-	h.mux.HandleFunc("POST /v1/images/generations", h.withAuth(func(w http.ResponseWriter, r *http.Request) { h.images(w, r, false) }))
-	h.mux.HandleFunc("POST /v1/images/edits", h.withAuth(func(w http.ResponseWriter, r *http.Request) { h.images(w, r, true) }))
-	// 视频生成：上游 /v2/videos/* 是异步任务，网关拆成「提交 / 查任务」两个入口
-	// （同步等待由 wait / timeout_seconds 控制），见 videos.go 文件头。
-	// POST /v1/videos 与 GET /v1/videos/{id}/content 是 OpenAI Videos 资源的标准路径，
-	// 与下面三条自解释路径共用同一份实现（OpenAI 那套已于 2026-09-24 关停，形状仍在 SDK 里）。
-	h.mux.HandleFunc("POST /v1/videos", h.withAuth(h.videos))
-	h.mux.HandleFunc("POST /v1/videos/generations", h.withAuth(h.videos))
-	h.mux.HandleFunc("POST /v1/videos/tasks", h.withAuth(h.videoTasks))
-	h.mux.HandleFunc("GET /v1/videos/{task_id}/content", h.withAuth(h.videoContent))
-	h.mux.HandleFunc("GET /v1/videos/{task_id}", h.withAuth(h.videoTask))
-	h.mux.HandleFunc("POST /v1/3d/generations", h.withAuth(h.threeDGenerations))
-	h.mux.HandleFunc("POST /v1/3d/tasks", h.withAuth(h.threeDTasks))
-	h.mux.HandleFunc("GET /v1/3d/{job_id}", h.withAuth(h.threeDTasks))
-	// MCP（Streamable HTTP 子集，JSON-RPC 2.0）：把本网关的媒体能力做成工具面，见 mcp.go。
-	h.mux.HandleFunc("POST /mcp", h.withAuth(h.mcpPost))
-	h.mux.HandleFunc("GET /mcp", h.mcpMethodNotAllowed)
-	// 实验特性：OpenAI 兼容嵌入（features.embeddings_enabled，默认关闭；关着时回 403）。
-	h.mux.HandleFunc("POST /v1/embeddings", h.withAuth(h.embeddings))
-	// 实验特性：水印裁切（features.watermark_strip_enabled，默认关闭；关着时回 403）。
-	h.mux.HandleFunc("POST /v1/images/strip-watermark", h.withAuth(h.watermarkStrip))
-	// 实验特性：官方语音端点（features.tts_enabled / asr_enabled，默认关闭；关着时回 403）。
-	// 协议来自官方桌面端包的静态反查（见 upstream/speech.go 文件头），已用真号跑通 TTS→ASR。
-	h.mux.HandleFunc("POST /v1/audio/speech", h.withAuth(h.speech))
-	h.mux.HandleFunc("POST /v1/audio/transcriptions", h.withAuth(h.transcriptions))
-	h.mux.HandleFunc("POST /v1/messages", h.withAnthropicAuth(h.messages))
-	h.mux.HandleFunc("POST /messages", h.withAnthropicAuth(h.messages))
-	// Claude Code 上下文将满时会调官方计数端点，上游没有对应接口，这里本地估算
-	// （见 messages.go:countTokens）。缺这个端点客户端直接报错。
-	h.mux.HandleFunc("POST /v1/messages/count_tokens", h.withAnthropicAuth(h.countTokens))
-	h.mux.HandleFunc("POST /messages/count_tokens", h.withAnthropicAuth(h.countTokens))
-	// 官方 agenttool 联网检索/抓页的网关透传（非对话端点，与 images 同套取号/失败处置）。
-	h.mux.HandleFunc("POST /v1/search", h.withAuth(h.search))
-	// DeepSeek Fetch API 形状（DSH 的 web-deepseek-api 把 /search 与 /fetch 指向同一 base）。
-	h.mux.HandleFunc("POST /v1/fetch", h.withAuth(h.fetch))
-	// DeepSeek 官方形状的别名：官方文档的端点是 {base}/v1/tools/search 与
-	// {base}/v1/tools/fetch，与上面两条同一份实现（形状差异见 search.go 的兼容层）。
-	// 别名不是「风格冗余」：dsh-free-search 的 deepseekToolsEndpoint() 会把用户填的
-	// .../v1 强制改写成 .../v1/tools/search，用户无法靠配置绕开；照官方文档填 base
-	// 的客户端同样只会打这个路径。缺了它，这些调用方只能靠「粘贴完整端点」绕。
-	h.mux.HandleFunc("POST /v1/tools/search", h.withAuth(h.search))
-	h.mux.HandleFunc("POST /v1/tools/fetch", h.withAuth(h.fetch))
-	// POST /v2/chat/busy：官方客户端的「模型忙」预检（国区上游 200、国际版上游 404，
-	// 见 busy.go 文件头）。本地按池台账算，不打上游。
-	h.mux.HandleFunc("POST /v2/chat/busy", h.withAuth(h.chatBusy))
-	// /v1/models 是双协议共用端点：Anthropic 官方 SDK 用 x-api-key，
-	// OpenAI 系客户端用 Bearer，两种携带方式都必须放行（见 withDualAuth）。
-	h.mux.HandleFunc("GET /v1/models", h.withDualAuth(h.models))
-	// Codex 原生模型目录（issue #406）：{"models":[...]}，供 Codex 桌面端的 model_catalog_url 拉取。
-	h.mux.HandleFunc("GET /codex/models", h.withAuth(h.codexModels))
-	h.mux.HandleFunc("GET /v1/capacity", h.withAuth(h.capacity))
-	h.mux.HandleFunc("GET /status", h.withAuth(h.status))
-	h.mux.HandleFunc("GET /healthz", h.healthz)
-	// 认证债务 / 代理池健康是两条独立的告警维度：用 HTTP 状态码给 Kuma 这类探活直接用，
-	// 不必依赖 JSON path 查询（不同版本面板的 JSON 断言支持不一致）。
-	h.mux.HandleFunc("GET /healthz/auth", h.healthzAuth)
-	h.mux.HandleFunc("GET /healthz/proxy", h.healthzProxy)
+	// WB-18：路由表驱动注册 + 同一张表派生 trace 路径集合与面板保留根。
+	h.tracePaths = make(map[string]bool)
+	for _, rt := range handlerRoutes {
+		if rt.enabled != nil && !rt.enabled(h) {
+			continue
+		}
+		h.mux.HandleFunc(rt.pattern, rt.build(h))
+		if rt.trace {
+			h.tracePaths[routePath(rt.pattern)] = true
+		}
+	}
 	if cfg.Panel != nil {
 		base, perr := NormalizePanelPath(cfg.PanelPath)
 		if perr != nil {
@@ -453,13 +399,6 @@ func NewHandler(cfg Config) *Handler {
 		h.panelBase = base
 		// 自定义路径时面板看到的仍是 /panel/*（内部路由与白名单按它写死）。
 		h.mux.Handle(base+"/", panelAt(base, cfg.Panel))
-	}
-	if cfg.AdminEnabled {
-		h.mux.HandleFunc("POST /admin/tasks/{name}/run",
-			h.withAuth(h.audit("task.run", auditPathValue("name"), h.adminTaskRun)))
-	}
-	if cfg.MetricsEnabled {
-		h.mux.HandleFunc("GET /metrics", h.withAuth(h.promMetrics))
 	}
 	return h
 }
@@ -480,11 +419,8 @@ func NewHandler(cfg Config) *Handler {
 // GET 的查询路径（/v1/videos/{id}、/content）刻意不在表里：ServeHTTP 只对 POST 挂
 // trace，轮询不扣费，进归档只会把一次生成摊成 N 条 0 积分记录。
 // reservedPanelRoots 面板 path 不能占用的既有顶层路由首段（占了会被既有路由遮蔽
-// 或反过来遮它）。对照 NewHandler 里注册的全部顶层 pattern。
-var reservedPanelRoots = map[string]bool{
-	"v1": true, "v2": true, "admin": true, "healthz": true, "metrics": true,
-	"status": true, "mcp": true, "messages": true, "codex": true,
-}
+// 或反过来遮它）。WB-18：由 routes.go 的 handlerRoutes 表派生，不再手抄。
+var reservedPanelRoots = buildReservedPanelRoots(handlerRoutes)
 
 // NormalizePanelPath 归一化 panel.path：空 = "/panel"；否则必须以 / 开头、去掉尾
 // 斜杠、每段只允许 [A-Za-z0-9_-]，且首段不能撞既有顶层路由。配置层与挂载点同一口径。
@@ -537,19 +473,6 @@ func (h *Handler) isPanelPath(p string) bool {
 	return strings.HasPrefix(p, base+"/")
 }
 
-func isChatEntry(path string) bool {
-	switch path {
-	case "/v1/chat/completions", "/v1/responses", "/v1/messages", "/messages",
-		"/v1/images/generations", "/v1/images/edits",
-		"/v1/videos", "/v1/videos/generations", "/v1/videos/tasks",
-		"/v1/3d/generations", "/v1/3d/tasks",
-		"/v1/search", "/v1/fetch", "/v1/tools/search", "/v1/tools/fetch", "/v1/embeddings",
-		"/v1/audio/speech", "/v1/audio/transcriptions":
-		return true
-	}
-	return false
-}
-
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 全局在途请求上限（SSE 写超时之外的兜底）：慢客户端 / 挂死的上游不再无限占
 	// goroutine、上游连接与账号在途名额。/healthz 豁免，探活不能被业务流量挤掉。
@@ -582,7 +505,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(obs, http.StatusForbidden, "ip_blocked", "client IP is blocked by gateway policy")
 		return
 	}
-	if h.cfg.RequestLog != nil && r.Method == http.MethodPost && isChatEntry(r.URL.Path) {
+	if h.cfg.RequestLog != nil && r.Method == http.MethodPost && h.tracePaths[r.URL.Path] {
 		trace := &requestTrace{id: reqlog.NewRequestID(), start: time.Now(), path: r.URL.Path}
 		if h.loadLive().RecordClientInfo {
 			trace.captureClientInfo(r)
@@ -3111,7 +3034,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 							break // 客户端已断连：不必再等
 						}
 						queueWaited = true
-						rot.untry(acct.UID, curModel) // 排队不是账号过错：等完允许再试同一个号
+						rot.untry(acct.UID, curModel)   // 排队不是账号过错：等完允许再试同一个号
 						cur.action = actionWaitAndRetry // 等待不算一次换号：槽位留给真正的尝试
 						continue
 					}
