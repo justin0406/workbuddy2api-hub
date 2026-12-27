@@ -208,7 +208,7 @@ type chatStatsReader struct {
 
 // newChatStatsReaderSince 以 since 为 TTFB 计时起点（通常是请求进入 handler 的时刻）。
 func newChatStatsReaderSince(r io.Reader, since time.Time) *chatStatsReader {
-	return &chatStatsReader{br: bufio.NewReaderSize(r, 64*1024), start: since}
+	return &chatStatsReader{br: bufio.NewReaderSize(r, sseReadBufSize), start: since}
 }
 
 // TTFB 返回首个 data 帧到达耗时；无帧时为 0。

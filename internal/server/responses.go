@@ -2232,6 +2232,25 @@ func (w *responsesWriter) emitFailed(errObj any) error {
 	})
 }
 
+// writeEventSSEFrame 分段写出一个命名 SSE 事件：`event: <event>\ndata: <raw>\n\n`。
+// 原先整段字符串拼接每次复制 raw；net/http 自带缓冲，分段写不增加系统调用。
+func writeEventSSEFrame(w io.Writer, event string, raw []byte) error {
+	if _, err := io.WriteString(w, "event: "); err != nil {
+		return err
+	}
+	if _, err := io.WriteString(w, event); err != nil {
+		return err
+	}
+	if _, err := io.WriteString(w, "\ndata: "); err != nil {
+		return err
+	}
+	if _, err := w.Write(raw); err != nil {
+		return err
+	}
+	_, err := io.WriteString(w, "\n\n")
+	return err
+}
+
 // emitRaw 原样写一行 SSE（注释帧等无语义载荷）：不进事件序号、不改写内容，
 // 只负责确保响应头已提交并 Flush。
 func (w *responsesWriter) emitRaw(s string) error {
@@ -2275,7 +2294,7 @@ func (w *responsesWriter) emit(typ string, payload map[string]any) error {
 		w.status = http.StatusOK
 	}
 	upstream.TouchWriteDeadline(w.ResponseWriter)
-	if _, err := io.WriteString(w.ResponseWriter, "event: "+typ+"\ndata: "+string(raw)+"\n\n"); err != nil {
+	if err := writeEventSSEFrame(w.ResponseWriter, typ, raw); err != nil {
 		return err
 	}
 	w.Flush()

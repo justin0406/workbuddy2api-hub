@@ -38,6 +38,11 @@ import (
 	"github.com/justin0406/workbuddy2api-hub/internal/upstream"
 )
 
+// sseReadBufSize SSE 读缓冲：帧通常 100–500B，64KB 对每条流的多层 reader
+// （continue/stats/StreamHint）及每次续写换段都是 16–64 倍浪费；ReadString 对超长行
+// 会自动聚合分片，语义不变。每流常驻缓冲约 192KB → 48KB。
+const sseReadBufSize = 16 << 10
+
 // noLimitContinueSegments 客户端没带输出限额时单请求最多上游段数（1 段原生 + 最多 2 次续写）。
 // 这类请求（Codex 等）每段都能写到上游的单段上限（实测 32000），段数本身就是开销闸门：
 // 3 段 ≈ 3×32000 输出。累计输出上限（outputCap）不管它们——按档位下限算的上限（如 low
@@ -270,7 +275,7 @@ func newContinueReaderWithFloor(ctx context.Context, up *upstream.Client, acct *
 			r.restoreReason = rr
 		}
 	}
-	r.br = bufio.NewReaderSize(rc, 64*1024)
+	r.br = bufio.NewReaderSize(rc, sseReadBufSize)
 	r.limitSet, r.limit = bodyOutputLimit(body)
 	r.openCtx, r.stopOpen = context.WithCancel(ctx)
 	return r
@@ -883,7 +888,7 @@ func (r *continueReader) decideNext(sawDone bool, from int) {
 				if blind {
 					r.blindRetried = true
 				}
-				r.cur, r.br = rc, bufio.NewReaderSize(rc, 64*1024)
+				r.cur, r.br = rc, bufio.NewReaderSize(rc, sseReadBufSize)
 				blindNote := ""
 				if blind {
 					blindNote = " (断流盲重试)"
