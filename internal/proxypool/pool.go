@@ -543,6 +543,69 @@ func (m *Manager) Snapshot() Snapshot {
 	return s
 }
 
+// AccountProxyMeta 面板 overview 用的紧凑账号代理信息：只够渲染账号行的当前
+// 绑定，不含节点 URL/凭据/出口画像/全量 bindings（那些仍走 /panel/api/proxies）。
+type AccountProxyMeta struct {
+	Mode        string `json:"mode"`
+	Label       string `json:"label"`
+	ProxyID     string `json:"proxy_id,omitempty"`
+	Region      string `json:"region,omitempty"`
+	RegionLabel string `json:"region_label,omitempty"`
+	Auto        bool   `json:"auto,omitempty"`
+}
+
+// AccountProxyView 返回「有显式绑定」账号的紧凑映射（uid → 绑定摘要）。
+// 默认随机绑定的账号不出现；无代理池/无绑定时返回空 map。
+func (m *Manager) AccountProxyView() map[string]AccountProxyMeta {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := map[string]AccountProxyMeta{}
+	if len(m.data.Bindings) == 0 {
+		return out
+	}
+	names := make(map[string]string, len(m.data.Nodes))
+	for _, n := range m.data.Nodes {
+		names[n.ID] = n.Name
+	}
+	for uid, b := range m.data.Bindings {
+		if b.Mode == "" || b.Mode == "random" {
+			continue
+		}
+		meta := AccountProxyMeta{Mode: b.Mode, ProxyID: b.ProxyID, Region: b.Region, Auto: b.Auto}
+		switch b.Mode {
+		case "direct":
+			meta.Label = "直连"
+		case "region":
+			label := ""
+			if ex, ok := m.exit[b.ProxyID]; ok && ex.RegionKey() == b.Region {
+				label = ex.RegionLabel()
+			}
+			if label == "" {
+				for _, ex := range m.exit {
+					if ex.RegionKey() == b.Region {
+						label = ex.RegionLabel()
+						break
+					}
+				}
+			}
+			if label == "" {
+				label = b.Region
+			}
+			meta.RegionLabel = label
+			meta.Label = "固定地区 · " + label
+		case "fixed":
+			meta.Label = names[b.ProxyID]
+			if meta.Label == "" {
+				meta.Label = b.ProxyID
+			}
+		default:
+			meta.Label = b.Mode
+		}
+		out[uid] = meta
+	}
+	return out
+}
+
 func (m *Manager) Import(text string) ([]ImportResult, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

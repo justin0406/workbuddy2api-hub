@@ -144,3 +144,58 @@ func TestProxyAPIRegionSettingsAndValidation(t *testing.T) {
 		}
 	}
 }
+
+// TestOverviewUsesCompactAccountProxy overview 不再内嵌全量 proxy_pool，只带紧凑
+// account_proxy（uid → 绑定摘要：节点名/地区/直连）；代理 URL/凭据不外泄。
+func TestOverviewUsesCompactAccountProxy(t *testing.T) {
+	m, err := proxypool.New(filepath.Join(t.TempDir(), "proxy-pool.json"), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	results, err := m.Import("http://user:TOPSECRET@localhost:8080")
+	if err != nil || len(results) != 1 || results[0].Status != "added" {
+		t.Fatalf("import: %+v err=%v", results, err)
+	}
+	id := results[0].ID
+	if err := m.Update(id, proxypool.Input{Name: "Office"}); err != nil {
+		t.Fatal(err)
+	}
+	accounts := pool.New("")
+	accounts.Add(&auth.Auth{UID: "u1", AccessToken: "token-1"})
+	accounts.Add(&auth.Auth{UID: "u2", AccessToken: "token-2"})
+	if err := m.Bind("u1", proxypool.Binding{Mode: "fixed", ProxyID: id}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Bind("u2", proxypool.Binding{Mode: "direct"}); err != nil {
+		t.Fatal(err)
+	}
+	p := New(Config{Pool: accounts, ProxyPool: m})
+	rec := httptest.NewRecorder()
+	p.overview(rec, newLoopbackRequest("GET", "/panel/api/overview", nil))
+	if rec.Code != 200 {
+		t.Fatalf("overview status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	raw := rec.Body.String()
+	if strings.Contains(raw, "TOPSECRET") || strings.Contains(raw, "proxy_pool") || strings.Contains(raw, "localhost:8080") {
+		t.Fatalf("overview 不应内嵌全量 proxy_pool 或代理地址: %s", raw)
+	}
+	var body struct {
+		AccountProxy map[string]struct {
+			Mode    string `json:"mode"`
+			Label   string `json:"label"`
+			ProxyID string `json:"proxy_id"`
+		} `json:"account_proxy"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	u1, ok := body.AccountProxy["u1"]
+	if !ok || u1.Mode != "fixed" || u1.ProxyID != id || u1.Label != "Office" {
+		t.Fatalf("u1 account_proxy = %+v ok=%v", u1, ok)
+	}
+	u2, ok := body.AccountProxy["u2"]
+	if !ok || u2.Mode != "direct" || u2.Label != "直连" {
+		t.Fatalf("u2 account_proxy = %+v ok=%v", u2, ok)
+	}
+}

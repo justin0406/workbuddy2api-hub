@@ -753,7 +753,9 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 		// 模型降级路由表：前端据它标注「⤳ 已路由至 X」（限流的模型若配了等价模型）。
 		"model_fallback": p.modelFallbackSnapshot(),
 		"accounts":       p.cfg.Pool.List(),
-		"proxy_pool":     p.proxySnapshot(),
+		// 账号代理绑定摘要（uid → 节点名/地区/直连），替代内嵌全量 proxy_pool：
+		// 每 5s 轮询不再随代理节点数膨胀；全量快照只在代理页/添加账号时按需拉。
+		"account_proxy": p.accountProxyView(),
 		// model_locks 模型级限流全清单（哪些模型不能用、锁了几个号、还要锁多久，移植上游
 		// PR #120）：与 accounts 的账号池视图互补，前端「模型锁池」表直接渲染。无锁时为 null。
 		"model_locks": p.cfg.Pool.ModelLockView(),
