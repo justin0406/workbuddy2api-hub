@@ -362,16 +362,92 @@ func containsFoldASCII(s, sub string) bool {
 // （该正则只匹配这一个字面量、只关心是否存在），但 RE2 大小写折叠是整条净化链上
 // 最贵的一步（线上 profile：占预处理 CPU 56%）。
 func hasFingerprint(text string) bool {
-	for _, f := range sanitizeFeatures {
-		if strings.Contains(text, f) {
+	probe := sanitizeBareHdrProbe
+	if probe == "" {
+		// 正则形状变了（不再是纯 (?i) 字面量）：先按首字节预筛跑字面量，再回落正则。
+		for i := 0; i < len(text); i++ {
+			if !fingerStart[text[i]] {
+				continue
+			}
+			if fs := fingerByFirst[text[i]]; len(fs) != 0 && matchAnyAt(text, i, fs) {
+				return true
+			}
+		}
+		return sanitizeBareHdrRe.MatchString(text)
+	}
+	// 单遍预筛（WB-16）：绝大多数文本一个候选首字节都不含，只扫一遍字节；命中
+	// 候选首字节才做完整前缀比对。等价于「逐特征 strings.Contains + 大小写不敏感
+	// 裸键名探测」，不改变命中集合。
+	lo := probe[0]
+	if 'A' <= lo && lo <= 'Z' {
+		lo += 'a' - 'A'
+	}
+	up := lo
+	if 'a' <= up && up <= 'z' {
+		up -= 'a' - 'A'
+	}
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		if !fingerStart[c] {
+			continue
+		}
+		if fs := fingerByFirst[c]; len(fs) != 0 && matchAnyAt(text, i, fs) {
+			return true
+		}
+		if (c == lo || c == up) && len(text)-i >= len(probe) && foldPrefixAt(text, i, probe) {
 			return true
 		}
 	}
-	if sanitizeBareHdrProbe == "" {
-		// 正则形状变了（不再是纯 (?i) 字面量）：回落成直接跑正则，正确性优先。
-		return sanitizeBareHdrRe.MatchString(text)
+	return false
+}
+
+// fingerByFirst 按首字节索引 sanitizeFeatures（init 时构建，避免特征表扩充后忘记
+// 同步首字节分派）；fingerStart 是含大小写折叠首字节的统一预筛表：干净文本每个
+// 字节只做一次查表 + 跳转。matchAnyAt 只对同首字节的候选做完整 HasPrefix。
+var fingerByFirst [256][]string
+var fingerStart [256]bool
+
+func init() {
+	for _, f := range sanitizeFeatures {
+		if f != "" {
+			fingerByFirst[f[0]] = append(fingerByFirst[f[0]], f)
+			fingerStart[f[0]] = true
+		}
 	}
-	return containsFoldASCII(text, sanitizeBareHdrProbe)
+	if p := sanitizeBareHdrProbe; p != "" {
+		c := p[0]
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		fingerStart[c] = true
+		if 'a' <= c && c <= 'z' {
+			fingerStart[c-'a'+'A'] = true
+		}
+	}
+}
+
+func matchAnyAt(text string, i int, fs []string) bool {
+	rest := text[i:]
+	for _, f := range fs {
+		if strings.HasPrefix(rest, f) {
+			return true
+		}
+	}
+	return false
+}
+
+// foldPrefixAt 报告 text[i:] 是否以大小写不敏感（仅 ASCII）的 sub 开头。
+func foldPrefixAt(text string, i int, sub string) bool {
+	for j := 0; j < len(sub); j++ {
+		a, b := text[i+j], sub[j]
+		if a == b {
+			continue
+		}
+		if a|0x20 != b|0x20 {
+			return false
+		}
+	}
+	return true
 }
 
 // hasIdentityVerbShape 身份句式的廉价形状探测：「 by 」或「 on 」是否出现过。
