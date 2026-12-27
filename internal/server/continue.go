@@ -289,7 +289,7 @@ func newContinueReaderWithFloor(ctx context.Context, up *upstream.Client, acct *
 			r.restoreReason = rr
 		}
 	}
-	r.br = bufio.NewReaderSize(rc, sseReadBufSize)
+	r.br = newSSEBufReader(rc)
 	r.limitSet, r.limit = bodyOutputLimit(body)
 	r.openCtx, r.stopOpen = context.WithCancel(ctx)
 	return r
@@ -376,10 +376,17 @@ func (r *continueReader) Close() error {
 			}
 		}()
 	}
+	var err error
 	if r.cur != nil {
-		return r.cur.Close()
+		err = r.cur.Close()
 	}
-	return nil
+	// 只在本协程/上层流式循环已退出后调用（handler defer 或 StreamHint 返回后）：
+	// 归还当前段的 bufio.Reader。
+	if r.br != nil {
+		putSSEBufReader(r.br)
+		r.br = nil
+	}
+	return err
 }
 
 // step 处理当前段的一行。与 upstream.StreamHint 的行约定保持一致：
@@ -422,6 +429,12 @@ func (r *continueReader) frame(payload string) {
 	// （常规路径会透传 error 帧、非法 JSON，以及工具分片之后的正文）。
 	if r.toolOnly {
 		r.toolOnlyFrame(payload)
+		return
+	}
+	// WB-04 第 3 步：纯 content/reasoning 增量帧走 typed 极简路径（不建 map[string]any）。
+	// 只有可能触发任何改写的条件（还原器开启 / 浏览器标记缓冲期 / 续写段正文已开始后
+	// 的思考剥离）才回落下面的 map 路径；两条路径对状态的更新顺序逐项一致。
+	if r.trySimpleFrame(payload) {
 		return
 	}
 	var obj map[string]any
@@ -599,6 +612,54 @@ func (r *continueReader) frame(payload string) {
 		return
 	}
 	r.emit(payload)
+}
+
+// trySimpleFrame 处理简单正文/推理增量帧（WB-04 第 3 步）：与下方 map 路径逐项等价，
+// 但只在「本帧不会被改写」时接管；返回 false 时未改动任何状态，由 map 路径处理。
+func (r *continueReader) trySimpleFrame(payload string) bool {
+	v, ok := upstream.DecodeSimpleDeltaFrame(payload)
+	if !ok {
+		return false
+	}
+	if v.Reasoning != "" {
+		if r.restoreReason != nil {
+			return false
+		}
+		if r.seg > 0 && r.text.Len() > 0 {
+			return false // map 路径会剥离续写段思考并重建帧
+		}
+	}
+	if v.Content != "" {
+		if r.restoreText != nil || r.restoreReason != nil {
+			return false
+		}
+		// filterBrowserContent 的恒等分支：已见过标记，或已有非空白正文且无缓冲候选。
+		if !r.browserCompleteSeen && !(r.browserHold == "" && strings.TrimSpace(r.text.String()) != "") {
+			return false
+		}
+	}
+	if v.ID != "" && r.id == "" {
+		r.id = v.ID
+	}
+	deltaNonEmpty := false
+	if v.Reasoning != "" {
+		r.reason.WriteString(v.Reasoning)
+		deltaNonEmpty = true
+	}
+	if v.Content != "" {
+		r.text.WriteString(v.Content)
+		deltaNonEmpty = true
+	}
+	if r.seg > 0 && !deltaNonEmpty && r.finish == "" {
+		r.maybeKeepalive()
+		return true
+	}
+	if r.finish != "" {
+		r.tail = append(r.tail, payload)
+		return true
+	}
+	r.emit(payload)
+	return true
 }
 
 // noteSegmentUsage 记下当前段的 usage 快照（每段重置），供 starvedByThinking 判
@@ -906,7 +967,7 @@ func (r *continueReader) decideNext(sawDone bool, from int) {
 				if blind {
 					r.blindRetried = true
 				}
-				r.cur, r.br = rc, bufio.NewReaderSize(rc, sseReadBufSize)
+				r.cur, r.br = rc, newSSEBufReader(rc)
 				blindNote := ""
 				if blind {
 					blindNote = " (断流盲重试)"

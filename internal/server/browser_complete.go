@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bufio"
 	"encoding/json"
 	"io"
 	"log"
@@ -147,7 +146,7 @@ func (r *continueReader) tryBrowserCompleteRescue() bool {
 	noteRescue("browser_complete")
 	return r.openSegmentAsync(switchBrowserComplete, body, func(rc io.ReadCloser) {
 		r.seg++
-		r.cur, r.br = rc, bufio.NewReaderSize(rc, sseReadBufSize)
+		r.cur, r.br = rc, newSSEBufReader(rc)
 		r.finish, r.tail = "", nil
 		r.segCompletion, r.segThink = 0, 0
 		r.browserIncomplete = false

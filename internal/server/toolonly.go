@@ -29,7 +29,6 @@
 package server
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"io"
@@ -284,7 +283,7 @@ func (r *continueReader) tryToolOnlyRescue() bool {
 	// 异步换段：等待期内客户端只会收到 keepalive（见 openSegmentAsync）。
 	return r.openSegmentAsync(switchToolOnly, body, func(rc io.ReadCloser) {
 		r.seg++
-		r.cur, r.br = rc, bufio.NewReaderSize(rc, sseReadBufSize)
+		r.cur, r.br = rc, newSSEBufReader(rc)
 		r.finish, r.tail = "", nil
 		r.toolOnly = true
 		r.toolOnlyFailed = false

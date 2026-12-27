@@ -22,7 +22,6 @@
 package server
 
 import (
-	"bufio"
 	"encoding/json"
 	"io"
 	"log"
@@ -183,7 +182,7 @@ func (r *continueReader) tryStarvedRetry() bool {
 	// 异步换段：等待期内客户端只会收到 keepalive（见 openSegmentAsync）。
 	return r.openSegmentAsync(switchStarved, body, func(rc io.ReadCloser) {
 		r.seg++
-		r.cur, r.br = rc, bufio.NewReaderSize(rc, sseReadBufSize)
+		r.cur, r.br = rc, newSSEBufReader(rc)
 		r.finish, r.tail = "", nil
 		// 上一段外泄给客户端的思考（正文尚未开始，见 frame() 的接缝策略）已经发出去、
 		// 收不回来；救援段关思考，把本地累积清掉，免得续写前缀里混进两轮思考。

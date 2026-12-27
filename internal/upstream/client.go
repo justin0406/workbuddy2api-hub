@@ -1231,20 +1231,62 @@ const gzipMinChatBody = 1024
 
 // gzipBody 用标准库 gzip 压缩出站 body（BestSpeed：客户端用 zlib 默认级别，
 // 上游不校验压缩率，只解码；BestSpeed 省 CPU 且不改变可解性）。
+// gzipWriterPool / gzipBufPool 复用压缩器（含 flate fastEnc 缓冲）与输出缓冲（WB-04
+// 第 4 步缓冲池化：只池化字节/bufio，不池化任何请求对象）。返回给调用方的压缩结果
+// 是一次独立拷贝，池内缓冲不逃逸。
+// 用有界 channel 而不是 sync.Pool：flate 压缩器（fastEnc）本身占 ~0.7MB，高分配
+// 负载下 sync.Pool 常被 GC 清空导致每请求重新分配。channel 池非阻塞取还、容量有界；
+// 池满/池空时现分配（不阻塞请求）。只池化压缩器与输出字节缓冲，不池化任何请求对象。
+const gzipPoolCap = 32
+
+var (
+	gzipWriterPool = make(chan *gzip.Writer, gzipPoolCap)
+	gzipBufPool    = make(chan *bytes.Buffer, gzipPoolCap)
+)
+
 func gzipBody(src []byte) ([]byte, error) {
-	var buf bytes.Buffer
-	zw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
-	if err != nil {
-		return nil, err
+	var buf *bytes.Buffer
+	select {
+	case buf = <-gzipBufPool:
+		buf.Reset()
+	default:
+		buf = new(bytes.Buffer)
 	}
-	if _, err := zw.Write(src); err != nil {
+	if buf.Cap() < len(src)/2 {
+		buf.Grow(len(src) / 2)
+	}
+	var zw *gzip.Writer
+	select {
+	case zw = <-gzipWriterPool:
+	default:
+		zw, _ = gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+	}
+	zw.Reset(buf)
+	_, err := zw.Write(src)
+	if err == nil {
+		err = zw.Close()
+	} else {
 		zw.Close()
+	}
+	// 归还前把 writer 从 buf 上摘下（避免池内 writer 长期引用池内缓冲）。
+	zw.Reset(io.Discard)
+	select {
+	case gzipWriterPool <- zw:
+	default:
+	}
+	if err != nil {
+		gzipBufPool <- buf
 		return nil, err
 	}
-	if err := zw.Close(); err != nil {
-		return nil, err
+	out := append([]byte(nil), buf.Bytes()...)
+	// 超大缓冲不回流，避免池长期占住几 MB 内存。
+	if buf.Cap() <= 4<<20 {
+		select {
+		case gzipBufPool <- buf:
+		default:
+		}
 	}
-	return buf.Bytes(), nil
+	return out, nil
 }
 
 // chatHTTP 返回聊天专用 client；未设置（如测试只注入 HTTP）时回落 HTTP。
