@@ -1335,6 +1335,7 @@ type responsesWriter struct {
 	status             int
 	hdrSent            bool
 	rest               []byte
+	restOff            int // rest 的已消费前缀偏移（双下标切片，避免前移切片头）
 	body               []byte
 	x                  streamState
 	meta               *responsesMeta
@@ -1449,15 +1450,27 @@ func (w *responsesWriter) Write(p []byte) (int, error) {
 	if w.stream && strings.Contains(w.Header().Get("Content-Type"), "event-stream") {
 		w.rest = append(w.rest, p...)
 		for {
-			i := bytes.Index(w.rest, []byte("\n\n"))
+			buf := w.rest[w.restOff:]
+			i := bytes.Index(buf, []byte("\n\n"))
 			if i < 0 {
 				break
 			}
-			frame := string(bytes.TrimSpace(w.rest[:i]))
-			w.rest = w.rest[i+2:]
+			frame := string(bytes.TrimSpace(buf[:i]))
+			w.restOff += i + 2
 			if err := w.handleFrame(frame); err != nil {
 				return len(p), err
 			}
+		}
+		// 双下标缓冲回收：全部消费则清零；已消费前缀超过容量一半则整段前移，
+		// 避免底层数组只前移不回收（WB-22）。
+		switch {
+		case w.restOff == len(w.rest):
+			w.rest = w.rest[:0]
+			w.restOff = 0
+		case w.restOff > 0 && w.restOff > cap(w.rest)/2:
+			n := copy(w.rest, w.rest[w.restOff:])
+			w.rest = w.rest[:n]
+			w.restOff = 0
 		}
 		return len(p), nil
 	}
