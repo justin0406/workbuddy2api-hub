@@ -278,3 +278,70 @@ func TestReadFileKeepsLargeButAllowedLine(t *testing.T) {
 		t.Fatalf("rows=%d skipped=%d err=%v，512 KB 的行在 16 MB 上限下应照常读到", len(rows), skipped, err)
 	}
 }
+
+// TestReadTailFileReadsOnlyTail 2 万行归档里取最近 100 条：只读尾部窗口，
+// 字节数远小于 1MB，不随当日归档大小增长；过滤查询同样尾读到凑满为止。
+func TestReadTailFileReadsOnlyTail(t *testing.T) {
+	dir := t.TempDir()
+	day := time.Now().Format("2006-01-02")
+	path := filepath.Join(dir, "requests-"+day+".jsonl")
+	base := time.Now().Add(-time.Hour)
+	var b strings.Builder
+	for i := 0; i < 20000; i++ {
+		model := "glm-5.3"
+		if i%1000 == 0 {
+			model = "rare-model"
+		}
+		raw, err := json.Marshal(Event{
+			Time: base.Add(time.Duration(i) * time.Millisecond), RequestID: "r-" + itoa5(i),
+			Model: model, Status: 200, OK: true, Outcome: OutcomeSuccess,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Write(raw)
+		b.WriteByte('\n')
+	}
+	if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rows, skipped, bytesRead, err := readTailFile(path, Filter{}, 100)
+	if err != nil || skipped != 0 {
+		t.Fatalf("err=%v skipped=%d", err, skipped)
+	}
+	if len(rows) != 100 || rows[0].RequestID != "r-"+itoa5(19900) || rows[99].RequestID != "r-"+itoa5(19999) {
+		t.Fatalf("tail rows len=%d first=%q last=%q", len(rows), rows[0].RequestID, rows[len(rows)-1].RequestID)
+	}
+	if bytesRead >= 1<<20 {
+		t.Fatalf("bytesRead=%d 应 < 1MB（整文件约 %d 字节）", bytesRead, len(b.String()))
+	}
+	// 过滤查询：只为凑满 2 条 rare-model（19xxx、18xxx）翻倍窗口回读，仍受字节上界约束。
+	rare, _, bytesRead, err := readTailFile(path, Filter{Model: "rare"}, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rare) != 2 || rare[0].RequestID != "r-"+itoa5(18000) || rare[1].RequestID != "r-"+itoa5(19000) {
+		t.Fatalf("rare rows = %d %q..%q", len(rare), rare[0].RequestID, rare[len(rare)-1].RequestID)
+	}
+	if bytesRead >= 1<<20 {
+		t.Fatalf("filtered bytesRead=%d 应 < 1MB", bytesRead)
+	}
+	// 经 archiveWriter.read：倒序返回最新在前。
+	w := &archiveWriter{cfg: Config{Enabled: true, Dir: dir, RetentionDays: 7, MaxBytes: 1 << 20}, done: make(chan struct{})}
+	latest, err := w.read(100, Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(latest) != 100 || latest[0].RequestID != "r-"+itoa5(19999) || latest[99].RequestID != "r-"+itoa5(19900) {
+		t.Fatalf("ReadArchive latest len=%d first=%q last=%q", len(latest), latest[0].RequestID, latest[len(latest)-1].RequestID)
+	}
+}
+
+func itoa5(n int) string {
+	s := make([]byte, 5)
+	for i := 4; i >= 0; i-- {
+		s[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(s)
+}

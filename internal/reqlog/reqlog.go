@@ -742,7 +742,9 @@ func (w *archiveWriter) read(limit int, filter Filter) ([]Event, error) {
 		if len(out) >= limit && !file.day.IsZero() && !maxDay.IsZero() && file.day.Before(maxDay) {
 			break
 		}
-		rows, skipped, err := readFile(file.path, filter)
+		// 尾读：只从文件尾部按块回读到集满 limit 条匹配事件为止，不再把当日
+		// 16MB 归档从头 JSON 解析一遍（每 5s 轮询一次也不随文件增大而变慢）。
+		rows, skipped, _, err := readTailFile(file.path, filter, limit)
 		if err != nil {
 			return out, err
 		}
@@ -750,6 +752,11 @@ func (w *archiveWriter) read(limit int, filter Filter) ([]Event, error) {
 		totalSkipped += skipped
 		if file.day.After(maxDay) {
 			maxDay = file.day
+		}
+		// 文件按「新日期→旧日期、同日 mtime 新→旧」排列且归档按写入顺序追加：
+		// 已从更新文件里拿满 limit 条，更旧文件里的事件不会更新。
+		if len(out) >= limit {
+			break
 		}
 	}
 	if totalSkipped > 0 {
@@ -877,6 +884,76 @@ func readFile(path string, filter Filter) ([]Event, int, error) {
 			}
 			return out, skipped, err
 		}
+	}
+}
+
+// readTailFile 从文件尾部按块向前回读，返回按文件顺序（旧→新）排列的最近至多
+// limit 条匹配 filter 的事件、跳过的超长行数以及读取的原始字节数（测试断言用）。
+//
+// 窗口从 64KB 起、不够则翻倍重读，直到凑满 limit 条或覆盖整个文件；因此读取量
+// 与「最近 limit 条」的数据量成正比，而不是与当日归档文件大小成正比。
+func readTailFile(path string, filter Filter, limit int) ([]Event, int, int64, error) {
+	if limit <= 0 {
+		return nil, 0, 0, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	size := info.Size()
+	if size <= 0 {
+		return nil, 0, 0, nil
+	}
+	var bytesRead int64
+	window := int64(64 << 10)
+	for {
+		if window > size {
+			window = size
+		}
+		offset := size - window
+		buf := make([]byte, window)
+		if _, err := f.ReadAt(buf, offset); err != nil && err != io.EOF {
+			return nil, 0, bytesRead, err
+		}
+		bytesRead += window
+		lines := buf
+		// offset>0 时缓冲首行可能是半行（从行中间截断）：跳过第一个换行之前的部分。
+		if offset > 0 {
+			if idx := bytes.IndexByte(lines, '\n'); idx >= 0 {
+				lines = lines[idx+1:]
+			} else {
+				lines = nil
+			}
+		}
+		parts := bytes.Split(lines, []byte{'\n'})
+		rev := make([]Event, 0, limit)
+		skipped := 0
+		for i := len(parts) - 1; i >= 0 && len(rev) < limit; i-- {
+			line := bytes.TrimRight(parts[i], "\r")
+			if len(line) == 0 {
+				continue
+			}
+			if len(line) > eventLineMaxBytes {
+				skipped++
+				continue
+			}
+			var e Event
+			if json.Unmarshal(line, &e) == nil && filter.match(e) {
+				rev = append(rev, e)
+			}
+		}
+		if len(rev) >= limit || offset == 0 {
+			for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
+				rev[i], rev[j] = rev[j], rev[i]
+			}
+			return rev, skipped, bytesRead, nil
+		}
+		window *= 2
 	}
 }
 
