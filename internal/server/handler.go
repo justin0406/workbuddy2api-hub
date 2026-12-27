@@ -602,7 +602,11 @@ func (h *Handler) admitRequest(w http.ResponseWriter, r *http.Request) bool {
 	if limit <= 0 {
 		limit = defaultMaxConcurrentRequests
 	}
-	if p := r.URL.Path; p == "/healthz" || strings.HasPrefix(p, "/healthz/") {
+	// 豁免探活、运维面板与 /metrics：业务长流/慢上传把 256 个在途名额打满时，
+	// 面板（线上出问题时的在线恢复入口）与监控抓取不能被一起 503——与 IP 黑名单
+	// 对面板的豁免同口径。
+	if p := r.URL.Path; p == "/healthz" || strings.HasPrefix(p, "/healthz/") ||
+		p == "/metrics" || h.isPanelPath(p) {
 		return true
 	}
 	if cur := h.inflightReq.Add(1); cur > int64(limit) {
