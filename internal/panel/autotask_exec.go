@@ -260,6 +260,15 @@ func truncateStr(s string, n int) string {
 // reportGap 连续上报之间的间隔（对齐上游脚本实测的 1.05s 口径，避免风控）。
 var reportGap = 1050 * time.Millisecond
 
+// 以下动作内等待同为可注入变量（生产值来自实测节奏，测试里压到 0 提速）：
+// appearanceThemeGap 换主题后等上游生效；templateUseGap 模板事件组之间的停顿；
+// expertSummonGap 专家召唤链间隔。
+var (
+	appearanceThemeGap = 2 * time.Second
+	templateUseGap     = 300 * time.Millisecond
+	expertSummonGap    = 6 * time.Second
+)
+
 // ---------------------------------------------------------------------------
 // 全量自动完成
 // ---------------------------------------------------------------------------

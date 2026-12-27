@@ -367,7 +367,7 @@ func runAppearance(p *Panel, a *auth.Auth) (string, error) {
 	if err := p.cfg.Upstream.SetAppearanceTheme(a, themeKey); err != nil {
 		return "", fmt.Errorf("设置主题: %w", err)
 	}
-	time.Sleep(2 * time.Second)
+	time.Sleep(appearanceThemeGap)
 	if err := p.cfg.Upstream.ReportDesktopEvent(a, upstream.DesktopEvent{
 		"eventCode": "appearance_skin_apply", "action": "apply", "source": "settings_close",
 		"id": themeKey, "vipLevel": 0, "series": "", "type": "unknown",
@@ -389,7 +389,7 @@ func runTemplateUse(p *Panel, a *auth.Auth) (string, error) {
 		if err := p.cfg.Upstream.ReportDesktopEvent(a, events...); err != nil {
 			return "", fmt.Errorf("第 %d 组模板事件上报失败: %w", i+1, err)
 		}
-		time.Sleep(300 * time.Millisecond)
+		time.Sleep(templateUseGap)
 	}
 	return "已上报 template_used ×5", nil
 }
@@ -406,8 +406,7 @@ func runPlaybookPrompt(p *Panel, a *auth.Auth) (string, error) {
 	return "已上报 playbook_cta_click + playbook_prompt_send", nil
 }
 
-// expertSummonGap 专家召唤链的间隔（真实使用节奏，v11 实测 8s 成功率 100%）。
-const expertSummonGap = 6 * time.Second
+// expertSummonGap 见 autotask_exec.go 的可注入变量组（真实使用节奏，v11 实测 8s 成功率 100%）。
 
 // runExpertUse 完成 expert_5（使用 5 个平台专家）。
 // 2026-09-12 三账号实测公式：真实专家列表（id 必须真实存在）→ 召唤链

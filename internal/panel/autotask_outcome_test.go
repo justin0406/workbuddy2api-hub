@@ -283,6 +283,7 @@ func TestRunAutoAllDoesNotMarkUncreditedTaskDone(t *testing.T) {
 }
 
 func TestRunAutoAllClaimsCompletedUnclaimedTaskWithoutAction(t *testing.T) {
+	fastAutoTaskSleeps(t)
 	p, a, state := newAutoTaskTestPanel(t, 5, 5, "completed")
 	actions := 0
 	oldAction := autoActions[0]

@@ -83,6 +83,9 @@ func newTaskJobTestPanel(t *testing.T, uid string, realm string, serverState *ta
 	}
 	t.Cleanup(func() {
 		cancel()
+		// 先放行假上游里被刻意阻塞的请求再等 StopTaskJobs：否则停机 join 要等
+		// 客户端 HTTP 超时（5s）——每个用例白白慢 5s。
+		serverState.open()
 		p.StopTaskJobs()
 	})
 	return p, cancel, path
