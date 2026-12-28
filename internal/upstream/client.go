@@ -1129,6 +1129,12 @@ type Client struct {
 	dtPushMu     sync.RWMutex
 	dtPushGlobal *pushedDeviceToken
 	dtPushByUID  map[string]*pushedDeviceToken
+	// dtPerUIDSticky 曾启用过按号推送（即使条目过期/被清也保持）——按号模式下无可用
+	// 按号令牌时不回退到全局推送/静态令牌，避免过期后静默切回多号共用的设备令牌。
+	// 仅 ClearAllPushedDeviceTokens（DELETE ...?all=1）会重置它、退出按号模式。
+	dtPerUIDSticky bool
+	// dtLastPushAt 最近一次推送（全局或按号）的时刻；条目过期被清后仍保留，供状态显示。
+	dtLastPushAt time.Time
 
 	// dtFeed 内置 SDK 设备令牌供给器状态（见 device_token_feeder.go）。
 	dtFeed deviceTokenFeeder

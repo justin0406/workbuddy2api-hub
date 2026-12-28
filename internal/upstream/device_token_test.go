@@ -296,15 +296,47 @@ func TestPushedDeviceTokenPriorityAndTTL(t *testing.T) {
 	if got := c.resolveDeviceToken(a); got != "v3:tok-global" {
 		t.Errorf("global push should win after per-uid cleared: got %q", got)
 	}
-	// TTL 到期后回落账号凭证。
+	// TTL 到期后（按号模式已启用）不回退账号凭证，直到显式清空全部推送才退出按号模式。
 	c.ClearPushedDeviceToken("") // 清掉全局推送，验证最终回落到账号凭证
 	short := 20 * time.Millisecond
 	if _, err := c.SetPushedDeviceToken("u1", "v3:tok-short", short); err != nil {
 		t.Fatalf("set short: %v", err)
 	}
 	time.Sleep(30 * time.Millisecond)
+	if got := c.resolveDeviceToken(a); got != "" {
+		t.Errorf("expired per-uid push must not fall back to auth token: got %q", got)
+	}
+	c.ClearAllPushedDeviceTokens()
 	if got := c.resolveDeviceToken(a); got != "v3:tok-auth" {
-		t.Errorf("expired push should fall back to auth: got %q", got)
+		t.Errorf("after clear-all should fall back to auth: got %q", got)
+	}
+}
+
+// TestDeviceTokenPerUIDPushExpiryNoFallback 按号推送条目过期后不回退全局/静态令牌（避免串号）；
+// 状态给出 push_per_account/ready=false + note，最近推送时刻仍可读；清空全部推送退出按号模式。
+func TestDeviceTokenPerUIDPushExpiryNoFallback(t *testing.T) {
+	c := &Client{DeviceToken: "v3:cfg-token"}
+	if _, err := c.SetPushedDeviceToken("u1", "v3:tok-uid", 5*time.Millisecond); err != nil {
+		t.Fatalf("set uid push: %v", err)
+	}
+	time.Sleep(15 * time.Millisecond)
+	a := &auth.Auth{AccessToken: "at", UID: "u1", DeviceToken: "v3:tok-auth"}
+	if got := c.resolveDeviceToken(a); got != "" {
+		t.Errorf("expired per-uid push must not fall back to global/static token, got %q", got)
+	}
+	st := c.DeviceTokenStatus()
+	if st.Mode != "push_per_account" || st.Ready {
+		t.Errorf("status after expiry = %+v want push_per_account ready=false", st)
+	}
+	if st.Note == "" {
+		t.Errorf("status should explain no-fallback state")
+	}
+	if st.LastPushAt == "" {
+		t.Errorf("status should keep last_push_at after expiry")
+	}
+	c.ClearAllPushedDeviceTokens()
+	if got := c.resolveDeviceToken(a); got != "v3:tok-auth" {
+		t.Errorf("after clear-all (exit per-uid mode) should fall back to auth token, got %q", got)
 	}
 }
 

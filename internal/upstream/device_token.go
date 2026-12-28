@@ -7,7 +7,8 @@
 //     不回退）；单文件模式非空即用；登录发起（uid 空）目录模式查 default.txt
 //  3. 全局内存推送（PUT /panel/api/device_token）
 //  4. 账号凭证 device_token
-//  5. upstream.device_token 静态全局兜底（按号推送生效且无全局推送时，已知 uid 不回退）
+//  5. upstream.device_token 静态全局兜底（按号推送生效且无全局推送时，已知 uid 不回退；
+//     按号模式一旦启用即保持，条目全部过期/被单号清除后也不回退，直到 DELETE all=1）
 //
 // 国际版（realm=global）默认不发该头（避免多号共用同一设备令牌被关联），
 // upstream.device_token_intl=true 才发。product=cli 身份本仓未建模，不在此处理。
@@ -216,13 +217,19 @@ func (p *pushedDeviceToken) expired(now time.Time) bool {
 // pushedSnapshot 解析所需的推送态快照（持锁一次取齐）。
 type pushedSnapshot struct {
 	perUID     string
+	perUIDAt   time.Time
+	perUIDExp  time.Time
 	global     string
 	globalAt   time.Time
 	globalExp  time.Time
 	globalSet  bool
 	globalAuto bool
 	count      int
-	perUIDOnly bool // 启用了按号推送且无全局推送
+	// perUIDOnly 启用了按号推送（含历史启用）且无全局推送 → 不回退全局/静态令牌。
+	perUIDOnly bool
+	// 最近一次推送时刻（含已过期条目，跨清理保留）/ 当前条目里最早过期时刻（可观测用，零值=无）。
+	lastPushAt     time.Time
+	earliestExpiry time.Time
 }
 
 // snapshotPushed 加锁读取推送态并顺带清理过期条目。
@@ -244,6 +251,8 @@ func (c *Client) snapshotPushed(uid string, now time.Time) pushedSnapshot {
 	if uid != "" {
 		if v := c.dtPushByUID[uid]; v != nil {
 			s.perUID = v.token
+			s.perUIDAt = v.updatedAt
+			s.perUIDExp = v.expiresAt
 		}
 	}
 	if g := c.dtPushGlobal; g != nil {
@@ -254,7 +263,23 @@ func (c *Client) snapshotPushed(uid string, now time.Time) pushedSnapshot {
 		s.globalAuto = g.auto
 	}
 	s.count = len(c.dtPushByUID)
-	s.perUIDOnly = s.count > 0 && !s.globalSet
+	// 曾启用按号推送（dtPerUIDSticky）即按「按号模式」处理：条目全部过期/被清单号后也不
+	// 回退到全局/静态令牌，避免静默切回多号共用的设备令牌。管理员清空全部推送才重置。
+	s.perUIDOnly = (s.count > 0 || c.dtPerUIDSticky) && !s.globalSet
+	s.lastPushAt = c.dtLastPushAt
+	for _, v := range c.dtPushByUID {
+		if v == nil || v.expiresAt.IsZero() {
+			continue
+		}
+		if s.earliestExpiry.IsZero() || v.expiresAt.Before(s.earliestExpiry) {
+			s.earliestExpiry = v.expiresAt
+		}
+	}
+	if g := c.dtPushGlobal; g != nil && !g.expiresAt.IsZero() {
+		if s.earliestExpiry.IsZero() || g.expiresAt.Before(s.earliestExpiry) {
+			s.earliestExpiry = g.expiresAt
+		}
+	}
 	return s
 }
 
@@ -316,7 +341,7 @@ func (c *Client) resolveDeviceToken(a *auth.Auth) string {
 	if snap.global != "" {
 		return snap.global
 	}
-	// 按号推送生效且无全局推送：已知 uid 不回退静态兜底（防串用）。
+	// 按号推送模式（含历史启用且当前已无可用条目）且无全局推送：已知 uid 不回退静态兜底（防串用）。
 	if uid != "" && snap.perUIDOnly {
 		return ""
 	}
@@ -379,6 +404,7 @@ func (c *Client) putPushedDeviceToken(uid, token string, ttl time.Duration, auto
 	entry := &pushedDeviceToken{token: tok, updatedAt: now, expiresAt: exp, auto: auto}
 	c.dtPushMu.Lock()
 	defer c.dtPushMu.Unlock()
+	c.dtLastPushAt = now
 	if uid == "" {
 		c.dtPushGlobal = entry
 		return nil
@@ -390,6 +416,8 @@ func (c *Client) putPushedDeviceToken(uid, token string, ttl time.Duration, auto
 		return errors.New("too many pushed accounts (max 2048)")
 	}
 	c.dtPushByUID[uid] = entry
+	// 进入按号推送模式：此后即使条目过期/被清单个号，也不静默回退全局/静态令牌。
+	c.dtPerUIDSticky = true
 	return nil
 }
 
@@ -415,6 +443,8 @@ func (c *Client) ClearAllPushedDeviceTokens() {
 	c.dtPushMu.Lock()
 	c.dtPushGlobal = nil
 	c.dtPushByUID = nil
+	c.dtPerUIDSticky = false // 显式清空全部 = 退出按号推送模式，恢复普通优先级回退
+	c.dtLastPushAt = time.Time{}
 	c.dtPushMu.Unlock()
 }
 
@@ -438,6 +468,11 @@ type DeviceTokenStatus struct {
 	UpdatedAt      string `json:"updated_at,omitempty"`
 	ExpiresAt      string `json:"expires_at,omitempty"`
 	PushedAccounts int    `json:"pushed_accounts"`
+	// LastPushAt 最近一次推送（全局或按号）的更新时刻；EarliestPushExpiry 当前推送条目里
+	// 最早到期的时刻——外部供给器还活着没有、下一次什么时候断，看这两个就够。
+	LastPushAt         string `json:"last_push_at,omitempty"`
+	EarliestPushExpiry string `json:"earliest_push_expiry,omitempty"`
+	Note               string `json:"note,omitempty"`
 	// Auto 内置 SDK 供给器状态（仅配置了 upstream.device_token_sdk_dir 时出现）。
 	Auto *DeviceTokenAutoStatus `json:"auto,omitempty"`
 }
@@ -463,6 +498,12 @@ func (c *Client) DeviceTokenStatus() DeviceTokenStatus {
 	cfgTok, cfgFile, _ := c.deviceTokenConfig()
 	snap := c.snapshotPushed("", now)
 	st.PushedAccounts = snap.count
+	if !snap.lastPushAt.IsZero() {
+		st.LastPushAt = snap.lastPushAt.UTC().Format(time.RFC3339)
+	}
+	if !snap.earliestExpiry.IsZero() {
+		st.EarliestPushExpiry = snap.earliestExpiry.UTC().Format(time.RFC3339)
+	}
 	var tok string
 	var at time.Time
 	var exp time.Time
@@ -475,6 +516,10 @@ func (c *Client) DeviceTokenStatus() DeviceTokenStatus {
 		tok, at, exp = snap.global, snap.globalAt, snap.globalExp
 	case snap.count > 0:
 		st.Mode, st.Source, st.Ready = "push_per_account", "push", true
+	case snap.perUIDOnly:
+		// 按号推送模式但已无可用条目（全部过期/被清单号）：不回退全局/静态令牌。
+		st.Mode, st.Source = "push_per_account", "push"
+		st.Note = "按号推送条目已全部过期/被清除：不回退全局/静态令牌（清空全部推送可退出按号模式）"
 	case cfgFile != "":
 		info, err := os.Stat(cfgFile)
 		switch {
