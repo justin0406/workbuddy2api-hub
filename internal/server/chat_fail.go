@@ -329,6 +329,12 @@ func (r *chatRun) handleHTTPError(acct *auth.Auth, status int, respBody []byte, 
 	if kind == upstream.ErrWafBlock && h.wafIP.noteWaf(acct.UID) {
 		return flowBreak
 	}
+	// 12153 短窗多号止损熔断：本次账号处置后若该域熔断门已激活，直接终止轮转，
+	// 交由末端错误映射回 503 session_dead_circuit_open + Retry-After。
+	if until, paused := h.sessionDead.paused(acct.Realm()); paused {
+		r.lastErr = fmt.Errorf("%w (realm=%s until=%s)", errSessionDeadCircuit, acct.Realm(), until.Format(time.RFC3339))
+		return flowBreak
+	}
 	if !rot.nextBackoff(r.req.Context()) {
 		return flowBreak // ctx 取消：终止轮转（分类错误换号退避）
 	}
@@ -432,6 +438,10 @@ func (r *chatRun) handleHeadVeto(acct *auth.Auth, hv *upstream.HeadVetoError, co
 		if h.noteRestriction(acct, kind, hv.Payload) {
 			return flowBreak
 		}
+		if until, paused := h.sessionDead.paused(acct.Realm()); paused {
+			r.lastErr = fmt.Errorf("%w (realm=%s until=%s)", errSessionDeadCircuit, acct.Realm(), until.Format(time.RFC3339))
+			return flowBreak
+		}
 	}
 	if !rot.nextBackoff(r.req.Context()) {
 		return flowBreak // ctx 取消：终止轮转（首帧否决换号退避）
@@ -502,6 +512,10 @@ func (r *chatRun) handleStreamFrameError(fe *upstream.StreamFrameError, acct *au
 	if h.noteRestriction(acct, kind, fe.Payload) {
 		return flowBreak
 	}
+	if until, paused := h.sessionDead.paused(acct.Realm()); paused {
+		r.lastErr = fmt.Errorf("%w (realm=%s until=%s)", errSessionDeadCircuit, acct.Realm(), until.Format(time.RFC3339))
+		return flowBreak
+	}
 	if !rot.nextBackoff(r.req.Context()) {
 		return flowBreak // ctx 取消：终止轮转（流内错误帧换号退避）
 	}
@@ -542,6 +556,26 @@ func (r *chatRun) writeTerminalError() {
 	// retryAfterSec 非 0 时写 Retry-After 头：只有「全池该模型只是忙/被限流」
 	// 这种可重试形态才有意义（见下方 modelBlock 分支）。
 	retryAfterSec := 0
+	// 12153 止损熔断：不是池子耗尽，而是上游刚连续吊销多个会话、网关主动刹车。
+	if errors.Is(r.lastErr, errSessionDeadCircuit) {
+		until, _ := h.sessionDead.paused(realm)
+		if until.IsZero() {
+			until = time.Now().Add(sessionDeadBurstPause)
+		}
+		status = http.StatusServiceUnavailable
+		code = sessionDeadCircuitCode
+		msg, hint, retryAfterSec = sessionDeadCircuitError(until)
+		if retryAfterSec > maxRetryAfterSec {
+			retryAfterSec = maxRetryAfterSec
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfterSec))
+		writeOpenAIErrorHint(w, status, code, msg, hint)
+		st.status = status
+		if st.outcome != reqlog.OutcomeStreamError && st.outcome != reqlog.OutcomeInterrupted {
+			st.outcome = reqlog.OutcomeHTTPError
+		}
+		return
+	}
 	var ue *upstream.Error
 	if errors.As(r.lastErr, &ue) {
 		hint = h.hintOf(ue.Kind, ue.Msg, bareModel, reqHasImage, ue)

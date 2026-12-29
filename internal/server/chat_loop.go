@@ -371,6 +371,17 @@ func (r *chatRun) attempt(acct *auth.Auth) runFlow {
 	}
 	r.heldUID = acct.UID
 
+	// 12153 短窗多号止损熔断门（session_dead_gate.go）：同域刚连续多个号被吊销时，
+	// 拿到号也不发请求（换号只会把剩余健康号逐个送去撞同一堵墙）。释放租约后快速失败。
+	if until, paused := h.sessionDead.paused(acct.Realm()); paused {
+		r.fail(acct.UID)
+		st.status = http.StatusServiceUnavailable
+		w.Header().Set("Retry-After", strconv.Itoa(sessionDeadRetryAfter(until)))
+		r.lastErr = fmt.Errorf("%w (realm=%s until=%s)", errSessionDeadCircuit, acct.Realm(), until.Format(time.RFC3339))
+		log.Printf("WARN: [server] 12153 circuit open realm=%q until=%s, fail fast", acct.Realm(), until.Format(time.RFC3339))
+		return flowBreak
+	}
+
 	// token 临近过期 → 先 refresh（失败冷却换号）
 	if acct.NeedsRefresh(h.cfg.RefreshSkew) {
 		if err := h.cfg.Upstream.RefreshTokenIfNeeded(acct, h.cfg.RefreshSkew); err != nil {
@@ -395,11 +406,19 @@ func (r *chatRun) attempt(acct *auth.Auth) runFlow {
 					return flowBreak
 				}
 				if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
+					wasDisabled := h.accountDisabled(acct.UID)
 					if upstream.IsExplicitRevokeKind(upstream.RefreshDeadKind(ue)) {
 						h.cfg.Pool.Disable(acct.UID, "refresh session dead ("+upstream.RefreshDeadKind(ue)+")")
 					} else {
 						// 非明确吊销的裸 12153 不做一击禁用，累计阈值并交由后续退避收敛。
 						h.cfg.Pool.NoteSessionDeadWith(acct.UID, "refresh 12153 非明确吊销（阈值计次）")
+					}
+					if active, until := h.sessionDead.note(acct.Realm(), acct.UID, wasDisabled); active {
+						r.fail(acct.UID)
+						st.status = http.StatusServiceUnavailable
+						w.Header().Set("Retry-After", strconv.Itoa(sessionDeadRetryAfter(until)))
+						r.lastErr = fmt.Errorf("%w (realm=%s until=%s)", errSessionDeadCircuit, acct.Realm(), until.Format(time.RFC3339))
+						return flowBreak
 					}
 				} else {
 					h.cfg.Pool.NoteError(acct.UID)
@@ -529,6 +548,8 @@ func (r *chatRun) attempt(acct *auth.Auth) runFlow {
 	}
 	// 成功才带头。uid 是十六进制，昵称可能非 ASCII，不入头。
 	w.Header().Set("X-Wb-Account", acct.UID)
+	// 任意同域账号请求成功即提前解除 12153 止损熔断并清空窗口计数。
+	h.sessionDead.clear(acct.Realm(), logfmt.Label(acct.UID, acct.Nickname))
 	if !peek.Stream {
 		r.noteSuccess(acct)
 	}

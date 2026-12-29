@@ -258,6 +258,17 @@ func (r *chatRun) checkGates() bool {
 		return false
 	}
 
+	// 12153 短窗多号止损熔断（session_dead_gate.go）：同域刚连续多个号被上游吊销，
+	// 拿到号也不再发请求（换号只会把剩余健康号逐个送走），503 + Retry-After 快速失败。
+	if until, paused := h.sessionDead.paused(r.realm); paused {
+		msg, hint, secs := sessionDeadCircuitError(until)
+		r.w.Header().Set("Retry-After", strconv.Itoa(secs))
+		writeOpenAIErrorHint(r.w, http.StatusServiceUnavailable, sessionDeadCircuitCode, msg, hint)
+		r.st.status = http.StatusServiceUnavailable
+		r.st.outcome = reqlog.OutcomeHTTPError
+		return false
+	}
+
 	// 模型限流映射的本地强制（model limits）：在选号之前按 (域, 模型) 的配额判一次，该拦就拦、
 	// 该降就降。为什么不等到撞上游再靠 6004 兜底：本地已经知道超额时还发出去，白烧一次
 	// 上游调用，还可能把账号推进冷却，反而更慢更贵。

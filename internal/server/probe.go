@@ -182,6 +182,8 @@ func (h *Handler) probeAccounts(p *taskProber, id string, try func(a *auth.Auth)
 		}
 		err := try(a)
 		if err == nil {
+			// 单号测活成功即提前解除该域 12153 止损熔断并清空窗口计数。
+			h.sessionDead.clear(a.Realm(), logfmt.Label(a.UID, a.Nickname))
 			p.found(id)
 			return a, nil
 		}

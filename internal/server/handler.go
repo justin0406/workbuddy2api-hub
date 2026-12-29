@@ -313,7 +313,11 @@ type Handler struct {
 	// 求证一次，避免多并发各刷一次 RT 放大轮换风控。
 	sd12153 gateway401Gate
 	// restrict 11140 风控连坐保护（restrict.go）：同一域、同一窗口内多个账号被限制就暂停该域派发。
-	restrict    restrictionGate
+	restrict restrictionGate
+	// sessionDead 12153 短窗连续多号止损熔断门（session_dead_gate.go）：同域 60s 内
+	// 连续 2 个不同且原未禁用账号返回 12153 会话吊销 → 暂停该域派发 2 分钟；任意同域
+	// 请求成功提前解除。进程内状态、重启清零。
+	sessionDead sessionDeadGate
 	taskMu      sync.Mutex
 	taskRunning map[string]bool
 	// videos 视频任务台账：上游任务只对提交它的账号可见，查询必须回到同一账号；

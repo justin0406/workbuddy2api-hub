@@ -445,6 +445,15 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		}
 		h.cfg.Pool.CooldownSoftRate(uid, jitterDur(wafCooldownBase), time.Time{}, "waf 403 block")
 	case upstream.ErrSessionDead:
+		wasDisabled := h.accountDisabled(uid)
+		realm := h.realmOfUID(uid)
+		// 只有 12153 分支（排除网关 HTML 401）且经 refresh 未被证伪时，才计入域级止损门。
+		shouldNote := false
+		defer func() {
+			if shouldNote {
+				h.sessionDead.note(realm, uid, wasDisabled)
+			}
+		}()
 		// 两种形态同属「session 已死，只能重登」，但成因不同、处置强度也不同：
 		//   - 业务码 12153（refresh 端点/应用层明说 offline session 失效）→ 一次即禁。
 		//   - 网关 401 invalid_token（APISIX HTML 页，无业务信封）→ **连续阈值** 才禁。
@@ -501,6 +510,7 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 			}
 			return
 		}
+		shouldNote = true
 		// 业务码 12153（非网关 HTML 401）不再无条件一击禁用。
 		// 借鉴 Magpie 0.2.89/0.2.90（free-llm-router PR #7）复盘：上游对临时会话冲突/
 		// 并发 refresh 落败也会回 12153 信封；只有文案明确带 revoked / invalid_grant /
@@ -513,6 +523,7 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		}
 		// 并发在途同一波 12153 只让一条进入 refresh 求证（复用 gateway401Gate 窗口合并语义）。
 		if !h.sd12153.claim(uid, time.Now()) {
+			shouldNote = false // 同一波并发重复进入，不重复记账
 			return
 		}
 		acct := h.cfg.Pool.AuthByUID(uid)
@@ -523,6 +534,7 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		}
 		switch verdict, kind := h.cfg.Upstream.VerifySessionStrict(acct); verdict {
 		case upstream.VerifyAlive:
+			shouldNote = false // refresh 证明会话仍活，是瞬时拦截而非吊销潮
 			if serr := acct.SaveAtomicRetry(); serr != nil {
 				log.Printf("ERR: [server] chat 12153 后 refresh 成功但落盘失败: %v", serr)
 			}
