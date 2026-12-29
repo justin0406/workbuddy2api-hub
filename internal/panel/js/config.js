@@ -66,6 +66,7 @@ export const CFG_MAP = {
   idle_timeout_seconds: ['upstream', 'idle_timeout_seconds'], user_agent: ['upstream', 'user_agent'],
   max_conns_per_origin: ['upstream', 'max_conns_per_origin'],
   device_token_max_len: ['upstream', 'device_token_max_len'],
+  device_token_max_age: ['upstream', 'device_token_max_age'],
   device_token_file: ['upstream', 'device_token_file'], device_token_intl: ['upstream', 'device_token_intl'],
   device_token_sdk_dir: ['upstream', 'device_token_sdk_dir'], device_token_node: ['upstream', 'device_token_node'],
   prompt_mode: ['prompt', 'mode'], prompt_file: ['prompt', 'file'],

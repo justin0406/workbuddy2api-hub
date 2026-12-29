@@ -391,6 +391,13 @@ type Config struct {
 		// 真机 5.13.x 令牌实测可达 22–38KB（随软件清单增长，issue #441）；可经本配置或
 		// env WB2A_DEVICE_TOKEN_MAX_LEN 调整。仅校验门槛，不预分配内存。
 		DeviceTokenMaxLen int `json:"device_token_max_len"`
+		// DeviceTokenMaxAge 外部设备令牌超期硬作废阈值（Go duration 字符串，默认 "0" 关闭；
+		// 热生效，可经 env WB2A_DEVICE_TOKEN_MAX_AGE 设置）。>0 时优先按 v3: 外层明文签发
+		// 时刻判定，拿不到时退回来源更新时间（文件 mtime / 推送时刻）；超过即停发
+		// X-Device-Token，宁缺毋滥、不回落更旧来源（参考 jin66god v1.32.0）。
+		DeviceTokenMaxAge string `json:"device_token_max_age"`
+		// DeviceTokenMaxAgeDur DeviceTokenMaxAge 解析后的时长（0 = 关闭）。
+		DeviceTokenMaxAgeDur time.Duration `json:"-"`
 		// PassthroughIP 是否透传客户端 IP 给上游（默认 false，反代安全边界）。
 		PassthroughIP bool `json:"passthrough_ip"`
 		// HTTPDNSURL 本地 DNS 解析失败时的 HTTPDNS 兜底查询地址，{host} 为占位符；
@@ -946,6 +953,7 @@ func Default() *Config {
 	c.Server.MaxPayloadBytes = 8 << 20
 	c.Server.ResponsesStoreMaxBytes = 16 << 20
 	c.Upstream.RestrictionHoldSeconds = 1800
+	c.Upstream.DeviceTokenMaxAge = "0"
 	c.Panel.Path = "/panel"
 	c.Panel.PackageDetailLimit = 5
 	c.Update.AutoTime = "04:00"
@@ -1336,6 +1344,9 @@ func applyEnv(c *Config) {
 			c.Upstream.DeviceTokenMaxLen = n
 		}
 	}
+	if v := os.Getenv("WB2A_DEVICE_TOKEN_MAX_AGE"); v != "" {
+		c.Upstream.DeviceTokenMaxAge = v
+	}
 	if v := os.Getenv("WB2A_DUMP_UPSTREAM"); v != "" {
 		c.Upstream.DumpDir = v
 	}
@@ -1488,6 +1499,7 @@ func (c *Config) EnvironmentManagedFields() []string {
 		{"WB2A_DEVICE_TOKEN_FILE", "upstream.device_token_file", ""}, {"WB2A_DEVICE_TOKEN_INTL", "upstream.device_token_intl", "bool"},
 		{"WB2A_DEVICE_TOKEN_SDK_DIR", "upstream.device_token_sdk_dir", ""}, {"WB2A_DEVICE_TOKEN_NODE", "upstream.device_token_node", ""},
 		{"WB2A_DEVICE_TOKEN_MAX_LEN", "upstream.device_token_max_len", "int"},
+		{"WB2A_DEVICE_TOKEN_MAX_AGE", "upstream.device_token_max_age", ""},
 		{"WB2A_PASSTHROUGH_IP", "upstream.passthrough_ip", "bool"},
 		{"WB2A_SANITIZE_FINGERPRINTS", "features.sanitize_blacklist_fingerprints", "bool"},
 		{"WB2A_SANITIZE_BRAND_SCOPE", "features.sanitize_brand_scope", ""},
@@ -2066,6 +2078,17 @@ func (c *Config) normalize() error {
 	// 这里只兜「显式写了负数」，不把 0 改写成默认 —— 0 是用户明确要求的「不限」。
 	if c.Upstream.MaxConnsPerOrigin < 0 {
 		c.Upstream.MaxConnsPerOrigin = 0
+	}
+	// 外部设备令牌超期硬作废阈值：空 = 默认关闭；写错直接报错不静默跳过。
+	if strings.TrimSpace(c.Upstream.DeviceTokenMaxAge) == "" {
+		c.Upstream.DeviceTokenMaxAge = "0"
+	}
+	if dur, derr := time.ParseDuration(strings.TrimSpace(c.Upstream.DeviceTokenMaxAge)); derr != nil {
+		return fmt.Errorf("upstream.device_token_max_age 非法: %q（用 Go duration，如 5m，0 = 关闭）", c.Upstream.DeviceTokenMaxAge)
+	} else if dur < 0 {
+		return fmt.Errorf("upstream.device_token_max_age 不能为负: %q", c.Upstream.DeviceTokenMaxAge)
+	} else {
+		c.Upstream.DeviceTokenMaxAgeDur = dur
 	}
 	if len(c.Upstream.ModelHeaderTimeoutSeconds) > 0 {
 		clean := make(map[string]int, len(c.Upstream.ModelHeaderTimeoutSeconds))

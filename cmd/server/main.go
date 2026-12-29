@@ -421,6 +421,7 @@ func main() {
 	up.ClientName = cfg.Upstream.ClientName
 	up.SetDeviceTokenConfig(cfg.Upstream.DeviceToken, cfg.Upstream.DeviceTokenFile, cfg.Upstream.DeviceTokenIntl)
 	up.SetDeviceTokenMaxLen(cfg.Upstream.DeviceTokenMaxLen)
+	up.SetDeviceTokenMaxAge(cfg.Upstream.DeviceTokenMaxAgeDur)
 	up.ConfigureDeviceTokenFeeder(cfg.Upstream.DeviceTokenSDKDir, cfg.Upstream.DeviceTokenNode)
 	up.DumpDir = cfg.Upstream.DumpDir
 	up.DumpRequestMax = cfg.Upstream.DumpMaxBytes
@@ -1285,6 +1286,11 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	if err := newCfg.normalize(); err != nil {
 		return nil, err
 	}
+	// 面板也能把 listen 改成非回环 / 把 api_key 清空：保存时就挡住（issue #458）。
+	// 启动闸门在 main 启动时已经拦过一次，但面板保存不能把运行时拖回坏状态。
+	if err := insecureKeyFatal(newCfg.Listen, newCfg.APIKey); err != nil {
+		return nil, fmt.Errorf("拒绝保存：%w", err)
+	}
 
 	// 3) 落盘（原子替换）。
 	out, err := json.MarshalIndent(merged, "", "  ")
@@ -1379,6 +1385,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	// 设备令牌配置热生效（v3 字符串 / 文件或目录路径 / intl 开关），并清空文件热读缓存。
 	up.SetDeviceTokenConfig(newCfg.Upstream.DeviceToken, newCfg.Upstream.DeviceTokenFile, newCfg.Upstream.DeviceTokenIntl)
 	up.SetDeviceTokenMaxLen(newCfg.Upstream.DeviceTokenMaxLen)
+	up.SetDeviceTokenMaxAge(newCfg.Upstream.DeviceTokenMaxAgeDur)
 	up.ConfigureDeviceTokenFeeder(newCfg.Upstream.DeviceTokenSDKDir, newCfg.Upstream.DeviceTokenNode)
 	up.InvalidateDeviceTokenCaches()
 	newConnPoolOn := newCfg.Upstream.ConnPoolPerCredential == nil || *newCfg.Upstream.ConnPoolPerCredential

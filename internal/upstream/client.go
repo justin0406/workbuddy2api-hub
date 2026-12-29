@@ -1122,7 +1122,11 @@ type Client struct {
 	// DeviceTokenIntl 国际版是否也发送 X-Device-Token（默认 false：只在 CN 发）。
 	DeviceTokenIntl bool
 
-	// dtCfgMu 保护上面三个配置字段（面板保存配置热生效，与请求路径并发读写）。
+	// deviceTokenMaxAge 外部设备令牌超期硬作废阈值（热生效；<=0 关闭）。
+	// 来源优先级：v3: 外层明文签发时刻 → 来源更新时间（推送时刻 / 文件 mtime）。
+	deviceTokenMaxAge time.Duration
+
+	// dtCfgMu 保护上面设备令牌配置字段（面板保存配置热生效，与请求路径并发读写）。
 	dtCfgMu sync.RWMutex
 
 	// dtPushMu/dtPushGlobal/dtPushByUID 面板 API 推送的内存设备令牌（不落盘）。

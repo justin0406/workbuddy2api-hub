@@ -125,6 +125,7 @@
     "device_token_sdk_dir": "",
     "device_token_node": "",
     "device_token_max_len": 65536,
+    "device_token_max_age": "0",
     "passthrough_ip": false,
     "dump_dir": "",
     "dump_max_bytes": 0,

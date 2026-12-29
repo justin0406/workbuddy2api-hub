@@ -1135,7 +1135,10 @@
                 <span class="hint">X-Device-Token 字节上限，默认 64KiB。真机 5.13.x 令牌可达 22–38KB，旧 4KB 上限会误拒（issue #441）；保存即热生效</span></label>
               <label class="fld"><span class="lb">设备令牌文件 / 按号目录</span>
                 <input name="device_token_file" placeholder="留空 = 不用文件供给">
-                <span class="hint">单文件或按号目录（&lt;dir&gt;/&lt;uid&gt;.txt），5 秒热读缓存；清空 = 取消文件供给</span></label>
+                <span class="hint">单文件或按号目录（&lt;dir&gt;/&lt;uid&gt;.txt），5 秒热读缓存；文件兼容纯文本与 {"token":"v3:..."} JSON；清空 = 取消文件供给</span></label>
+              <label class="fld"><span class="lb">设备令牌超期硬作废</span>
+                <input name="device_token_max_age" placeholder="0 = 关闭，如 5m">
+                <span class="hint">>0 时按 v3: 外层签发时刻（拿不到则按文件 mtime / 推送时刻）超过即停发，不回落更旧来源；保存即热生效</span></label>
             </div>
             <div class="grid2">
               <label class="fld"><span class="lb">内置供给器 SDK 目录</span>
