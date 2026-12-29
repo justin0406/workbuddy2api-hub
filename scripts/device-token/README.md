@@ -64,6 +64,10 @@ node scripts/device-token/generate.cjs --sdk <sdk> --out <file> \
 参数：`--channel 109144`（CN 默认）、`--product WorkBuddy`、`--version 5.13.2`、
 `--timeout-ms 15000`。也可以用环境变量 `WB_TURING_SDK_DIR` 等。脚本只打印令牌长度，不打印正文。
 
+`generate.cjs` 与内置供给器同源地按需编译 N-API 消息泵（macOS 用 `clang` 推 CFRunLoop，
+Windows 用 `cl` / `clang-cl` 推 Win32 消息队列）：macOS 上无需 Inspector、无需 WorkBuddy.app
+运行中，直接用系统 Node 调用官方 macOS SDK 即可取到令牌；找不到编译器时退回直连 SDK。
+
 #### Windows
 
 1. 找到已安装的官方 WorkBuddy 的 `resources\app.asar.unpacked\native\turing-sdk`。
@@ -138,7 +142,7 @@ node scripts/device-token/generate-macos-inspector.cjs \
 4. 账号凭证文件里的 `device_token`
 5. **`upstream.device_token`** 静态全局兜底（启用按号推送且无全局推送时，未推送的 uid 不回退本项）
 
-`upstream.device_token_file` / `device_token` / `device_token_intl` / `device_token_max_len` 面板保存配置即热生效，无需重启（最后一项默认 65536 字节，环境变量 `WB2A_DEVICE_TOKEN_MAX_LEN`；背景见 issue #441）。
+`upstream.device_token_file` / `device_token` / `device_token_intl` / `device_token_max_len` / `device_token_max_age` 面板保存配置即热生效，无需重启（`device_token_max_age` 默认 `"0"` 关闭，可设如 `5m`：优先按 `v3:` 外层明文签发时刻、拿不到时按文件 mtime / 推送时刻超过即停发 `X-Device-Token`，不回落更旧来源；`device_token_file` 单文件与按号目录同时接受纯文本 `v3:...` 与 `{"token":"v3:..."}` JSON 形态）。
 
 ### 面板推送 API（Bearer 面板 `api_key`）
 
