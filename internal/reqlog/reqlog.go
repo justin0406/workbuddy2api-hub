@@ -763,6 +763,12 @@ func (w *archiveWriter) read(limit int, filter Filter) ([]Event, error) {
 		// 16MB 归档从头 JSON 解析一遍（每 5s 轮询一次也不随文件增大而变慢）。
 		rows, skipped, _, err := readTailFile(file.path, filter, limit)
 		if err != nil {
+			// 列举之后文件消失是正常并发，不是故障：保留期/体积上限的 prune、按天轮转
+			// 都会删改 requests-*.jsonl。少一个分片只损失那一段旧事件，把整页打成
+			// 500 是更糟的选择。
+			if os.IsNotExist(err) {
+				continue
+			}
 			return out, err
 		}
 		out = append(out, rows...)
