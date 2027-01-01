@@ -1,7 +1,10 @@
 package server
 
 import (
+	"fmt"
 	"log"
+	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
@@ -172,6 +175,21 @@ func (g *restrictionGate) release() map[string]string {
 		log.Printf("WARN: [server] restriction hold released manually: %v", out)
 	}
 	return out
+}
+
+// restrictionHeld realm 正处于连坐暂停时写出快速失败（503 + Retry-After +
+// account_restricted_hold）并返回 true；未暂停返回 false，照常派发。chat 与媒体入口共用。
+func (h *Handler) restrictionHeld(w http.ResponseWriter, realm string) bool {
+	d := h.restrict.remaining(realm)
+	if d <= 0 {
+		return false
+	}
+	secs := int(d.Seconds() + 0.999)
+	w.Header().Set("Retry-After", strconv.Itoa(secs))
+	writeOpenAIErrorHint(w, http.StatusServiceUnavailable, "account_restricted_hold",
+		fmt.Sprintf("upstream restricted several accounts recently (403 / code 11140); dispatch paused for %ds to avoid further bans — do not rotate accounts or retry in a loop", secs),
+		"wait for the restriction hold to expire or appeal to WorkBuddy; rotating accounts during a restriction wave gets more of them banned")
+	return true
 }
 
 // noteRestriction 账号处置之后调用：本次失败若是 11140 账号限制（任一形态），计入所属域的
