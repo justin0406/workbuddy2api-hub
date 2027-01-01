@@ -117,6 +117,12 @@ func (r *chatRun) prepare() bool {
 	// bareFromClient 客户端原发名不带前缀：裸名域偏好（models.bare_realm，issue #320）
 	// 只对这类请求生效——客户端明确点名 cn:/global: 的不改写（点名就是意图）。
 	bareFromClient := bareModel == r.peek.Model
+	// models.routes 是否命中（与上游 !routed 同口径）：规则明确改道的裸名请求不参与
+	// 下方的「目标域无号回退到另一域」——规则命中即意图，不能被容量兜底改写。
+	bareRouteHit := false
+	if bareFromClient {
+		_, bareRouteHit = h.modelRouteRealms(bareModel)
+	}
 
 	// models.aliases 映射（issue #30）：客户端名命中映射 → 出站/选号/effort 全部
 	// 改用目标名，realm 也按目标重解析（别名值可带前缀跨域指向）。
@@ -159,6 +165,24 @@ func (r *chatRun) prepare() bool {
 	// 上游只认裸名，不受影响。别名接管的目标自带域指向，偏好不再介入。
 	if bareFromClient && modelEcho == "" {
 		realm = h.bareRealmRoute(bareModel)
+	}
+	// 别名接管的目标自带域指向（如 deepseek-v4-flash=cn:deepseek-v4.1-flash）时，
+	// 若客户端原发裸名且目标域已无可用号，回退到另一域。这样 CN 全灭时托管搜索与
+	// 主对话都能继续走健康的 global 号（与 auxiliaryRealms 同口径）；显式域前缀
+	// 与 models.routes 规则命中不受影响（本仓 models.routes 由 bareRealmRoute 处理）。
+	if bareFromClient && !bareRouteHit && h.cfg.GlobalEnabled && h.cfg.Pool != nil {
+		if capCN, _ := h.cfg.Pool.CapacityForModel(curModel, realm); capCN == 0 {
+			other := "global"
+			if realm == "global" {
+				other = "cn"
+			}
+			if capOther, _ := h.cfg.Pool.CapacityForModel(curModel, other); capOther > 0 {
+				log.Printf("INFO: [server] domain fallback for bare model: %s (%s -> %s, no account in %s)",
+					r.peek.Model, realm, other, realm)
+				realm = other
+				routeModel = other + ":" + bareModel
+			}
+		}
 	}
 	// 轮转状态集中到 rotateState（见 rotate_state.go）：已试账号 tried、已试降级
 	// 目标 fallbackTried / activeFallbackTried、pinUID / paramInvalidRetryUID、
