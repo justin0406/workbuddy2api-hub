@@ -93,6 +93,8 @@ type chatRun struct {
 	// promptTooLongRetried 11115 降额重试只做一次（每请求）：同一份 body 只压一次
 	// max_tokens 才有意义，压两次等于把输出上限反复砍半。
 	promptTooLongRetried bool
+	// badImageRetries 本次请求已按上游错误索引剥离坏图块的次数（同号重试，不耗轮转槽位）。
+	badImageRetries int
 	// limitOrder 本轮 6004 处理顺序（锚在原请求模型，见 selectAccount）。
 	limitOrder string
 
