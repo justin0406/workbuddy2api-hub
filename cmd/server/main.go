@@ -894,7 +894,12 @@ func main() {
 		BudgetShadow:     cfg.Budget.Shadow,
 		Callers:          cfg.Callers,
 		BurstCreditLimit: cfg.Budget.BurstCreditLimit,
-		CacheLowRate:     cfg.Budget.CacheLowRate,
+		InboundChatLimit: server.InboundChatLimitConfig{
+			PerMin:        cfg.InboundChatLimit.PerMin,
+			Burst:         cfg.InboundChatLimit.Burst,
+			MaxConcurrent: cfg.InboundChatLimit.MaxConcurrent,
+		},
+		CacheLowRate: cfg.Budget.CacheLowRate,
 		// 入站请求体 OOM 护栏 + 11140 连坐暂停（两处都只在启动时读，改完需重启）。
 		MaxPayloadBytes:        cfg.Server.MaxPayloadBytes,
 		ResponsesStoreMaxBytes: cfg.Server.ResponsesStoreMaxBytes,
@@ -1455,6 +1460,11 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	if gw != nil {
 		gw.SetBudgetLimit(newCfg.Budget.DailyCreditLimit)
 		gw.SetBudgetGuards(newCfg.Budget.BurstCreditLimit, newCfg.Budget.CacheLowRate)
+		gw.SetInboundChatLimit(server.InboundChatLimitConfig{
+			PerMin:        newCfg.InboundChatLimit.PerMin,
+			Burst:         newCfg.InboundChatLimit.Burst,
+			MaxConcurrent: newCfg.InboundChatLimit.MaxConcurrent,
+		})
 		gw.SetBudgetShadow(newCfg.Budget.Shadow)
 		gw.SetCallers(newCfg.Callers) // 具名调用方热重载：改名/换 key/调限流都不需要重启
 	}

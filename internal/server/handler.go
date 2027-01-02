@@ -115,6 +115,8 @@ type Config struct {
 	Callers []CallerLimit
 	// BurstCreditLimit <=0 不拦：5 分钟窗口内累计 credit 达此值即拒（issue #229）。
 	BurstCreditLimit float64
+	// InboundChatLimit 可选入站 chat 令牌桶 + 并发闸（全 0 = 关闭）。
+	InboundChatLimit InboundChatLimitConfig
 	// CacheLowRate <=0 不拦：连续 5 轮命中率低于此百分比即冷却 60s（issue #229）。
 	CacheLowRate float64
 	// RequestLog 请求指标与脱敏 JSONL 归档（可选；nil = 不记录）。
@@ -314,6 +316,8 @@ type Handler struct {
 	sd12153 gateway401Gate
 	// restrict 11140 风控连坐保护（restrict.go）：同一域、同一窗口内多个账号被限制就暂停该域派发。
 	restrict restrictionGate
+	// inboundLimiter 可选入站 chat 限流；nil 指针表示关闭（默认）。
+	inboundLimiter atomic.Pointer[inboundChatLimiter]
 	// sessionDead 12153 短窗连续多号止损熔断门（session_dead_gate.go）：同域 60s 内
 	// 连续 2 个不同且原未禁用账号返回 12153 会话吊销 → 暂停该域派发 2 分钟；任意同域
 	// 请求成功提前解除。进程内状态、重启清零。
@@ -373,6 +377,7 @@ func NewHandler(cfg Config) *Handler {
 		respStore:    newResponsesStoreSized(cfg.ResponsesStoreMaxBytes),
 	}
 	h.budget.setGuards(cfg.BurstCreditLimit, cfg.CacheLowRate)
+	h.SetInboundChatLimit(cfg.InboundChatLimit)
 	// WB-18：路由表驱动注册 + 同一张表派生 trace 路径集合与面板保留根。
 	h.tracePaths = make(map[string]bool)
 	for _, rt := range handlerRoutes {
@@ -471,6 +476,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 兜底释放预留：credit 由 chatStat.done() 的 add 记账，这里只保证任何返回
 		// 路径（早退、写响应失败、panic 展开）都不会把 ticket 漏还。
 		defer h.budget.settle(t, 0, false)
+	}
+	// 可选入站限流：超限回 429 + Retry-After，默认关闭不影响吞吐。
+	if release, ok := h.admitInboundChat(w); !ok {
+		return
+	} else {
+		defer release()
 	}
 	newChatRun(h, w, r).execute()
 }
