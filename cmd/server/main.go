@@ -241,12 +241,12 @@ func main() {
 	p.SetMaxTPM(cfg.Pool.MaxTPM)
 	p.SetMaxTPMGlobal(cfg.Pool.MaxTPMGlobal)
 	p.SetDegrade(cfg.Pool.DegradeThreshold, cfg.DegradeCooldownDur, cfg.DegradeCooldownMaxD)
-	p.SetSoftRateMax(cfg.SoftRateMaxDur)                 // 软冷却指数退避封顶（soft_rate_max，默认 2h）
-	p.SetCostExploreInterval(cfg.CostExploreIntervalDur) // costTier 探索窗口（issue #136，默认 30m；0 关停）
-	p.SetBalanceWindow(cfg.BalanceWindowDur)             // 窗口用量调度（issue #112，默认 1h；0 关停）
-	p.SetDailyCreditLimit(cfg.Pool.DailyCreditLimit)     // 每账号每日积分预算（0 = 关闭）
-	p.SetCreditFloor(cfg.Pool.CreditFloor)               // 积分保底（默认 0 = 关闭）
-	p.SetCreditFloorMaxRate(cfg.Pool.CreditFloorMaxRate) // 保底兜底的目录倍率上限（0 = 严格模式）
+	p.SetSoftRateMax(cfg.SoftRateMaxDur)                                              // 软冷却指数退避封顶（soft_rate_max，默认 2h）
+	p.SetCostExploreInterval(cfg.CostExploreIntervalDur)                              // costTier 探索窗口（issue #136，默认 30m；0 关停）
+	p.SetBalanceWindow(cfg.BalanceWindowDur)                                          // 窗口用量调度（issue #112，默认 1h；0 关停）
+	p.SetDailyCreditPolicy(cfg.Pool.DailyCreditLimit, cfg.Pool.DailyCreditExemptFree) // 每账号每日积分预算（0 = 关闭）+ 免费模型豁免
+	p.SetCreditFloor(cfg.Pool.CreditFloor)                                            // 积分保底（默认 0 = 关闭）
+	p.SetCreditFloorMaxRate(cfg.Pool.CreditFloorMaxRate)                              // 保底兜底的目录倍率上限（0 = 严格模式）
 	p.SetWeights(cfg.Pool.IdleWeightPerHour, cfg.Pool.IdleWeightMax)
 	p.SetModelQuotaSkipPercent(cfg.Pool.ModelQuotaSkipPercent) // 模型 24h 窗口已用百分比阈值（0 = 关闭）
 	p.SetReserveCredits(*cfg.Pool.ReserveCredits)              // 保留积分：余额低于阈值停止接单（0 = 关闭，缺省 10）
@@ -1402,9 +1402,9 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	p.SetMaxTPMGlobal(newCfg.Pool.MaxTPMGlobal)
 	p.SetDegrade(newCfg.Pool.DegradeThreshold, newCfg.DegradeCooldownDur, newCfg.DegradeCooldownMaxD)
 	p.SetSoftRateMax(newCfg.SoftRateMaxDur)
-	p.SetCostExploreInterval(newCfg.CostExploreIntervalDur) // costTier 探索窗口热生效（0 关停）
-	p.SetBalanceWindow(newCfg.BalanceWindowDur)             // 窗口用量调度热生效（0 关停）
-	p.SetDailyCreditLimit(newCfg.Pool.DailyCreditLimit)     // 每日预算热生效（0 = 关闭）
+	p.SetCostExploreInterval(newCfg.CostExploreIntervalDur)                                 // costTier 探索窗口热生效（0 关停）
+	p.SetBalanceWindow(newCfg.BalanceWindowDur)                                             // 窗口用量调度热生效（0 关停）
+	p.SetDailyCreditPolicy(newCfg.Pool.DailyCreditLimit, newCfg.Pool.DailyCreditExemptFree) // 每日预算热生效（0 = 关闭）+ 免费模型豁免
 	// 主动配额扫描周期热生效：0 = 关闭。开关本身要重启（要建/销毁状态机），
 	// 周期与批量只改节流，随时可改。
 	if newCfg.Pool.QuotaScanEnabled {

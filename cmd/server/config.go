@@ -741,6 +741,9 @@ type Config struct {
 		// 与 budget.daily_credit_limit 的分工：那是整池闸，这是单账号闸；两者都开时
 		// 谁先到顶谁生效。float64：上游 credit 是小数，10 次 0.1 级扣费要能累加。
 		DailyCreditLimit float64 `json:"daily_credit_limit"`
+		// DailyCreditExemptFree 达到每日预算后，免费模型（目录倍率 0）仍可被选号；
+		// 默认 false = 免费档同样受预算约束（与引入前一致）。热生效。
+		DailyCreditExemptFree bool `json:"daily_credit_exempt_free"`
 		// ReserveCredits 保留积分阈值：余额已知且 <= 该值的账号停止接单（仍在池中、
 		// 照常跑定时任务，充值后自动恢复）。上游余额耗尽会发提醒短信，设阈值即避免
 		// 被用到 0。未配置（键缺席）→ 默认 10；显式写 0 = 关闭；从未查到余额的账号不受影响。

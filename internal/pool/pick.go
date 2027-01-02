@@ -439,8 +439,8 @@ func (p *Pool) pickEarliestExpiryLocked(tried map[string]bool, now time.Time, re
 		if p.reserveBlocked(e, p.modelFreeOf(e, model), false) {
 			continue
 		}
-		if p.dailyCapped(e, now) {
-			continue // 当日预算用完：兜底是最后一道选号路径，同 reserve/floor 口径不能把它捞回来
+		if p.dailyBlocked(e, model, now) {
+			continue // 当日预算用完：兜底是最后一道选号路径，同 reserve/floor 口径不能把它捞回来（免费模型豁免见 dailyBlocked）
 		}
 		if p.inFlightFull(e) {
 			continue
@@ -718,7 +718,7 @@ func (p *Pool) HasExpiringFirstCandidate(reqModel, realm string) bool {
 // 含软线）：仅供今日到期硬路由使用——目标是把今天要过期的积分烧掉，允许用穿保留线。
 // 禁用/暂停/冷却/熔断/连败降权/模型规则/在途上限/当日积分预算仍然生效。
 func (p *Pool) selectableIgnoringBalance(e *entry, now time.Time, model string) bool {
-	if p.inFlightFull(e) || p.dailyCapped(e, now) {
+	if p.inFlightFull(e) || p.dailyBlocked(e, model, now) {
 		return false
 	}
 	if model != "" {

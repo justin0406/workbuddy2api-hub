@@ -176,12 +176,14 @@ export function renderAccounts(list) {
     else if (s.auth_state === 'session_dead') { cls = 'cool'; tag = '<span class="tag warn">疑似登录失效 · 待重登</span>'; }
     else tag = '<span class="tag ok">可用</span>' + (s.in_flight ? '' : '');
     // 每日预算（pool.daily_credit_limit）：满额号用警示色标出来——网关已经不给它
-    // 派单了，状态列还写「可用」会让人以为池子没毛病。
+    // 派单了（开启 daily_credit_exempt_free 时免费模型除外），状态列还写「可用」会让人以为池子没毛病。
     const dayLimit = Number(s.daily_credit_limit) || 0;
     const daySpent = Number(s.daily_credit_spent) || 0;
     const dayCapped = s.daily_credit_capped === true;
-    if (dayCapped) {
-      tag += '<span class="tag bad" style="margin-left:6px" title="今日已满额，网关已停止给它派单，次日 0 点（北京时间）恢复">今日额度已满</span>';
+    if (dayCapped && s.daily_credit_exempt_free) {
+      tag += '<span class="tag warn" style="margin-left:6px" title="免费模型除外 · 北京时间 0 点重置">付费预算已满</span>';
+    } else if (dayCapped) {
+      tag += '<span class="tag bad" style="margin-left:6px" title="北京时间 0 点重置">今日额度已满</span>';
     }
     // 禁用原因分两行：类别+时长（谁来处置、多久了）/ 原始 reason（细节）。
     // 不分行的话「上游封禁 · 3 天前」和一段长 reason 挤在同一行，扫视时读不出重点。

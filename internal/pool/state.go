@@ -676,7 +676,7 @@ func (p *Pool) CapacityForModel(model, realm string) (modelAvailable, poolAvaila
 			poolAvailable++
 		}
 		if (realm == "" || e.a.Realm() == realm) && e.healthyForModel(now, model) &&
-			!p.floorBlockedForRealmModel(e, model, realm, now) && !p.dailyCapped(e, now) {
+			!p.floorBlockedForRealmModel(e, model, realm, now) && !p.dailyBlocked(e, model, now) {
 			modelAvailable++
 		}
 	}
@@ -941,6 +941,15 @@ func (p *Pool) SetDailyCreditLimit(v float64) {
 	p.dailyCreditLimit = v
 }
 
+// SetDailyCreditPolicy 注入每账号每日积分预算与「达线后免费模型是否豁免」
+// （config pool.daily_credit_limit / pool.daily_credit_exempt_free）。热生效。
+func (p *Pool) SetDailyCreditPolicy(limit float64, exemptFree bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.dailyCreditLimit = limit
+	p.dailyCreditExemptFree = exemptFree
+}
+
 // noteDailySpendLocked 把一笔实扣计入账号当日累计（跨模型求和）。调用方持 p.mu。
 //
 // 预算关闭（dailyCreditLimit<=0）也记：面板要展示「今日已用」，且运维中途打开预算时
@@ -978,9 +987,16 @@ func (p *Pool) dailyCapped(e *entry, now time.Time) bool {
 	return e.dailySpentOn(cst.Day(now)) >= p.dailyCreditLimit
 }
 
+// dailyBlocked 报告该账号是否因当日预算被排除出该模型的选号：达线且未开启
+// 免费模型豁免（或该模型不是免费档）。豁免口径同 reserveBlocked：modelFreeOf 查目录倍率 == 0。
+func (p *Pool) dailyBlocked(e *entry, model string, now time.Time) bool {
+	return p.dailyCapped(e, now) && !(p.dailyCreditExemptFree && p.modelFreeOf(e, model))
+}
+
 // selectable 选号判据（调用方须持锁）：健康（model 非空走 6004 模型豁免口径）+
 // 未占满在途 + 未达每分钟 Token 上限（TPM 滑动窗口，tpm.go）+ 未因保留积分停牌
-// （免费档豁免，见 modelFreeOf）+ 当日预算未用完（dailyCapped，免费档不豁免）。
+// （免费档豁免，见 modelFreeOf）+ 当日预算未用完（dailyBlocked；默认免费档不豁免，
+// 开启 pool.daily_credit_exempt_free 后免费模型可继续选）。
 // 选号入口统一走这里，「不可选」的 policy 只此一处。
 //
 // 变异判据：把 `p.tpmFull(e, now)` 从下面这行删掉 → TestTPMSelectionPaths 里
@@ -989,8 +1005,7 @@ func (p *Pool) selectable(e *entry, now time.Time, model string, continuation bo
 	if p.inFlightFull(e) || p.tpmFull(e, now) || p.reserveBlocked(e, p.modelFreeOf(e, model), continuation) {
 		return false
 	}
-	// 每日积分预算：当日实扣到线即让位，其他号继续接单。免费档不豁免。
-	if p.dailyCapped(e, now) {
+	if p.dailyBlocked(e, model, now) {
 		return false
 	}
 	if model != "" {
@@ -1060,7 +1075,7 @@ func (p *Pool) SlotWaitForRealm(model, realm string) bool {
 		if !e.healthyForModel(now, model) {
 			continue
 		}
-		if p.dailyCapped(e, now) {
+		if p.dailyBlocked(e, model, now) {
 			continue // 满额要等到次日 0 点，等名额不会变好（同 reserveBlocked 口径）
 		}
 		if (p.inFlightFull(e) || p.tpmFull(e, now)) && !p.reserveBlocked(e, p.modelFreeOf(e, model), false) {
@@ -1123,6 +1138,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		DailyCreditSpent:         e.dailySpentOn(cst.Day(now)),
 		DailyCreditLimit:         p.dailyCreditLimit,
 		DailyCreditCapped:        p.dailyCapped(e, now),
+		DailyCreditExemptFree:    p.dailyCreditExemptFree,
 		LatencyEWMA:              latencySnapshot(e),
 		CreditsExpiring:          e.creditsExpiring,
 		CreditsEarliestExpiry:    e.creditsEarliestExpiry,

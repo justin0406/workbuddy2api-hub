@@ -36,6 +36,7 @@ export const CFG_MAP = {
   cost_explore_interval: ['pool', 'cost_explore_interval'],
   balance_window: ['pool', 'balance_window'],
   daily_credit_limit: ['pool', 'daily_credit_limit'],
+  daily_credit_exempt_free: ['pool', 'daily_credit_exempt_free'],
   credit_floor: ['pool', 'credit_floor'], credit_floor_max_rate: ['pool', 'credit_floor_max_rate'],
   restriction_hold_seconds: ['upstream', 'restriction_hold_seconds'],
   merge_aliases_in_usage: ['models', 'merge_aliases_in_usage'],

@@ -215,6 +215,7 @@
     "cost_explore_interval": "30m",
     "balance_window": "1h",
     "daily_credit_limit": 0,
+    "daily_credit_exempt_free": false,
     "credit_floor": 100,
     "credit_floor_max_rate": 0,
     "model_quota_skip_percent": 0,
